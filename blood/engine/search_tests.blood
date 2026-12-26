@@ -1,0 +1,165 @@
+namespace engine
+
+test "the same check after a different string order gives the same CHOOSE witness" {
+    let first = "---- MODULE A ----\nVARIABLE x\nI == x = \"b\"\nN == x' = \"a\"\n===="
+    let second = "---- MODULE B ----\nVARIABLE x\nI == x = CHOOSE s \\in {\"a\", \"b\"}: TRUE\nN == x' = x\nP == x # \"a\"\n===="
+    let cfg = "INIT I NEXT N INVARIANT P"
+    let before = check(second, cfg, true)?
+    let a = check(first, "INIT I NEXT N", true)?
+    let after = check(second, cfg, true)?
+    assert a.distinct == 2
+    assert before.status == "invariant-init"
+    assert before.trace[0].state[0] == "\"a\""
+    assert json(before, false) == json(after, false)
+}
+
+test "a constrained successor is checked but never enqueued" {
+    let spec = "---- MODULE T ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == x' = x + 1\nLimit == x < 1\nSafe == x # 1\n===="
+    let r = check(spec, "INIT I NEXT N CONSTRAINT Limit INVARIANT Safe", true)?
+    assert r.status == "invariant"
+    assert r.distinct == 1
+    assert r.generated == 2
+    assert r.depth == 1
+    assert r.trace[1].state[0] == "1"
+}
+
+test "a false guard cannot hide a misspelled operator" {
+    let source = "---- MODULE T ----\nVARIABLE x\nI == x = 0\nN == FALSE /\\ x' = Missing\n===="
+    let .Err(e) = (try check(source, "INIT I NEXT N", false)) else { fail Problem { message: "Accepted Missing" } }
+    assert e.exit == 150
+    assert e.message == "Unknown operator: Missing"
+}
+
+test "a fair action with another name discharges the same obligation" {
+    let spec = "---- MODULE T ----\nVARIABLE x\nI == x = 0\nUp == x = 0 /\\ x' = 1\nDown == x = 1 /\\ x' = 0\nN == Up \\/ Down\nS == I /\\ [][N]_x /\\ WF_x(N)\nP == []<>(x = 1)\n===="
+    let fair = check(spec, "SPECIFICATION S PROPERTY P", true)?
+    let unfair = check(spec, "INIT I NEXT N PROPERTY P", true)?
+    assert fair.status == "ok"
+    assert unfair.status == "liveness"
+    assert unfair.loop_to == -1
+    assert unfair.trace[0].state[0] == "0"
+}
+
+// Compare the search with transitive closure on generated four-node graphs.
+// Self loops, unreachable vertices and converging paths occur independently.
+test "reachable states agree with transitive closure" {
+    verify.property(seed: 281, trials: 128) { mut t =>
+        let links: Vec<bool> = []
+        let actions: Vec<str> = []
+        for i in 0..4u64 {
+            for j in 0..4u64 {
+                let linked = t.pick(2) == 1
+                links.push(linked || i == j)
+                if linked { actions.push("(x = $i /\\ x' = $j)") }
+            }
+        }
+        for k in 0..4u64 {
+            for i in 0..4u64 {
+                for j in 0..4u64 {
+                    if links[i * 4 + k] && links[k * 4 + j] { links[i * 4 + j] = true }
+                }
+            }
+        }
+        let count: u64 = 0
+        for j in 0..4u64 { if links[j] { count += 1 } }
+        actions.push("FALSE")
+        let next = std.text.join(actions, " \\/ ")
+        let spec = "---- MODULE G ----\nVARIABLE x\nI == x = 0\nN == $next\n===="
+        let result = try check(spec, "INIT I NEXT N CHECK_DEADLOCK FALSE", true)
+        result is .Ok(r) && r.status == "ok" && r.distinct == count
+    }
+}
+
+test "a weakly fair subaction leaves unrelated variables free" {
+    let source = "---- MODULE F ----\nVARIABLE x,y\nI == x = 0 /\\ y = 0\nRaise == x = 0 /\\ x' = 1\nN == (Raise /\\ y' = 1) \\/ UNCHANGED <<x,y>>\nS == I /\\ [][N]_<<x,y>> /\\ WF_x(Raise)\nP == <>(x = 1)\n===="
+    let result = check(source, "SPECIFICATION S PROPERTY P", true)?
+    assert result.status == "ok"
+    assert result.distinct == 2
+    assert result.generated == 4
+}
+
+test "stabilization can fail even when every fair loop visits the goal" {
+    let source = "---- MODULE F ----\nVARIABLE x\nI == x = FALSE\nN == x' = ~x\nS == I /\\ [][N]_x /\\ WF_x(N)\nVisits == []<>x\nStays == <>[]x\n===="
+    let r = check(source, "SPECIFICATION S PROPERTIES Visits Stays", true)?
+    assert r.status == "liveness"
+    assert r.name == "Stays"
+    assert r.loop_to == 0
+    assert r.trace.len() == 2
+    assert r.trace[0].state[0] == "FALSE"
+    assert r.trace[1].state[0] == "TRUE"
+    assert r.loop_action == "N"
+}
+
+test "a short violating path is the only explanation until a second hidden step is allowed" {
+    let source = "---- MODULE H ----\nVARIABLE x\nI == x = 0\nN == (x = 0 /\\ x' \\in {1,2}) \\/ (x = 1 /\\ x' = 2) \\/ (x = 2 /\\ x' = 3)\nP == [][~(x = 0 /\\ x' = 2)]_x\n===="
+    let cfg = "INIT I NEXT N PROPERTY P"
+    let log = "{\"state\":{\"x\":0}}\n{\"state\":{\"x\":3}}"
+    provide { Sources.Empty } {
+        let short = conform(source, cfg, log, TraceOptions { hidden: 1 })?
+        let long = conform(source, cfg, log, TraceOptions { hidden: 2 })?
+        assert short.exit == 13
+        assert short.text.starts_with("Error: Action property P is violated by the recorded behaviour, in an unlogged step before line 2.")
+        assert long.exit == 0
+        assert long.json == "{\"status\":\"conforms\",\"observations\":2,\"ignored\":0,\"matched\":2,\"candidates\":1}"
+    }
+}
+
+test "an EXCEPT path changes only its leaf and binds @ to the old value" {
+    let source = "---- MODULE F ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nI == x = [a |-> <<2,3>>]\nN == x' = [x EXCEPT !.a[1] = @ + 1]\nP == x.a \\in Seq(Nat) /\\ x.a[1] # x.a[2]\n===="
+    let r = check(source, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant"
+    assert r.trace[0].state[0] == "[a |-> <<2, 3>>]"
+    assert r.trace[1].state[0] == "[a |-> <<3, 3>>]"
+}
+
+test "a mixed set in a later invariant reports the offending state" {
+    let spec = "---- MODULE M ----\nVARIABLE x\nI == x = 0\nN == x' = 1\nSafe == x = 0 \\/ 1 \\in {1, <<2>>}\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.exit == 76
+    assert r.generated == 2
+    assert r.distinct == 2
+    assert r.trace[1].state[0] == "1"
+}
+
+test "an intermittently enabled action distinguishes weak and strong fairness" {
+    let spec = "---- MODULE M ----\nVARIABLE x\nI == x = 0\nTick == x = 0 /\\ x' = 1\nReset == x = 1 /\\ x' = 0\nServe == x = 1 /\\ x' = 2\nN == Tick \\/ Reset \\/ Serve \\/ (x = 2 /\\ x' = 2)\nBase == I /\\ [][N]_x /\\ WF_x(Tick)\nWeak == Base /\\ WF_x(Serve)\nStrong == Base /\\ SF_x(Serve)\nP == (x = 0) ~> (x = 2)\n===="
+    let weak = check(spec, "SPECIFICATION Weak PROPERTY P", true)?
+    let strong = check(spec, "SPECIFICATION Strong PROPERTY P", true)?
+    assert weak.status == "liveness"
+    assert weak.trace[0].state[0] == "0"
+    assert weak.trace[1].state[0] == "1"
+    assert weak.loop_to == 0
+    assert strong.status == "ok"
+    assert strong.distinct == 3
+}
+
+test "leads-to keeps the prefix before the request and rejects a stuttering suffix" {
+    let spec = "---- MODULE M ----\nVARIABLE x\nI == x = 0\nN == x' = 1\nP == (x = 1) ~> (x = 0)\n===="
+    let r = check(spec, "INIT I NEXT N PROPERTY P", true)?
+    assert r.status == "liveness"
+    assert r.loop_to == -1
+    assert r.trace.len() == 2
+    assert r.trace[1].state[0] == "1"
+}
+
+test "CASE chooses only the first matching action and skips an undefined fallback" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == CASE x = 0 -> x' = 1 [] TRUE -> x' = 2 [] OTHER -> x' = 1 \\div 0\n===="
+    let r = check(spec, "INIT I NEXT N", true)?
+    assert r.status == "ok"
+    assert r.generated == 4
+    assert r.distinct == 3
+}
+
+test "a tuple pattern selects both arguments of a function defined over a product" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nF[i \\in 1..2, j \\in 1..2] == 10 * i + j\nI == x = {F[a, b] : <<a, b>> \\in {<<1, 2>>, <<2, 1>>}}\nN == x' = x\nP == x = {11, 22}\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant-init"
+    assert r.trace[0].state[0] == "{12, 21}"
+}
+
+test "a temporal view cannot hide a change in the target predicate" {
+    let spec = "---- MODULE M ----\nVARIABLE x\nI == x = 0\nN == x' = 1\nV == 0\nP == <>(x = 1)\n===="
+    let .Err(e) = (try check(spec, "INIT I NEXT N VIEW V PROPERTY P", true)) else { fail Problem { message: "Accepted inconsistent view" } }
+    assert e.exit == 151
+    assert e.message == "VIEW merges different values of a temporal predicate"
+}

@@ -1,0 +1,71 @@
+namespace engine
+
+// Resolve all names before the search, including in branches a check never takes.
+priv fn resolve(m: Model, id: u64, mut locals: Vec<str>, mut resolved: Set<Vec<u8>>, depth: u64) fails { Problem } {
+    if depth > 256 { fail Problem { message: "Expression nesting limit exceeded" } }
+    let n = m.nodes[id]
+    if n.op == "local" {
+        let key = row_bytes([n.args[0]])
+        for name in locals {
+            key.push_u64_le(name.len())
+            for i in 0..name.len() { key.push(name.byte(i)) }
+        }
+        if !resolved.insert(move key) { return }
+    }
+    if n.op == "ref" {
+        let name = n.name.clone()
+        let arity: u64 = if locals.contains(name) || m.vars.contains(name) {
+            0
+        } else if m.defs.get_view(name) is .Some(d) {
+            d.params.len()
+        } else if m.arities.lookup(name) is .Some(count) {
+            count
+        } else {
+            match name {
+                "BOOLEAN" | "Nat" | "Int" | "STRING" => 0
+                "Cardinality" | "IsFiniteSet" | "Len" | "Head" | "Tail" | "Permutations" | "Seq" => 1
+                "Append" | "Assert" => 2
+                "SubSeq" => 3
+                _ => fail Problem { message: "Unknown operator: $name" }
+            }
+        }
+        if n.args.len() != arity { fail Problem { message: "Wrong number of arguments to $name" } }
+    }
+    for i in 0..n.args.len() {
+        let bound = i == 1 && (n.op == "\\A" || n.op == "\\E" || n.op == "CHOOSE" || n.op == "filter" || n.op == "function" || n.op == "image")
+        let old = locals.len()
+        if bound && !n.unpack.is_empty() {
+            for name in n.unpack {
+                if m.vars.contains(name) || m.defs.contains(name) || locals.contains(name) {
+                    fail Problem { message: "Name already in scope" }
+                }
+                locals.push(name.clone())
+            }
+        } else if bound || n.op == "unbounded" {
+            if m.vars.contains(n.name) || m.defs.contains(n.name) || locals.contains(n.name) {
+                fail Problem { message: "Name already in scope" }
+            }
+            locals.push(n.name.clone())
+        }
+        if n.op == "update" && i + 1 == n.args.len() { locals.push("@") }
+        resolve(m, n.args[i], mut locals, mut resolved, depth + 1)?
+        locals.truncate(old)
+    }
+}
+
+priv fn validate(m: Model) fails { Problem } {
+    let locals: Vec<str> = []
+    let resolved: Set<Vec<u8>> = Set.new()
+    for name in m.defs.keys_view() {
+        let .Some(d) = m.defs.get_view(name) else { fail Problem { message: "Missing definition" } }
+        for param in d.params {
+            if locals.contains(param) || m.vars.contains(param) || m.defs.contains(param) {
+                fail Problem { message: "Duplicate parameter $param" }
+            }
+            locals.push(param.clone())
+        }
+        resolve(m, d.body, mut locals, mut resolved, 0)?
+        locals.clear()
+    }
+    for id in m.assumptions { resolve(m, id, mut locals, mut resolved, 0)? }
+}

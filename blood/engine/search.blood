@@ -1,0 +1,287 @@
+namespace engine
+
+pub struct Step {
+    pub action: str
+    pub location: str
+    pub state: Vec<str>
+}
+
+pub struct ResultData {
+    pub sim: Option<Simulation> = .None
+    pub traces: u64 = 0
+    pub status: str = "ok"
+    pub message: str = ""
+    pub exit: u8 = 0
+    pub name: str = ""
+    pub vars: Vec<str> = []
+    pub trace: Vec<Step> = []
+    pub generated: u64 = 0
+    pub distinct: u64 = 0
+    pub depth: u64 = 0
+    pub queue: u64 = 0
+    pub loop_to: i64 = -1
+    pub loop_action: str = ""
+    pub initial: u64 = 0
+    pub module_name: str = ""
+    pub graph: str = ""
+}
+
+priv struct State {
+    candidate: Candidate
+    parent: u64
+    depth: u64
+}
+
+priv struct Search {
+    pool: Pool = Pool {}
+    sym: Group = Group {}
+    states: Vec<State> = []
+    seen: Map<Vec<u8>, u64> = Map.new()
+    graph: Vec<Vec<Edge>> = []
+    record: bool = false
+    result: ResultData = ResultData {}
+}
+
+priv fn step(m: Model, mut pool: Pool, c: Candidate, parent: u64, states: Vec<State>) -> Step {
+    let values: Vec<str> = []
+    for id in c.row { values.push(render(pool, id)) }
+    if parent == 0 { return Step { action: "", location: "Initial predicate", state: values } }
+    let location = c.action.clone()
+    if !c.args.is_empty() {
+        let args: Vec<str> = []
+        for id in c.args {
+            let value = eval(m, mut pool, id, states[parent - 1].candidate.row, c.row, c.scope) ?? 0
+            args.push(render(pool, value))
+        }
+        location.push("(")
+        location.push(std.text.join(args, ", "))
+        location.push(")")
+    }
+    if c.part is .Some(id) { location.push(" ${m.nodes[id].location}") }
+    else if m.defs.get_view(c.action) is .Some(d) {
+        location.push(" ")
+        location.push(d.location)
+    }
+    Step { action: c.action.clone(), location, state: values }
+}
+
+priv fn witness(m: Model, mut s: Search, parent: u64, last: Candidate) {
+    let i = parent
+    s.result.trace.push(step(m, mut s.pool, last, parent, s.states))
+    while i > 0 {
+        let state = s.states[i - 1]
+        s.result.trace.push(step(m, mut s.pool, state.candidate, state.parent, s.states))
+        i = state.parent
+    }
+    s.result.trace.reverse()
+}
+
+priv fn violated(m: Model, mut pool: Pool, names_to_check: Vec<str>, row: Vec<u64>, nxt: Vec<u64>) -> str fails { Problem } {
+    for name in names_to_check {
+        let pred = definition(m, name)?
+        if !truth(eval(m, mut pool, pred, row, nxt, Frame {})?)? { return name.clone() }
+    }
+    ""
+}
+
+priv fn failed_candidate(m: Model, mut s: Search, parent: u64, candidate: Candidate, e: Problem) {
+    s.result.status = "error"
+    s.result.exit = if parent == 0 && e.exit == 14 { 75 } else { e.exit }
+    s.result.message = e.message.clone()
+    witness(m, mut s, parent, candidate)
+}
+
+priv fn admissible_state(m: Model, cfg: Config, mut pool: Pool, row: Vec<u64>, cur: Vec<u64>, empty: Vec<u64>, initial: bool) -> bool fails { Problem } {
+    violated(m, mut pool, cfg.constraints, row, empty)?.is_empty()
+        && (initial || violated(m, mut pool, cfg.action_constraints, cur, row)?.is_empty())
+}
+
+priv fn property_holds(m: Model, mut pool: Pool, prop: Eventual, cur: Vec<u64>, nxt: Vec<u64>) -> bool fails { Problem } {
+    truth(eval(m, mut pool, prop.pred, cur, nxt, prop.scope)?)?
+}
+
+priv fn expand(m: Model, cfg: Config, mut s: Search, parent: u64) fails { Problem } {
+    let initial = parent == 0
+    let cur = if initial { Vec.filled<u64>(m.vars.len(), 0) } else { s.states[parent - 1].candidate.row.clone() }
+    let depth: u64 = if initial { 1 } else { s.states[parent - 1].depth + 1 }
+    let pending = start(m, if initial { cfg.init.clone() } else { cfg.next.clone() })?
+    let before = s.result.generated
+    let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
+    while true {
+        let next = advance(m, mut s.pool, cur, initial, mut pending, true) catch {
+            e => {
+                s.result.status = "error"
+                s.result.exit = e.exit
+                s.result.message = e.message
+                if !initial {
+                    let state = s.states[parent - 1].clone()
+                    witness(m, mut s, state.parent, state.candidate)
+                }
+                return
+            }
+        }
+        let .Some(c) = next else { break }
+        s.result.generated += 1
+        // A symbolic set can answer membership without enumeration, but its
+        // expression ID is not a valid key for extensional state equality.
+        for i in 0..c.row.len() {
+            let id = c.row[i]
+            let normalized = state_value(mut s.pool, id) catch {
+                e => {
+                    failed_candidate(m, mut s, parent, c, e)
+                    return
+                }
+            }
+            c.row[i] = normalized
+        }
+        let admissible = admissible_state(m, cfg, mut s.pool, c.row, cur, empty, initial) catch {
+            e => { failed_candidate(m, mut s, parent, c, e); return }
+        }
+        let fresh = true
+        if admissible {
+            let key = identity(m, cfg, mut s.pool, s.sym, c.row)?
+            let old = s.seen.lookup(key)
+            if !cfg.temporal.is_empty() && !cfg.view_name.is_empty() && old is .Some(prior) {
+                check_projection(m, cfg, mut s.pool, c.row, s.states[prior].candidate.row)?
+            }
+            if s.record && !initial {
+                let dest = old ?? s.states.len()
+                s.graph[parent - 1].push(Edge { dest, candidate: c.clone() })
+            }
+            fresh = old.is_none()
+            if fresh {
+                s.seen.insert(move key, s.states.len())
+                s.result.distinct += 1
+                if depth > s.result.depth { s.result.depth = depth }
+                if s.record {
+                    s.graph.push([])
+                    s.states.push(State { candidate: c.clone(), parent, depth })
+                }
+            }
+        }
+        let name = ""
+        if fresh {
+            name = violated(m, mut s.pool, cfg.invariants, c.row, empty) catch {
+                e => {
+                    failed_candidate(m, mut s, parent, c, e)
+                    if !initial && e.exit == 75 { s.result.exit = 76 }
+                    if initial && admissible { s.result.queue += 1 }
+                    return
+                }
+            }
+        }
+        if fresh && name.is_empty() {
+            for prop in cfg.always {
+                let holds = property_holds(m, mut s.pool, prop, c.row, empty) catch {
+                    e => { failed_candidate(m, mut s, parent, c, e); return }
+                }
+                if !holds {
+                    name = prop.name.clone()
+                    break
+                }
+            }
+        }
+        if !name.is_empty() {
+            s.result.exit = 12
+            s.result.status = if initial { "invariant-init" } else { "invariant" }
+            s.result.name = name
+            if initial && admissible { s.result.queue += 1 }
+            witness(m, mut s, parent, c)
+            return
+        }
+        if initial && fresh {
+            let property = initial_failure(m, mut s.pool, cfg, c.row, empty) catch {
+                e => { failed_candidate(m, mut s, parent, c, e); return }
+            }
+            if !property.is_empty() {
+                s.result.exit = 13
+                s.result.status = "implied-init"
+                s.result.name = property
+                witness(m, mut s, parent, c)
+                return
+            }
+        }
+        if !initial {
+            for prop in cfg.steps {
+                let holds = property_holds(m, mut s.pool, prop, cur, c.row) catch {
+                    e => { failed_candidate(m, mut s, parent, c, e); return }
+                }
+                if !holds {
+                    s.result.exit = 13
+                    s.result.status = "action-property"
+                    s.result.name = prop.name.clone()
+                    witness(m, mut s, parent, c)
+                    return
+                }
+            }
+        }
+        if admissible && fresh {
+            if !s.record { s.states.push(State { candidate: c, parent, depth }) }
+            s.result.queue += 1
+        }
+    }
+    if initial { s.result.initial = s.states.len() }
+    else if cfg.deadlock && before == s.result.generated {
+        s.result.status = "deadlock"
+        s.result.exit = 11
+        let state = s.states[parent - 1].clone()
+        witness(m, mut s, state.parent, state.candidate)
+    }
+}
+
+pub fn check(source: str, config: str, deadlock: bool) -> ResultData fails { Problem } {
+    provide { Sources.Empty } { check_with_graph(source, config, deadlock, .None)? }
+}
+
+pub fn check_with_graph(source: str, config: str, deadlock: bool, dump: Dump) -> ResultData needs { Sources } fails { Problem } {
+    let pool = Pool {}
+    let (m, cfg) = prepare(source, config, mut pool)?
+    cfg.deadlock = cfg.deadlock && deadlock
+    let s = Search { pool, record: !(dump is .None) || !cfg.temporal.is_empty() }
+    let index: u64 = 0
+    if dump is .Project { name } {
+        let .Some(i) = slot(m, name) else {
+            let reason = if m.vars.is_empty() { "it has no variables" } else { "its variables are ${std.text.join(m.vars, ", ")}" }
+            fail Problem { message: "graph: the specification has no variable $name ($reason).", exit: 1 }
+        }
+        index = i
+    }
+    s.sym = group(m, mut s.pool, cfg.symmetry)?
+    s.result.vars = m.vars.clone()
+    s.result.module_name = m.module_name.clone()
+    let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
+    for pred in m.assumptions {
+        let value = eval(m, mut s.pool, pred, empty, empty, Frame {}) catch {
+            e => fail Problem { message: e.message, exit: if e.exit == 255 { 255 } else { 10 } }
+        }
+        if !truth(value)? {
+            s.result.exit = 10
+            s.result.status = "assumption"
+            return s.result
+        }
+    }
+    expand(m, cfg, mut s, 0)?
+    let cursor: u64 = 0
+    while cursor < s.states.len() && s.result.exit == 0 {
+        cursor += 1
+        s.result.queue -= 1
+        expand(m, cfg, mut s, cursor)?
+    }
+    if s.result.exit == 0 && !cfg.temporal.is_empty() { liveness(m, cfg, mut s)? }
+    let output = match dump {
+        .None => ""
+        .Project { .. } => projected(s, index)
+        .States => dump_states(m, s)
+        .Dot { labels } => dot_graph(m, mut s, labels)
+    }
+    s.result.graph = output
+    s.result
+}
+
+test "stop before evaluating a later failing alternative" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1 \\/ x' = 1 \\div 0\nSafe == x = 0\n===="
+    let r = check(spec, "INIT Init NEXT Next INVARIANT Safe", true)?
+    assert r.status == "invariant"
+    assert r.generated == 2
+    assert r.trace[1].state[0] == "1"
+}

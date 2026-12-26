@@ -1,0 +1,49 @@
+namespace engine
+
+// A check only needs the relative rank of strings that occur in this
+// specification. The rest of TLC's vocabulary never enters the value pool.
+priv fn register(mut pool: Pool, wanted: Map<str, str>, text: str) {
+    if wanted.lookup(text) is .Some(encoded) { let _ = label(mut pool, encoded, .Text) }
+}
+
+priv fn vocabulary_order(mut pool: Pool, wanted: Map<str, str>, table: str) {
+    let words = vocabulary(table)
+    if words.is_empty() { return }
+    for word in words.split("\n") { register(mut pool, wanted, word) }
+}
+
+priv fn order_strings(m: Model, mut pool: Pool, boundary: u64) fails { Problem } {
+    let wanted: Map<str, str> = Map.new()
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        if n.op == "literal" && n.name.starts_with("\"") {
+            let text = std.json.decode<str>(n.name) catch { _ => fail evaluation("Invalid quoted string") }
+            wanted.insert(text.clone(), std.json.encode(text))
+            if i >= boundary { register(mut pool, wanted, text) }
+        }
+        if n.op == "atom" { let _ = label(mut pool, n.name, .Atom) }
+    }
+    if wanted.len() == 0 { return }
+    vocabulary_order(mut pool, wanted, "STATIC")
+    vocabulary_order(mut pool, wanted, "PARSER")
+    for token in m.tokens { register(mut pool, wanted, token) }
+    let modules = m.loaded.clone()
+    modules.push("_TLCTrace")
+    let i: u64 = 0
+    while i < modules.len() {
+        let name = modules[i].clone()
+        vocabulary_order(mut pool, wanted, "$name.tokens")
+        for field in ["extends", "insts"] {
+            for dep in vocabulary("$name.$field").split("\n") {
+                if !dep.is_empty() && !modules.contains(dep) { modules.push(dep.clone()) }
+            }
+        }
+        i += 1
+    }
+    vocabulary_order(mut pool, wanted, "SEMANTIC")
+    for name in modules { vocabulary_order(mut pool, wanted, "$name.strings") }
+    for i in 0..boundary {
+        let n = m.nodes[i]
+        if n.op == "literal" && n.name.starts_with("\"") { let _ = literal(mut pool, n.name)? }
+    }
+}

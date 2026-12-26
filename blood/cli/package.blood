@@ -1,0 +1,6 @@
+Package {
+    name: "cli"
+    entry: "cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [Dep { name: "engine" }]
+}

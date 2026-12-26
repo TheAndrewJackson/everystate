@@ -1,0 +1,144 @@
+namespace engine
+
+pub struct TraceReport {
+    pub exit: u8 = 0
+    pub json: str = ""
+    pub text: str = ""
+}
+
+priv fn action_json(name: str) -> str { if name.is_empty() { "null" } else { std.json.encode(name) } }
+
+priv fn observation_json(ob: Observation) -> str {
+    let fields: Vec<str> = []
+    if !ob.action.is_empty() { fields.push("\"action\":${action_json(ob.action)}") }
+    if !ob.params.is_null() { fields.push("\"params\":${ob.params.encode()}") }
+    if !ob.state.is_null() { fields.push("\"state\":${ob.state.encode()}") }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn trace_counts(log: Log, matched: u64, count: u64) -> str {
+    ",\"observations\":${log.observations.len()},\"ignored\":${log.ignored},\"matched\":$matched,\"candidates\":$count"
+}
+
+priv fn previous(log: Log, matched: u64, count: u64) -> str {
+    if matched == 0 { return ",\"lastMatched\":null" }
+    ",\"lastMatched\":{\"index\":$matched,\"line\":${log.observations[matched - 1].line},\"candidates\":$count}"
+}
+
+priv fn behavior(m: Model, r: Replay, end: u64, mut report: TraceReport) {
+    let path: Vec<u64> = []
+    let index = end
+    while index != 0 {
+        path.push(index)
+        index = r.history[index].parent
+    }
+    path.reverse()
+    report.json.push(",\"vars\":${std.json.encode(m.vars)},\"behavior\":[")
+    report.text.push("The behaviour up to this point is:\n")
+    for i in 0..path.len() {
+        let h = r.history[path[i]]
+        let line = if h.line > 0 { std.text.show(h.line) } else { "null" }
+        if i > 0 { report.json.push(",") }
+        report.json.push("{\"line\":$line,\"action\":${action_json(h.action)},\"state\":{")
+        let location = if h.parent == 0 { "Initial predicate" } else { h.label.clone() }
+        if h.parent != 0 && h.part is .Some(id) { location.push(" ${m.nodes[id].location}") }
+        else if m.defs.get_view(h.action) is .Some(d) { location.push(" ${d.location}") }
+        report.text.push("State ${i + 1}: <$location>\n")
+        for j in 0..h.row.len() {
+            let value = render(r.pool, h.row[j])
+            if j > 0 { report.json.push(",") }
+            report.json.push("${std.json.encode(m.vars[j])}:${std.json.encode(value)}")
+            if h.row.len() > 1 { report.text.push("/\\ ") }
+            report.text.push("${m.vars[j]} = ${pretty(value, 80)}\n")
+        }
+        report.json.push("}}")
+        report.text.push("\n")
+    }
+    report.json.push("]")
+}
+
+priv fn project_observation(m: Model, pool: Pool, row: Vec<u64>, ob: Observation) -> str {
+    let fields: Vec<str> = []
+    for i in ob.fields {
+        fields.push("${std.json.encode(m.vars[i])}:${observed_json(pool, row[i])}")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn no_match(m: Model, r: Replay, log: Log, matched: u64, found: Matches, hidden_hint: u64) -> TraceReport {
+    let ob = log.observations[matched]
+    let line = ob.line
+    let initial = matched == 0 && ob.action.is_empty()
+    let count = if matched == 0 { 0u64 } else { r.frontier.len() }
+    let enabled: Vec<str> = []
+    let before: Vec<str> = []
+    let nearest: Vec<str> = []
+    let hints: Vec<str> = []
+    let detail = ""
+    let offered = false
+    let other_params = ""
+    let best = ob.fields.len() + 1
+    for id in r.frontier {
+        if id == 0 { continue }
+        let state = project_observation(m, r.pool, r.history[id].row, ob)
+        if !before.contains(state) { before.push(move state) }
+    }
+    for id in found.enabled {
+        let h = r.history[id]
+        let produced = project_observation(m, r.pool, h.row, ob)
+        let agrees_all = consistent(m, r.pool, ob, h.row)
+        if !h.action.is_empty() {
+            let entry = "{\"action\":${action_json(h.label)},\"produces\":$produced,\"matchesState\":$agrees_all}"
+            if !enabled.contains(entry) { enabled.push(move entry) }
+        }
+        if !ob.action.is_empty() && ob.action != h.action { continue }
+        offered = true
+        if !ob.params.is_null() { other_params = h.label[h.action.len()..h.label.len()].clone() }
+        let diffs: Vec<str> = []
+        let text = ""
+        for i in ob.fields {
+            let .Some(value) = ob.state.get_view(m.vars[i]) else { continue }
+            if agrees(r.pool, h.row[i], value) { continue }
+            let expected = observed_json(r.pool, h.row[i])
+            let observed = value.encode()
+            diffs.push("{\"var\":${std.json.encode(m.vars[i])},\"observed\":$observed,\"expected\":$expected}")
+            text.push("${h.label}: ${m.vars[i]} is $expected in the spec, $observed in the trace\n")
+        }
+        if diffs.len() < best { best = diffs.len(); nearest.clear(); detail = text }
+        let pair = "{\"action\":${action_json(h.label)},\"differs\":[${std.text.join(diffs, ",")}]}"
+        if diffs.len() == best && !nearest.contains(pair) { nearest.push(move pair) }
+    }
+    let message = if initial { "No initial state of the spec has the observed values." }
+        else if ob.action.is_empty() { "No step of the spec produces the observed values." }
+        else if !offered { "${ob.action} cannot happen here: the spec does not allow it in the state the trace has reached." }
+        else if !other_params.is_empty() { "${ob.action} cannot happen here with these parameters; the spec allows it with $other_params." }
+        else { "${ob.action} can happen here, but it does not produce the observed values." }
+    let report = TraceReport { exit: 20 }
+    let status = "mismatch"
+    if found.overflow {
+        status = "limit"
+        message = "Too many candidate states."
+        hints.push("Rerun with a larger -limit.")
+        report.exit = 22
+    }
+    if found.stutter { hints.push("This observation repeats a possible state, rerun with -stutter.") }
+    if hidden_hint > 0 { hints.push("The trace matches with unlogged steps, rerun with -hidden $hidden_hint.") }
+    if !found.constrained.is_empty() { hints.push("The constraint ${found.constrained} excludes this step, rerun with -noconstraints.") }
+    report.json = "{\"status\":\"$status\",\"message\":${std.json.encode(message)},\"line\":$line"
+    report.json.push(trace_counts(log, matched, count))
+    report.json.push(",\"failed\":{\"index\":${matched + 1},\"line\":$line,\"observation\":${observation_json(ob)}}")
+    report.json.push(previous(log, matched, count))
+    if !found.overflow {
+        report.json.push(",\"before\":[${std.text.join(before, ",")}],\"nearest\":[${std.text.join(nearest, ",")}],\"enabled\":[${std.text.join(enabled, ",")}]")
+    }
+    report.text = "Error: Trace does not conform to ${m.module_name}: line $line (observation ${matched + 1} of ${log.observations.len()}) cannot be matched.\n$message\n"
+    if matched > 0 {
+        let noun = if count == 1 { "state" } else { "states" }
+        report.text.push("last matched: line ${log.observations[matched - 1].line} ($count spec $noun consistent with the trace up to there)\n")
+    }
+    report.text.push(detail)
+    if !hints.is_empty() { report.json.push(",\"hints\":${std.json.encode(hints)}") }
+    for hint in hints { report.text.push("$hint\n") }
+    report.json.push("}")
+    report
+}

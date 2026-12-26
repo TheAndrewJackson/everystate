@@ -1,0 +1,236 @@
+namespace engine
+
+priv struct Observation {
+    line: u64
+    action: str = ""
+    params: std.json.Value = .Null
+    state: std.json.Value = .Null
+    fields: Vec<u64> = []
+}
+
+priv struct Log {
+    observations: Vec<Observation> = []
+    ignored: u64 = 0
+    line: u64 = 1
+    actions: Vec<str> = []
+    hidden: Vec<str> = []
+    owners: Vec<str> = []
+}
+
+priv fn trace_error(message: str) -> Problem { Problem { message: message.clone(), exit: 21 } }
+
+priv fn object_keys(obj: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if obj is .Object { keys, .. } {
+        for i in 0..obj.len() { names.push(keys[i].clone()) }
+    }
+    names
+}
+
+priv fn value_key(pool: Pool, v: Value, i: u64) -> str {
+    if v.kind == .Tuple { return std.text.show(i + 1) }
+    let key = pool.values[v.keys[i]]
+    if key.kind == .Text { return std.json.decode<str>(key.text) ?? "" }
+    render(pool, v.keys[i])
+}
+
+// A partial record can match several members. Find a one-to-one assignment
+// by moving an earlier match along an augmenting path when necessary.
+priv fn pair_member(pool: Pool, items: Vec<u64>, obs: std.json.Value, index: u64, mut seen: Vec<bool>, mut matched: Vec<u64>) -> bool {
+    let .Some(j) = obs.at_view(index) else { return false }
+    for i in 0..items.len() {
+        if seen[i] || !agrees(pool, items[i], j) { continue }
+        seen[i] = true
+        let previous = matched[i]
+        if previous == 0 || pair_member(pool, items, obs, previous - 1, mut seen, mut matched) {
+            matched[i] = index + 1
+            return true
+        }
+    }
+    false
+}
+
+priv fn agrees(pool: Pool, id: u64, j: std.json.Value) -> bool {
+    let v = pool.values[id]
+    match v.kind {
+        .Bool => j.as_bool() == .Some(v.number == 1)
+        .Int => j.as_f64() == .Some(v.number.to_f64())
+        .Atom => j.as_str() == .Some(v.text.clone())
+        .Text => j.is_str() && j.encode() == v.text
+        .Tuple | .Function => {
+            if j.is_array() && v.kind == .Tuple {
+                if j.len() != v.items.len() { return false }
+                for i in 0..j.len() {
+                    let .Some(item) = j.at_view(i) else { return false }
+                    if !agrees(pool, v.items[i], item) { return false }
+                }
+                return true
+            }
+            if !j.is_object() { return false }
+            let partial = j.get_view("...").is_some()
+            let count: u64 = if partial { 1 } else { 0 }
+            for i in 0..v.items.len() {
+                let key = value_key(pool, v, i)
+                if j.get_view(key) is .Some(item) {
+                    if !agrees(pool, v.items[i], item) { return false }
+                    count += 1
+                } else if !partial { return false }
+            }
+            count == j.len()
+        }
+        .Set => {
+            if !j.is_array() || j.len() != v.items.len() { return false }
+            let matched: Vec<u64> = Vec.filled(j.len(), 0)
+            for i in 0..j.len() {
+                let seen: Vec<bool> = Vec.filled(j.len(), false)
+                if !pair_member(pool, v.items, j, i, mut seen, mut matched) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn observed_json(pool: Pool, id: u64) -> str {
+    let v = pool.values[id]
+    match v.kind {
+        .Bool => std.json.encode(v.number == 1)
+        .Atom => std.json.encode(v.text)
+        .Tuple | .Set => {
+            let values: Vec<str> = []
+            for x in v.items { values.push(observed_json(pool, x)) }
+            "[${std.text.join(values, ",")}]"
+        }
+        .Function => {
+            let fields: Vec<str> = []
+            for i in 0..v.items.len() {
+                let name = std.json.encode(value_key(pool, v, i))
+                fields.push("$name:${observed_json(pool, v.items[i])}")
+            }
+            "{${std.text.join(fields, ",")}}"
+        }
+        .Int | .Text => render(pool, id)
+        _ => std.json.encode(render(pool, id))
+    }
+}
+
+priv fn hidden_calls(m: Model, id: u64, owner: str, mut log: Log, mut seen: Set<u64>) {
+    if !seen.insert(id) { return }
+    let n = m.nodes[id]
+    if n.op == "\\/" {
+        for child in n.args { hidden_calls(m, child, owner, mut log, mut seen) }
+    } else if n.op == "\\E" { hidden_calls(m, n.args[1], owner, mut log, mut seen) }
+    else if n.op == "local" { hidden_calls(m, n.args[0], owner, mut log, mut seen) }
+    else if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
+        log.hidden.push(n.name.clone())
+        log.owners.push(owner.clone())
+        hidden_calls(m, d.body, owner, mut log, mut seen)
+    }
+}
+
+priv fn action_names(m: Model, id: u64, owner: str, mut log: Log) {
+    let n = m.nodes[id]
+    if n.op == "\\/" {
+        for child in n.args { action_names(m, child, owner, mut log) }
+        return
+    }
+    if n.op == "local" { action_names(m, n.args[0], n.name, mut log); return }
+    if n.op == "\\E" {
+        let domain = m.nodes[n.args[0]]
+        if depends_on_state(m, n.args[0]) {
+            let seen: Set<u64> = Set.new()
+            hidden_calls(m, n.args[1], owner, mut log, mut seen)
+        } else if domain.op != "{" || !domain.args.is_empty() {
+            action_names(m, n.args[1], owner, mut log)
+            return
+        }
+    }
+    let name = if n.op == "ref" { n.name.clone() } else { owner.clone() }
+    if !log.actions.contains(name) { log.actions.push(move name) }
+}
+
+priv fn observe(m: Model, mut log: Log, entry: std.json.Value) fails { Problem } {
+    if !entry.is_object() { fail trace_error("Expected a JSON object") }
+    let ob = Observation { line: log.line }
+    if entry.get_view("action") is .Some(action) && !action.is_null() {
+        let .Some(name) = action.as_str() else { fail trace_error("Expected an action name") }
+        if !log.actions.contains(name) {
+            let owners: Vec<str> = []
+            for i in 0..log.hidden.len() {
+                if log.hidden[i] == name && !owners.contains(log.owners[i]) { owners.push(log.owners[i].clone()) }
+            }
+            owners.sort_by { a, b => a.cmp(b) }
+            let hint = ""
+            if !owners.is_empty() {
+                hint = "\n$name is applied under an \\E over a set that depends on the state, so its steps are part of ${std.text.join(owners, ", ")}. To make it an action, move the \\E into its definition."
+            }
+            fail trace_error("\"$name\" is not an action of ${m.module_name}. Its actions are: ${std.text.join(log.actions, ", ")}.$hint")
+        }
+        ob.action = name
+    }
+    if entry.get_view("params") is .Some(params) {
+        let .Some(d) = m.defs.get_view(ob.action) else { fail trace_error("Missing action") }
+        if d.params.is_empty() || (!params.is_array() && !params.is_object()) {
+            fail trace_error("\"params\" cannot be checked for action ${ob.action}")
+        }
+        for key in object_keys(params) {
+            if !d.params.contains(key) { fail trace_error("Unknown parameter $key") }
+        }
+        ob.params = params.to_owned()
+    }
+    if entry.get_view("state") is .Some(state) {
+        if !state.is_object() { fail trace_error("Expected a state object") }
+        ob.state = state.to_owned()
+        for key in object_keys(state) {
+            let .Some(index) = slot(m, key) else {
+                fail trace_error("\"$key\" is not a variable of ${m.module_name}. Its variables are: ${std.text.join(m.vars, ", ")}.")
+            }
+            if ob.fields.contains(index) { fail trace_error("Duplicate variable $key") }
+            ob.fields.push(index)
+        }
+    } else if ob.action.is_empty() {
+        log.ignored += 1
+        return
+    }
+    log.observations.push(move ob)
+}
+
+priv fn read_trace(m: Model, cfg: Config, text: str, mut log: Log) fails { Problem } {
+    action_names(m, definition(m, cfg.next)?, cfg.next, mut log)
+    log.actions.sort_by { a, b => a.cmp(b) }
+    if log.actions.is_empty() { log.actions.push(cfg.next.clone()) }
+    let data = if text.starts_with("﻿") { text[3..text.len()].clone() } else { text.clone() }
+    if data.trim_start().starts_with("[") {
+        let entries = std.json.Value.parse(data) catch { _ => fail trace_error("Invalid JSON array") }
+        let depth: u64 = 0
+        let index: u64 = 0
+        let quoted = false
+        let escaped = false
+        for c in data.chars() {
+            if c == '\n' { log.line += 1 }
+            if escaped { escaped = false; continue }
+            if quoted && c == '\\' { escaped = true; continue }
+            if c == '"' { quoted = !quoted }
+            if quoted { continue }
+            if c == '{' || c == '[' {
+                if depth == 1 {
+                    let .Some(item) = entries.at_view(index) else { fail trace_error("Invalid trace entry") }
+                    observe(m, mut log, item)?
+                    index += 1
+                }
+                depth += 1
+            }
+            if c == '}' || c == ']' { depth -= 1 }
+        }
+        if index != entries.len() { fail trace_error("Expected an array of objects") }
+    } else {
+        for line in data.split("\n") {
+            if !line.trim().is_empty() {
+                let item = std.json.Value.parse(line) catch { _ => fail trace_error("Invalid JSON at line ${log.line}") }
+                observe(m, mut log, item)?
+            }
+            log.line += 1
+        }
+    }
+    if log.observations.is_empty() { fail trace_error("No observations in trace") }
+}

@@ -1,0 +1,414 @@
+namespace engine
+
+priv struct Config {
+    init: str = ""
+    view_name: str = ""
+    symmetry: str = ""
+    next: str = ""
+    spec: str = ""
+    invariants: Vec<str> = []
+    constraints: Vec<str> = []
+    action_constraints: Vec<str> = []
+    properties: Vec<str> = []
+    initially: Vec<Eventual> = []
+    fair: Vec<Fairness> = []
+    temporal: Vec<Eventual> = []
+    always: Vec<Eventual> = []
+    steps: Vec<Eventual> = []
+    deadlock: bool = true
+}
+
+priv fn config_error(message: str) -> Problem {
+    Problem { message: message.clone(), exit: 151 }
+}
+
+@overflow(wrap)
+priv fn variable_bucket(name: str, capacity: u64) -> u64 {
+    let hash: u32 = 0
+    for c in name.chars() { hash = 31 * hash + c }
+    (hash & 0x7fffffff).to_u64() % capacity
+}
+
+pub service Sources {
+    fn load(name: str) -> Option<str>
+}
+
+pub layer Sources.Empty: Sources {
+    fn load(_name: str) -> Option<str> { .None }
+}
+
+priv fn load_module(source: str, expected: str, move model: Model) -> Model needs { Sources } fails { Problem } {
+    let p = Parser { tokens: lex(source)?, model }
+    while !peek(p).is_empty() && peek(p) != "----" { p.at += 1 }
+    expect_token(mut p, "----")?
+    expect_token(mut p, "MODULE")?
+    let root = ident(mut p)?
+    for token in p.tokens { p.model.tokens.push(token.text.clone()) }
+    if !expected.is_empty() && root != expected { fail syntax(p, "Expected MODULE $expected") }
+    if p.model.loading.len() >= 64 || p.model.loading.contains(root) { fail syntax(p, "Circular or too deep EXTENDS chain") }
+    p.model.loading.push(root.clone())
+    expect_token(mut p, "----")?
+    if eat(mut p, "EXTENDS") {
+        let modules = names(mut p)?
+        for name in modules {
+            if p.model.loaded.contains(name) { continue }
+            let count: u64 = match name {
+                "Naturals" => 12
+                "Integers" => 14
+                "Sequences" => 8
+                "FiniteSets" => 2
+                "TLC" | "TLCExt" => 14
+                _ => {
+                    let .Some(text) = Sources.load(name) else { fail syntax(p, "Cannot find source file for module $name") }
+                    let previous = std.mem.replace(mut p.model, Model {})
+                    p.model = load_module(text, name, move previous)?
+                    continue
+                }
+            }
+            p.model.symbols += count
+            p.model.loaded.push(name.clone())
+        }
+    }
+    p.model.module_name = root.clone()
+    let recursive: Set<str> = Set.new()
+    while !eat(mut p, "====") {
+        if eat(mut p, "----") { continue }
+        let local = eat(mut p, "LOCAL")
+        if eat(mut p, "INSTANCE") {
+            import_instance(mut p, "")?
+        } else if eat(mut p, "RECURSIVE") {
+            while true {
+                let _ = recursive.insert(ident(mut p)?)
+                if eat(mut p, "(") {
+                    expect_token(mut p, "_")?
+                    while eat(mut p, ",") { expect_token(mut p, "_")? }
+                    expect_token(mut p, ")")?
+                }
+                if !eat(mut p, ",") { break }
+            }
+        } else if eat(mut p, "VARIABLES") || eat(mut p, "VARIABLE") {
+            let vars = names(mut p)?
+            for name in move vars {
+                if p.model.vars.contains(name) { fail syntax(p, "Duplicate variable $name") }
+                p.model.vars.push(move name)
+            }
+        } else if eat(mut p, "CONSTANT") || eat(mut p, "CONSTANTS") {
+            while true {
+                let name = ident(mut p)?
+                if p.model.constants.contains(name) || p.model.vars.contains(name) || p.model.defs.contains(name) {
+                    fail syntax(p, "Duplicate constant $name")
+                }
+                let arity: u64 = 0
+                if eat(mut p, "(") {
+                    expect_token(mut p, "_")?
+                    arity += 1
+                    while eat(mut p, ",") { expect_token(mut p, "_")?; arity += 1 }
+                    expect_token(mut p, ")")?
+                }
+                p.model.arities.insert(name.clone(), arity)
+                p.model.constants.push(move name)
+                if !eat(mut p, ",") { break }
+            }
+        } else if peek(p) == "ASSUME" || peek(p) == "ASSUMPTION" || peek(p) == "AXIOM" || peek(p) == "THEOREM" || peek(p) == "LEMMA" {
+            let kind = take(mut p)?
+            let name = ""
+            if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == "==" {
+                name = ident(mut p)?
+                p.at += 1
+                if p.model.defs.contains(name) { fail syntax(p, "Duplicate definition $name") }
+            }
+            let pred = expr(mut p, 1)?
+            if kind == "THEOREM" || kind == "LEMMA" {
+                let locals: Vec<str> = []
+                let resolved: Set<Vec<u8>> = Set.new()
+                resolve(p.model, pred, mut locals, mut resolved, 0)?
+            }
+            if kind == "ASSUME" || kind == "ASSUMPTION" { p.model.assumptions.push(pred) }
+            if !name.is_empty() { p.model.defs.insert(move name, Definition { body: pred }) }
+        } else {
+            let name = ident(mut p)?
+            if p.model.defs.contains(name) || p.private_names.contains(name) || p.model.vars.contains(name) {
+                fail syntax(p, "Duplicate definition $name")
+            }
+            // A RECURSIVE declaration establishes visibility before its definition.
+            if local && !recursive.contains(name) {
+                let internal = "$root#$name"
+                p.private_names.insert(move name, internal.clone())
+                name = internal
+            }
+            let params: Vec<str> = []
+            if eat(mut p, "(") {
+                params = names(mut p)?
+                expect_token(mut p, ")")?
+            }
+            let header: Option<Node> = .None
+            if params.is_empty() && eat(mut p, "[") {
+                header = .Some(function_header(mut p)?)
+                expect_token(mut p, "]")?
+            }
+            expect_token(mut p, "==")?
+            if header.is_none() && eat(mut p, "INSTANCE") {
+                if !params.is_empty() { fail syntax(p, "Parameterized module instances are unsupported") }
+                import_instance(mut p, name)?
+                continue
+            }
+            let first = p.tokens[p.at].clone()
+            let body = expr(mut p, 1)?
+            if header is .Some(f) {
+                f.args.push(body)
+                body = add(mut p, move f)
+            }
+            let last = p.tokens[p.at - 1].clone()
+            let end = last.col + last.text.len() - 1
+            let location = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
+            p.model.defs.insert(move name, Definition { body, params, location, owner: root.clone() })
+        }
+    }
+    let _ = p.model.loading.pop() ?? ""
+    p.model.loaded.push(root.clone())
+    p.model
+}
+
+// Resolve replacements in the importing module before copying the child.
+// A replacement keeps its original child indices, even when another WITH
+// clause binds a name it mentions. Substitutions are simultaneous.
+priv fn import_instance(mut p: Parser, prefix: str) needs { Sources } fails { Problem } {
+    let imported = ident(mut p)?
+    let .Some(text) = Sources.load(imported) else { fail syntax(p, "Cannot find source file for module $imported") }
+    let child = load_module(text, imported, Model { loading: p.model.loading.clone() })?
+    let replacements: Map<str, u64> = Map.new()
+    if eat(mut p, "WITH") {
+        while true {
+            let name = ident(mut p)?
+            if !child.vars.contains(name) && !child.constants.contains(name) {
+                fail syntax(p, "Unknown parameter $name of $imported")
+            }
+            if replacements.contains(name) { fail syntax(p, "Repeated substitution for $name") }
+            if (child.arities.lookup(name) ?? 0) != 0 { fail syntax(p, "Operator substitutions are unsupported") }
+            expect_token(mut p, "<-")?
+            let id = expr(mut p, 1)?
+            if child.vars.contains(name) {
+                let value = p.model.nodes[id]
+                if value.op != "ref" || !p.model.vars.contains(value.name) {
+                    // ENABLED and fairness can bind a primed variable independently
+                    // of its replacement. Simple expression substitution loses it.
+                    for node in child.nodes {
+                        if node.op == "ENABLED" || node.op == "fair" {
+                            fail syntax(p, "Non-variable substitution under ENABLED or fairness is unsupported")
+                        }
+                    }
+                }
+            }
+            replacements.insert(move name, id)
+            if !eat(mut p, ",") { break }
+        }
+    }
+    instantiate(mut p.model, prefix, child, replacements)?
+}
+
+priv fn instantiate(mut m: Model, prefix: str, child: Model, replacements: Map<str, u64>) fails { Problem } {
+    for name in child.vars {
+        if replacements.contains(name) { continue }
+        if !m.vars.contains(name) { fail Problem { message: "Missing variable $name for instance $prefix" } }
+    }
+    for name in child.constants {
+        if replacements.contains(name) { continue }
+        if !m.constants.contains(name) && !m.defs.contains(name) { fail Problem { message: "Missing constant $name for instance $prefix" } }
+        let arity = if m.defs.get_view(name) is .Some(d) { d.params.len() } else { m.arities.lookup(name) ?? 0 }
+        if arity != (child.arities.lookup(name) ?? 0) { fail Problem { message: "Wrong arity for $name in instance $prefix" } }
+    }
+    let offset = m.nodes.len()
+    for t in child.tokens { m.tokens.push(t.clone()) }
+    for module_id in child.loaded { if !m.loaded.contains(module_id) { m.loaded.push(module_id.clone()) } }
+    for original in child.nodes {
+        if original.op == "ref" && replacements.lookup(original.name) is .Some(id) {
+            if !original.args.is_empty() { fail Problem { message: "Expected a value parameter" } }
+            let replacement = m.nodes[id].clone()
+            m.nodes.push(move replacement)
+            continue
+        }
+        let node = original.clone()
+        if !prefix.is_empty() && node.op == "ref" && child.defs.contains(node.name) { node.name = "$prefix!${original.name}" }
+        for arg in mut node.args { arg += offset }
+        m.nodes.push(move node)
+    }
+    for name in child.defs.keys_view() {
+        let .Some(d) = child.defs.get_view(name) else { fail Problem { message: "Missing operator $name" } }
+        let key = if prefix.is_empty() { name.clone() } else { "$prefix!$name" }
+        if m.defs.contains(key) { fail Problem { message: "Duplicate operator $key" } }
+        m.defs.insert(move key, Definition {
+            body: d.body + offset, params: d.params.clone(), location: d.location.clone()
+            owner: d.owner.clone(), instance: d.instance || replacements.len() > 0
+        })
+    }
+    for id in child.assumptions { m.assumptions.push(id + offset) }
+}
+
+priv fn module_source(source: str) -> Model needs { Sources } fails { Problem } {
+    let m = load_module(source, "", Model {})?
+    // SANY's symbol table starts with 11 buckets and grows at 75%.
+    let symbols = m.symbols + m.vars.len() + m.constants.len() + m.defs.len()
+    let capacity: u64 = 11
+    while symbols > capacity * 3 / 4 { capacity = 2 * capacity + 1 }
+    m.vars.sort_by { a, b => variable_bucket(a, capacity).cmp(variable_bucket(b, capacity)) }
+    m
+}
+
+priv fn section(s: str) -> bool {
+    match s {
+        "VIEW" | "SYMMETRY" | "INIT" | "NEXT" | "SPECIFICATION" | "CHECK_DEADLOCK" | "INVARIANT" | "INVARIANTS" |
+        "CONSTANT" | "CONSTANTS" | "CONSTRAINT" | "CONSTRAINTS" | "ACTION_CONSTRAINT" |
+        "ACTION_CONSTRAINTS" | "PROPERTY" | "PROPERTIES" => true
+        _ => false
+    }
+}
+
+priv fn constant(mut p: Parser) -> u64 fails { Problem } {
+    if eat(mut p, "{") {
+        let items: Vec<u64> = []
+        if !eat(mut p, "}") {
+            items.push(constant(mut p)?)
+            while eat(mut p, ",") { items.push(constant(mut p)?) }
+            expect_token(mut p, "}")?
+        }
+        return add(mut p, Node { op: "{", args: items })
+    }
+    let value = take(mut p)?
+    let kind = if letter(value.byte(0)) && value != "TRUE" && value != "FALSE" { "atom" } else { "literal" }
+    add(mut p, Node { op: kind, name: value })
+}
+
+// An override of an extended definition also reaches each instance of
+// the same definition. Use the replacement in that instance's scope.
+priv fn override_instances(mut m: Model, name: str, target: str, replacement: Definition) fails { Problem } {
+    let .Some(original) = m.defs.get_view(name) else { return }
+    let owner = original.owner.clone()
+    if owner.is_empty() { return }
+    let targets: Vec<str> = []
+    for key in m.defs.keys_view() {
+        if key.ends_with("!$name") && m.defs.get_view(key) is .Some(d) && d.owner == owner {
+            targets.push(key.clone())
+        }
+    }
+    for key in targets {
+        let prefix = key[0..key.len() - name.len()].clone()
+        let value = if replacement.owner == owner {
+            let .Some(local) = m.defs.get_view("$prefix$target") else { fail config_error("Missing instance of $target") }
+            local.to_owned()
+        } else { replacement.clone() }
+        m.defs.insert(key.clone(), move value)
+    }
+}
+
+priv fn configure(mut p: Parser) -> Config fails { Problem } {
+    let cfg = Config {}
+    while !peek(p).is_empty() {
+        let key = take(mut p)?
+        match key {
+            "VIEW" => cfg.view_name = ident(mut p)?
+            "SYMMETRY" => cfg.symmetry = ident(mut p)?
+            "INIT" => cfg.init = ident(mut p)?
+            "NEXT" => cfg.next = ident(mut p)?
+            "SPECIFICATION" => cfg.spec = ident(mut p)?
+            "CHECK_DEADLOCK" => {
+                let option = take(mut p)?
+                if option != "TRUE" && option != "FALSE" { fail config_error("Invalid CHECK_DEADLOCK value") }
+                cfg.deadlock = option == "TRUE"
+            }
+            _ => {
+                if !section(key) { fail config_error("Unsupported configuration entry $key") }
+                while !peek(p).is_empty() && !section(peek(p)) {
+                    let name = ident(mut p)?
+                    match key {
+                        "INVARIANT" | "INVARIANTS" => cfg.invariants.push(move name)
+                        "CONSTRAINT" | "CONSTRAINTS" => cfg.constraints.push(move name)
+                        "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => cfg.action_constraints.push(move name)
+                        "PROPERTY" | "PROPERTIES" => cfg.properties.push(move name)
+                        _ => {
+                            if eat(mut p, "<-") {
+                                let target = ident(mut p)?
+                                let .Some(d) = p.model.defs.get_view(target) else { fail config_error("Unknown substitution $target") }
+                                let arity = if p.model.defs.get_view(name) is .Some(old) { old.params.len() }
+                                    else if name == "Seq" { 1u64 } else if name == "Nat" { 0u64 }
+                                    else {
+                                        let .Some(required) = p.model.arities.lookup(name) else { fail config_error("Unknown substitution $name") }
+                                        required
+                                    }
+                                if arity != d.params.len() { fail config_error("Invalid substitution for $name") }
+                                let replacement = d.to_owned()
+                                override_instances(mut p.model, name, target, replacement)?
+                                p.model.defs.insert(move name, move replacement)
+                                continue
+                            }
+                            if !p.model.constants.contains(name) || p.model.defs.contains(name) || (p.model.arities.lookup(name) ?? 0) != 0 {
+                                fail config_error("Unexpected constant $name")
+                            }
+                            expect_token(mut p, "=")?
+                            let body = constant(mut p)?
+                            p.model.defs.insert(move name, Definition { body })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for name in p.model.constants {
+        if !p.model.defs.contains(name) { fail config_error("The constant $name was not assigned a value") }
+    }
+    cfg
+}
+
+priv fn definition(m: Model, name: str) -> u64 fails { Problem } {
+    let .Some(d) = m.defs.get_view(name) else { fail config_error("Unknown operator $name") }
+    if !d.params.is_empty() { fail config_error("Expected a predicate, got $name") }
+    d.body
+}
+
+priv fn split_spec(m: Model, id: u64, mut cfg: Config, mut pool: Pool, frame: Frame, depth: u64) fails { Problem } {
+    if depth > 100 { fail config_error("Recursive specification") }
+    let n = m.nodes[id]
+    if n.op == "/\\" {
+        for arg in n.args { split_spec(m, arg, mut cfg, mut pool, frame, depth + 1)? }
+    } else if n.op == "[]" && m.nodes[n.args[0]].op == "box" && cfg.next.is_empty() {
+        let action = m.nodes[m.nodes[n.args[0]].args[0]]
+        if action.op != "ref" || !action.args.is_empty() { fail config_error("Expected a named action") }
+        cfg.next = action.name.clone()
+    } else if n.op == "fair" {
+        if cfg.fair.len() >= 63 { fail config_error("Too many fairness clauses") }
+        cfg.fair.push(Fairness { action: n.args[1], vars: n.args[0], scope: frame.clone(), strong: n.name.starts_with("SF_") })
+    } else if n.op == "\\A" && !depends_on_state(m, n.args[0]) {
+        let empty = Vec.filled<u64>(m.vars.len(), 0)
+        let domain = eval(m, mut pool, n.args[0], empty, empty, frame)?
+        let xs = elements(mut pool, domain)?
+        for v in xs { split_spec(m, n.args[1], mut cfg, mut pool, bind_pattern(pool, frame, n, v)?, depth + 1)? }
+    } else if n.op == "ref" && n.args.is_empty() && mentions(m, id, true) {
+        split_spec(m, definition(m, n.name)?, mut cfg, mut pool, frame, depth + 1)?
+    } else if n.op == "ref" && n.args.is_empty() && cfg.init.is_empty() && frame.locals.is_empty() {
+        cfg.init = n.name.clone()
+    } else { fail config_error("Unsupported specification conjunct") }
+}
+
+priv fn prepare(source: str, config: str, mut pool: Pool) -> (Model, Config) needs { Sources } fails { Problem } {
+    let p = Parser { tokens: lex(config)?, model: module_source(source)? }
+    let first_config_node = p.model.nodes.len()
+    let cfg = configure(mut p) catch { Problem { message, .. } => fail config_error(message) }
+    validate(p.model)?
+    order_strings(p.model, mut pool, first_config_node)?
+    if !cfg.spec.is_empty() {
+        if !cfg.init.is_empty() || !cfg.next.is_empty() { fail config_error("SPECIFICATION conflicts with INIT or NEXT") }
+        let id = definition(p.model, cfg.spec)?
+        split_spec(p.model, id, mut cfg, mut pool, Frame {}, 0)?
+    }
+    let _ = definition(p.model, cfg.init)?
+    let _ = definition(p.model, cfg.next)?
+    for name in cfg.invariants { let _ = definition(p.model, name)? }
+    for name in cfg.constraints { let _ = definition(p.model, name)? }
+    for name in cfg.action_constraints { let _ = definition(p.model, name)? }
+    let properties = cfg.properties.clone()
+    for name in properties { property(p.model, mut cfg, mut pool, Frame {}, name, name, definition(p.model, name)?, 0)? }
+    if !cfg.view_name.is_empty() && !cfg.symmetry.is_empty() { fail config_error("VIEW with symmetry is not implemented") }
+    if !cfg.temporal.is_empty() && !cfg.symmetry.is_empty() {
+        fail config_error("Temporal checking of a reduced graph is not implemented")
+    }
+    (p.model, cfg)
+}

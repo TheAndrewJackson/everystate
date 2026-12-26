@@ -1,0 +1,90 @@
+namespace engine
+
+pub fn json(r: ResultData, extended: bool) -> str {
+    let out = "{\"status\":${std.json.encode(r.status)}"
+    if !r.message.is_empty() { out.push(",\"message\":${std.json.encode(r.message)}") }
+    if extended && r.exit == 14 { out.push(",\"code\":2132") }
+    if !r.name.is_empty() { out.push(",\"name\":${std.json.encode(r.name)}") }
+    if r.sim is .Some(opts) {
+        out.push(",\"mode\":\"simulate\",\"generated\":${r.generated},\"distinct\":-1,\"queue\":-1,\"depth\":${r.depth}")
+        out.push(",\"traces\":${r.traces},\"seed\":${opts.seed},\"aril\":${opts.aril}")
+    } else {
+        out.push(",\"generated\":${r.generated},\"distinct\":${r.distinct},\"queue\":${r.queue},\"depth\":${r.depth}")
+    }
+    if r.status == "liveness" {
+        out.push(",\"loopTo\":${r.loop_to}")
+        if extended {
+            out.push(",\"loopAction\":")
+            out.push(if r.loop_action.is_empty() { "null" } else { std.json.encode(r.loop_action) })
+        }
+    }
+    if extended { out.push(",\"vars\":${std.json.encode(r.vars)}") }
+    if !r.trace.is_empty() {
+        out.push(",\"trace\":[")
+        for i in 0..r.trace.len() {
+            let item = r.trace[i]
+            if i > 0 { out.push(",") }
+            out.push("{\"action\":")
+            out.push(if item.action.is_empty() { "null" } else { std.json.encode(item.action) })
+            out.push(",\"state\":{")
+            for j in 0..r.vars.len() {
+                if j > 0 { out.push(",") }
+                out.push(std.json.encode(r.vars[j]))
+                out.push(":")
+                out.push(std.json.encode(item.state[j]))
+            }
+            out.push("}}")
+        }
+        out.push("]")
+    }
+    if extended { out.push(",\"exit\":${r.exit}") }
+    if extended && !r.graph.is_empty() { out.push(",\"graph\":"); out.push(r.graph) }
+    out.push("}")
+    out
+}
+
+pub fn problem_json(e: Problem, extended: bool) -> str {
+    let kind = if e.exit == 77 { "tautology" } else if e.exit == 151 || e.exit == 1 { "config" } else { "parse" }
+    let out = if e.exit == 75 || e.exit == 14 || e.exit == 255 || e.exit == 10 { "{\"status\":\"error\"" } else { "{\"status\":\"setup-error\",\"kind\":\"$kind\"" }
+    out.push(",\"message\":${std.json.encode(e.message)}")
+    if extended { out.push(",\"exit\":${e.exit}") }
+    out.push("}")
+    out
+}
+
+pub fn summary(r: ResultData) -> str {
+    let out = ""
+    match r.status {
+        "error" => out.push("Error: ${r.message}\n")
+        "ok" => out.push("Model checking completed. No error has been found.\n")
+        "action-property" => out.push("Error: Action property ${r.name} is violated.\n")
+        "implied-init" => out.push("Error: Property ${r.name} is violated by the initial state.\n")
+        "liveness" => out.push("Error: Temporal property ${r.name} is violated.\n")
+        "deadlock" => out.push("Error: Deadlock reached.\n")
+        "invariant" => out.push("Error: Invariant ${r.name} is violated.\n")
+        "invariant-init" => out.push("Error: Invariant ${r.name} is violated by the initial state:\n")
+        "assumption" => out.push("Error: Assumption is false.\n")
+        _ => out.push("Error: ${r.status}\n")
+    }
+    if !r.trace.is_empty() { out.push("Error: The behavior up to this point is:\n") }
+    for i in 0..r.trace.len() {
+        let item = r.trace[i]
+        out.push("State ${i + 1}: <${item.location}>\n")
+        for j in 0..r.vars.len() {
+            if r.vars.len() > 1 { out.push("/\\ ") }
+            out.push("${r.vars[j]} = ${pretty(item.state[j], 80)}\n")
+        }
+        out.push("\n")
+    }
+    if r.status == "liveness" {
+        if r.loop_to < 0 { out.push("State ${r.trace.len() + 1}: Stuttering\n") }
+        else { out.push("Back to state ${r.loop_to + 1}: <${r.loop_action}>\n") }
+    }
+    if r.sim is .Some(opts) {
+        out.push("${r.generated} states generated, ${r.traces} traces, seed ${opts.seed}, aril ${opts.aril}.\n")
+        return out
+    }
+    out.push("${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue.\n")
+    out.push("The depth of the complete state graph search is ${r.depth}.\n")
+    out
+}

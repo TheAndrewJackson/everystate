@@ -1,0 +1,71 @@
+namespace web
+
+priv extern service Output {
+    fn send(data: [u8]) -> u32 = "es_output"
+    fn read(name: [u8], mut dst: [u8]) -> u32 = "es_source"
+}
+
+priv layer Supplied: engine.Sources needs { Output } {
+    fn load(name: str) -> Option<str> {
+        let bytes: Vec<u8> = []
+        let len = Output.read(name, mut bytes.view_of_mut())
+        if len == 0 { return .None }
+        bytes = Vec.filled(len.to_u64(), 0)
+        if Output.read(name, mut bytes.view_of_mut()) != len { return .None }
+        (try std.text.from_utf8(bytes)).ok()
+    }
+}
+
+@export("es_run")
+pub fn run(source: [u8], config: [u8], deadlock: i32, graph: [u8], project: i32) -> u32 needs { Output } {
+    let text = std.bytes.to_str(source) ?? ""
+    let cfg = std.bytes.to_str(config) ?? ""
+    let result = try {
+        let variable: engine.Dump = if project != 0 { .Project { name: std.bytes.to_str(graph) ?? "" } } else { .None }
+        provide { Supplied } { engine.json(engine.check_with_graph(text, cfg, deadlock != 0, variable)?, true) }
+    } catch {
+        e => engine.problem_json(e, true)
+    }
+    Output.send(result)
+}
+
+@export("es_replay")
+pub fn replay(source: [u8], config: [u8], trace: [u8], hidden: u32, limit: u32, flags: u32) -> u32 needs { Output } {
+    let opts = engine.TraceOptions {
+        hidden: hidden.to_u64()
+        limit: if limit == 0 { 100000 } else { limit.to_u64() }
+        stutter: flags & 1 != 0
+        behavior: flags & 2 != 0
+        constraints: flags & 4 == 0
+    }
+    let result = try {
+        let text = std.bytes.to_str(source) ?? ""
+        let cfg = std.bytes.to_str(config) ?? ""
+        let data = std.bytes.to_str(trace) ?? ""
+        let report = provide { Supplied } { engine.conform(text, cfg, data, opts)? }
+        let body = report.json[0..report.json.len() - 1].clone()
+        body.push(",\"exit\":${report.exit}}")
+        body
+    } catch {
+        e => engine.problem_json(e, true)
+    }
+    Output.send(result)
+}
+
+@export("es_sample")
+pub fn sample(source: [u8], config: [u8], deadlock: i32, traces: f64, depth: i32, seed: f64, aril: f64) -> u32 needs { Output } {
+    let opts = engine.Simulation {
+        traces: if traces >= 1.0 { traces.to_u64() } else { 1000 }
+        depth: if depth < 0 { 100 } else { depth.to_u64() }
+        seed: seed.to_i64()
+        aril: aril.to_i64()
+    }
+    let result = try {
+        let text = std.bytes.to_str(source) ?? ""
+        let cfg = std.bytes.to_str(config) ?? ""
+        provide { Supplied } { engine.json(engine.simulate(text, cfg, deadlock != 0, opts)?, true) }
+    } catch {
+        e => engine.problem_json(e, true)
+    }
+    Output.send(result)
+}

@@ -1,0 +1,433 @@
+namespace engine
+
+// An argument is a suspended expression with its caller's lexical scope.
+// Quantifiers and EXCEPT bind already evaluated values instead.
+priv struct Binding {
+    name: str
+    value: u64 = 0
+    expr_id: u64 = 0
+    caller: u64 = 0
+}
+
+priv struct Frame {
+    locals: Vec<Binding> = []
+    primed: bool = false
+    depth: u64 = 0
+}
+
+priv fn bind(frame: Frame, name: str, value: u64) -> Frame {
+    let nested = frame.clone()
+    nested.locals.push(Binding { name: name.clone(), value })
+    nested
+}
+
+priv fn call(frame: Frame, d: Definition, args: Vec<u64>) -> Frame fails { Problem } {
+    if args.len() != d.params.len() { fail evaluation("Wrong number of arguments") }
+    let nested = frame.clone()
+    nested.depth += 1
+    if nested.depth > 100 { fail Problem { message: "Stack overflow", exit: 255 } }
+    for i in 0..args.len() {
+        nested.locals.push(Binding { name: d.params[i].clone(), expr_id: args[i], caller: frame.locals.len() })
+    }
+    nested
+}
+
+priv fn slot(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.vars.len() { if m.vars[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn arithmetic(mut pool: Pool, op: str, x: i64, y: i64) -> u64 fails { Problem } {
+    match op {
+        "+" => integer(mut pool, x + y)?
+        "-" => integer(mut pool, x - y)?
+        "*" => integer(mut pool, x * y)?
+        "^" => {
+            if y < 0 || (x == 0 && y == 0) { fail evaluation("Invalid integer power") }
+            let exp = y
+            let base = x
+            let product: i64 = 1
+            while exp > 0 {
+                if exp % 2 == 1 {
+                    product *= base
+                    if product < -2147483648 || product > 2147483647 { fail evaluation("Integer overflow") }
+                }
+                exp /= 2
+                if exp > 0 {
+                    base *= base
+                    if base > 2147483647 { fail evaluation("Integer overflow") }
+                }
+            }
+            integer(mut pool, product)?
+        }
+        "<" => boolean(x < y)
+        ">" => boolean(x > y)
+        ">=" => boolean(x >= y)
+        "<=" => boolean(x <= y)
+        ".." => {
+            if y - x > 1000000 { fail evaluation("Interval too large to materialize") }
+            let items: Vec<u64> = []
+            let i = x
+            while i <= y {
+                items.push(integer(mut pool, i)?)
+                i += 1
+            }
+            set_value(mut pool, move items)?
+        }
+        "%" | "\\div" => {
+            if y == 0 || (op == "%" && y < 0) { fail evaluation("Invalid divisor") }
+            let rem = x % y
+            let adjust = rem != 0 && ((rem < 0) != (y < 0))
+            let q = if adjust { x / y - 1 } else { x / y }
+            integer(mut pool, if op == "%" { x - q * y } else { q })?
+        }
+        _ => fail evaluation("Unsupported operator $op")
+    }
+}
+
+priv fn binary(mut pool: Pool, op: str, a: u64, b: u64) -> u64 fails { Problem } {
+    match op {
+        "=" | "/=" => {
+            if a == b { return boolean(op == "=") }
+            let left = state_value(mut pool, a)?
+            let right = state_value(mut pool, b)?
+            comparable(pool, left, right)?
+            boolean((left == right) == (op == "="))
+        }
+        "<=>" => boolean(truth(a)? == truth(b)?)
+        "\\in" | "\\notin" => boolean(member(mut pool, a, b)? == (op == "\\in"))
+        "\\subseteq" => {
+            let xs = elements(mut pool, a)?
+            for x in xs { if !member(mut pool, x, b)? { return 1 } }
+            2
+        }
+        "\\cup" | "\\cap" | "\\" => {
+            if pool.values[a].kind != .Set || pool.values[b].kind != .Set {
+                let kind: Kind = if op == "\\cup" { .Union } else if op == "\\cap" { .Intersection } else { .Difference }
+                return intern(mut pool, Value { kind, items: [a, b] })
+            }
+            let xs = elements(mut pool, a)?
+            let ys = elements(mut pool, b)?
+            let out: Vec<u64> = []
+            for x in xs {
+                if op == "\\cup" || member(mut pool, x, b)? == (op == "\\cap") { out.push(x) }
+            }
+            if op == "\\cup" { for y in ys { out.push(y) } }
+            set_value(mut pool, move out)?
+        }
+        "[" => {
+            let i = position(pool, a, b)?
+            pool.values[a].items[i]
+        }
+        "space" => intern(mut pool, Value { kind: .Space, items: [a, b] })
+        "\\o" => {
+            if pool.values[a].kind != .Tuple || pool.values[b].kind != .Tuple { fail evaluation("Expected sequences") }
+            let parts = pool.values[a].items.clone()
+            for x in pool.values[b].items { parts.push(x) }
+            tuple(mut pool, move parts)
+        }
+        ":>" => function_value(mut pool, [a], [b])?
+        "@@" => {
+            let keys = domain(mut pool, a)?
+            let right = domain(mut pool, b)?
+            let items = pool.values[a].items.clone()
+            for i in 0..right.len() {
+                if !keys.contains(right[i]) {
+                    keys.push(right[i])
+                    items.push(pool.values[b].items[i])
+                }
+            }
+            function_value(mut pool, move keys, move items)?
+        }
+        _ => {
+            let x = number(pool, a)?
+            let y = number(pool, b)?
+            arithmetic(mut pool, op, x, y)?
+        }
+    }
+}
+
+priv fn builtin(mut pool: Pool, name: str, args: Vec<u64>) -> u64 fails { Problem } {
+    if name == "BOOLEAN" && args.is_empty() { return set_value(mut pool, [1, 2])? }
+    if name == "Nat" { return intern(mut pool, Value { kind: .Naturals }) }
+    if name == "Int" { return intern(mut pool, Value { kind: .Integers }) }
+    if name == "STRING" { return intern(mut pool, Value { kind: .Strings }) }
+    if args.len() == 1 {
+        let a = args[0]
+        if name == "Seq" { return intern(mut pool, Value { kind: .Sequence, items: [a] }) }
+        if name == "Cardinality" { let len = elements(mut pool, a)?.len(); return integer(mut pool, len.to_i64())? }
+        if name == "IsFiniteSet" && pool.values[a].kind == .Set { return 2 }
+        if pool.values[a].kind == .Tuple {
+            let len = pool.values[a].items.len()
+            if name == "Len" { return integer(mut pool, len.to_i64())? }
+            if len == 0 && (name == "Head" || name == "Tail") {
+                fail Problem { message: "Attempted to apply $name to the empty sequence.", exit: 255 }
+            }
+            if len > 0 && name == "Head" { return pool.values[a].items[0] }
+            if len > 0 && name == "Tail" {
+                let tail = pool.values[a].items.slice(1, len)
+                return tuple(mut pool, move tail)
+            }
+        }
+    }
+    if args.len() == 2 && name == "Append" && pool.values[args[0]].kind == .Tuple {
+        let xs = pool.values[args[0]].items.clone()
+        xs.push(args[1])
+        return tuple(mut pool, move xs)
+    }
+    if args.len() == 3 && name == "SubSeq" && pool.values[args[0]].kind == .Tuple {
+        let start = number(pool, args[1])?
+        let end = number(pool, args[2])?
+        if start > end { return tuple(mut pool, []) }
+        if start < 1 || end.to_u64() > pool.values[args[0]].items.len() { fail evaluation("SubSeq index outside sequence") }
+        let slice = pool.values[args[0]].items.slice(start.to_u64() - 1, end.to_u64())
+        return tuple(mut pool, move slice)
+    }
+    fail evaluation("Unknown or invalid operator $name")
+}
+
+// Keep a function constructor suspended across named operators and parameters.
+// A requested key must not force a partial function at unrelated keys.
+priv fn apply_key(m: Model, mut pool: Pool, id: u64, key: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 fails { Problem } {
+    let n = m.nodes[id]
+    if n.op == "function" {
+        let source = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+        if !member(mut pool, key, source)? { fail evaluation("Function argument outside the domain") }
+        let inner = bind_pattern(pool, frame, n, key)?
+        return eval(m, mut pool, n.args[1], cur, nxt, inner)?
+    }
+    if n.op == "ref" {
+        let i = frame.locals.len()
+        while i > 0 {
+            i -= 1
+            let binding = frame.locals[i]
+            if binding.name != n.name { continue }
+            if binding.value != 0 { return binary(mut pool, "[", binding.value, key)? }
+            let caller = Frame { locals: frame.locals.slice(0, binding.caller), primed: frame.primed, depth: frame.depth }
+            return apply_key(m, mut pool, binding.expr_id, key, cur, nxt, caller)?
+        }
+        if m.defs.get_view(n.name) is .Some(d) {
+            let nested = call(frame, d, n.args)?
+            return apply_key(m, mut pool, d.body, key, cur, nxt, nested)?
+        }
+    }
+    let v = eval(m, mut pool, id, cur, nxt, frame)?
+    binary(mut pool, "[", v, key)?
+}
+
+// The same parameter or LET expression can be used many times, under either a prime or
+// a partially assigned successor. Cache a forced value only in that context.
+priv fn force_local(m: Model, mut pool: Pool, body: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 fails { Problem } {
+    let key = row_bytes(cur)
+    for v in nxt { key.push_u64_le(v) }
+    key.push_u64_le(body)
+    key.push(if frame.primed { 1 } else { 0 })
+    for binding in frame.locals {
+        key.push_u64_le(binding.expr_id)
+        key.push_u64_le(binding.value)
+        key.push_u64_le(binding.caller)
+        key.push_u64_le(binding.name.len())
+        for i in 0..binding.name.len() { key.push(binding.name.byte(i)) }
+    }
+    if pool.local_values.lookup(key) is .Some(value) { return value }
+    let value = eval(m, mut pool, body, cur, nxt, frame)?
+    if pool.local_values.len() >= 4096 { pool.local_values.clear() }
+    pool.local_values.insert(move key, value)
+    value
+}
+
+priv fn eval(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 fails { Problem } {
+    let n = m.nodes[id]
+    match n.op {
+        "unmatched" => fail evaluation("CASE has no true guard and no OTHER branch")
+        "literal" => return literal(mut pool, n.name)?
+        "local" => return force_local(m, mut pool, n.args[0], cur, nxt, frame)?
+        "atom" => return label(mut pool, n.name, .Atom)
+        "[" => {
+            let key = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+            return apply_key(m, mut pool, n.args[0], key, cur, nxt, frame)?
+        }
+        "ref" => {
+            if n.name == "Assert" && n.args.len() == 2 && !m.defs.contains(n.name) {
+                if truth(eval(m, mut pool, n.args[0], cur, nxt, frame)?)? { return 2 }
+                let value = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+                let reason = pretty(render(pool, value), 80)
+                fail Problem { exit: 14, message: "The first argument of Assert evaluated to FALSE; the second argument was:\n$reason" }
+            }
+            let i = frame.locals.len()
+            while i > 0 {
+                i -= 1
+                let binding = frame.locals[i]
+                if binding.name == n.name {
+                    if !n.args.is_empty() { fail evaluation("Unsupported operator argument") }
+                    if binding.value != 0 { return binding.value }
+                    let caller = Frame { locals: frame.locals.slice(0, binding.caller), primed: frame.primed, depth: frame.depth }
+                    return force_local(m, mut pool, binding.expr_id, cur, nxt, caller)?
+                }
+            }
+            if slot(m, n.name) is .Some(index) {
+                let v = if frame.primed { nxt[index] } else { cur[index] }
+                if v == 0 || !n.args.is_empty() { fail evaluation("Unassigned or invalid variable") }
+                return v
+            }
+            if m.defs.get_view(n.name) is .Some(d) {
+                let nested = call(frame, d, n.args)?
+                return eval(m, mut pool, d.body, cur, nxt, nested)?
+            }
+            let args: Vec<u64> = []
+            for arg in n.args { args.push(eval(m, mut pool, arg, cur, nxt, frame)?) }
+            return builtin(mut pool, n.name, args)?
+        }
+        "'" => {
+            if frame.primed { fail evaluation("Double prime") }
+            let next_frame = frame.clone()
+            next_frame.primed = true
+            return eval(m, mut pool, n.args[0], cur, nxt, next_frame)?
+        }
+        "/\\" | "\\/" => {
+            let conjunction = n.op == "/\\"
+            for arg in n.args {
+                if truth(eval(m, mut pool, arg, cur, nxt, frame)?)? != conjunction { return boolean(!conjunction) }
+            }
+            return boolean(conjunction)
+        }
+        "ENABLED" => {
+            if frame.primed { fail evaluation("Primed ENABLED is unsupported") }
+            let pending: Vec<Branch> = [Branch {
+                candidate: Candidate { row: Vec.filled(m.vars.len(), 0) }
+                todo: [Goal { id: n.args[0], frame: frame.clone() }]
+            }]
+            return boolean(advance(m, mut pool, cur, false, mut pending, false)?.is_some())
+        }
+        "{" | "<<" | "record" | "fields" | "\\X" => {
+            let items: Vec<u64> = []
+            let keys: Vec<u64> = []
+            for i in 0..n.args.len() {
+                let x = eval(m, mut pool, n.args[i], cur, nxt, frame)?
+                if (n.op == "record" || n.op == "fields") && i % 2 == 0 { keys.push(x) } else { items.push(x) }
+            }
+            if n.op == "\\X" { return intern(mut pool, Value { kind: .Product, items }) }
+            if n.op == "fields" {
+                let fn_id = function_value(mut pool, move keys, move items)?
+                let record = pool.values[fn_id].clone()
+                record.kind = .RecordSpace
+                return intern(mut pool, move record)
+            }
+            if n.op == "record" { return function_value(mut pool, move keys, move items)? }
+            if n.op == "{" { return set_value(mut pool, move items)? }
+            return tuple(mut pool, move items)
+        }
+        _ => {}
+    }
+    let a = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+    match n.op {
+        "box" | "angle" => {
+            let boxed = n.op == "box"
+            if truth(a)? == boxed { return boolean(boxed) }
+            let before = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+            let after = eval(m, mut pool, n.args[1], cur, nxt, Frame { primed: true, locals: frame.locals.clone(), depth: frame.depth })?
+            boolean((before == after) == boxed)
+        }
+        "IF" => eval(m, mut pool, n.args[if truth(a)? { 1u64 } else { 2u64 }], cur, nxt, frame)?
+        "~" => boolean(!truth(a)?)
+        "=>" => boolean(!truth(a)? || truth(eval(m, mut pool, n.args[1], cur, nxt, frame)?)?)
+        "negative" => {
+            let x = number(pool, a)?
+            integer(mut pool, -x)?
+        }
+        "DOMAIN" => {
+            let keys = domain(mut pool, a)?
+            set_value(mut pool, move keys)?
+        }
+        "UNCHANGED" => {
+            let after = eval(m, mut pool, n.args[0], cur, nxt, Frame { primed: true, locals: frame.locals.clone(), depth: frame.depth })?
+            boolean(a == after)
+        }
+        "UNION" => {
+            let sets = elements(mut pool, a)?
+            let union = set_value(mut pool, [])?
+            for set in sets { union = binary(mut pool, "\\cup", union, set)? }
+            union
+        }
+        "SUBSET" => {
+            if pool.values[a].kind != .Set || pool.values[a].items.len() > 16 {
+                return intern(mut pool, Value { kind: .Power, items: [a] })
+            }
+            let source = elements(mut pool, a)?
+            let subsets: Vec<u64> = []
+            for mask in 0..(1u64 << source.len()) {
+                let subset: Vec<u64> = []
+                for i in 0..source.len() {
+                    if (mask & (1u64 << i)) != 0 { subset.push(source[i]) }
+                }
+                subsets.push(set_value(mut pool, move subset)?)
+            }
+            set_value(mut pool, move subsets)?
+        }
+        "filter" | "image" | "function" | "\\A" | "\\E" | "CHOOSE" => {
+            let xs = elements(mut pool, a)?
+            let values: Vec<u64> = []
+            for x in xs {
+                let nested = bind_pattern(pool, frame, n, x)?
+                let y = eval(m, mut pool, n.args[1], cur, nxt, nested)?
+                if n.op == "function" || n.op == "image" { values.push(y) }
+                else if truth(y)? {
+                    if n.op == "\\E" { return 2 }
+                    if n.op == "CHOOSE" { return x }
+                    if n.op == "filter" { values.push(x) }
+                } else if n.op == "\\A" { return 1 }
+            }
+            if n.op == "filter" || n.op == "image" { return set_value(mut pool, move values)? }
+            if n.op == "CHOOSE" { fail evaluation("CHOOSE found no matching element") }
+            if n.op == "function" { return function_value(mut pool, move xs, move values)? }
+            boolean(n.op == "\\A")
+        }
+        "update" => {
+            let last = n.args.len() - 1
+            let path: Vec<u64> = []
+            let positions: Vec<u64> = []
+            let leaf = a
+            for i in 1..last {
+                let key = eval(m, mut pool, n.args[i], cur, nxt, frame)?
+                let index = position(pool, leaf, key)?
+                path.push(leaf)
+                positions.push(index)
+                leaf = pool.values[leaf].items[index]
+            }
+            let nested = bind(frame, "@", leaf)
+            let replacement = eval(m, mut pool, n.args[last], cur, nxt, nested)?
+            let i = path.len()
+            while i > 0 {
+                i -= 1
+                let f = pool.values[path[i]].clone()
+                f.items[positions[i]] = replacement
+                replacement = intern(mut pool, move f)
+            }
+            replacement
+        }
+        _ => {
+            if n.args.len() != 2 { fail evaluation("Unsupported expression") }
+            let b = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+            binary(mut pool, n.op, a, b)?
+        }
+    }
+}
+
+test "an unused parameter stays unevaluated" {
+    let source = "---- MODULE T ----\nEXTENDS Naturals\nKeep(x,y) == x\nAnswer == Keep(6, 1 \\div 0)\n===="
+    let m = provide { Sources.Empty } { module_source(source)? }
+    let pool = Pool {}
+    let id = eval(m, mut pool, definition(m, "Answer")?, [], [], Frame {})?
+    assert render(pool, id) == "6"
+}
+
+priv fn bind_pattern(pool: Pool, frame: Frame, n: Node, value: u64) -> Frame fails { Problem } {
+    if n.unpack.is_empty() { return bind(frame, n.name, value) }
+    let key = pool.values[value]
+    if key.kind != .Tuple || key.items.len() != n.unpack.len() { fail evaluation("Tuple does not match binding pattern") }
+    let nested = frame.clone()
+    for i in 0..n.unpack.len() {
+        nested.locals.push(Binding { name: n.unpack[i].clone(), value: key.items[i] })
+    }
+    nested
+}

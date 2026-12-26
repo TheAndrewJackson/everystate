@@ -1,0 +1,69 @@
+namespace engine
+
+priv struct Group {
+    domain: Vec<u64> = []
+    images: Vec<Vec<u64>> = []
+}
+
+priv fn permutations(mut images: Vec<Vec<u64>>, mut items: Vec<u64>, offset: u64) {
+    if offset == items.len() {
+        images.push(items.clone())
+        return
+    }
+    for i in offset..items.len() {
+        items.swap(i, offset)
+        permutations(mut images, mut items, offset + 1)
+        items.swap(i, offset)
+    }
+}
+
+priv fn group(m: Model, mut pool: Pool, name: str) -> Group fails { Problem } {
+    if name.is_empty() { return Group {} }
+    let n = m.nodes[definition(m, name)?]
+    if n.op != "ref" || n.name != "Permutations" || n.args.len() != 1 { fail config_error("Expected a permutation group") }
+    let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
+    let set = eval(m, mut pool, n.args[0], empty, empty, Frame {})?
+    let items = elements(mut pool, set)?
+    if items.len() > 8 { fail config_error("Permutation group too large") }
+    for v in items {
+        if pool.values[v].kind != .Atom { fail config_error("Expected model values in the symmetry set") }
+    }
+    let images: Vec<Vec<u64>> = []
+    permutations(mut images, mut items, 0)
+    Group { domain: items, images }
+}
+
+priv fn image(mut pool: Pool, id: u64, from_ids: Vec<u64>, to_ids: Vec<u64>) -> u64 fails { Problem } {
+    let kind = pool.values[id].kind
+    if kind == .Atom {
+        for i in 0..from_ids.len() { if from_ids[i] == id { return to_ids[i] } }
+        return id
+    }
+    if kind == .Int || kind == .Bool || kind == .Text { return id }
+    let v = pool.values[id].clone()
+    for item in mut v.items { let old = item; item = image(mut pool, old, from_ids, to_ids)? }
+    for key in mut v.keys { let old = key; key = image(mut pool, old, from_ids, to_ids)? }
+    if kind == .Set { return set_value(mut pool, move v.items)? }
+    if kind == .Function { return function_value(mut pool, move v.keys, move v.items)? }
+    intern(mut pool, move v)
+}
+
+// Keep the original witness. Only the visited table gets the representative.
+priv fn identity(m: Model, cfg: Config, mut pool: Pool, sym: Group, row: Vec<u64>) -> Vec<u8> fails { Problem } {
+    if !cfg.view_name.is_empty() {
+        let value = projection(m, mut pool, cfg.view_name, row)?
+        return row_bytes([value])
+    }
+    if sym.images.is_empty() { return row_bytes(row) }
+    let best = row.clone()
+    for mapping in sym.images {
+        let ids: Vec<u64> = []
+        for x in row { ids.push(image(mut pool, x, sym.domain, mapping)?) }
+        for i in 0..ids.len() {
+            if ids[i] == best[i] { continue }
+            if ids[i] < best[i] { best = ids }
+            break
+        }
+    }
+    row_bytes(best)
+}

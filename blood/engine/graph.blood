@@ -1,0 +1,75 @@
+namespace engine
+
+priv struct Change {
+    src: str
+    dst: str
+    action: str
+}
+
+priv fn printed_list(values: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for text in values { quoted.push(std.json.encode(text)) }
+    let out = "["
+    out.push(std.text.join(quoted, ", "))
+    out.push("]")
+    out
+}
+
+// Decide whether to merge tuple positions only after seeing the whole graph.
+// One incompatible shape makes every value in this projection indivisible.
+priv fn projected(s: Search, index: u64) -> str {
+    let width: u64 = 0
+    for i in 0..s.states.len() {
+        let v = s.pool.values[s.states[i].candidate.row[index]]
+        if v.kind != .Tuple || (i > 0 && width != v.items.len()) { width = 0; break }
+        width = v.items.len()
+    }
+    let initial: Vec<str> = []
+    let changes: Vec<Change> = []
+    let unique: Set<Vec<u8>> = Set.new()
+    for i in 0..s.states.len() {
+        let a = s.states[i].candidate.row[index]
+        let parts: Vec<u64> = if width > 0 { s.pool.values[a].items.clone() } else { [a] }
+        if s.states[i].parent == 0 {
+            for id in parts {
+                let value = pretty(render(s.pool, id), 80)
+                if !initial.contains(value) { initial.push(move value) }
+            }
+        }
+        for edge in s.graph[i] {
+            let b = s.states[edge.dest].candidate.row[index]
+            if a == b { continue }
+            for j in 0..parts.len() {
+                let x = parts[j]
+                let y = if width > 0 { s.pool.values[b].items[j] } else { b }
+                if x == y { continue }
+                let key = row_bytes([x, y])
+                for k in 0..edge.candidate.action.len() { key.push(edge.candidate.action.byte(k)) }
+                if unique.insert(move key) {
+                    changes.push(Change { src: pretty(render(s.pool, x), 80), dst: pretty(render(s.pool, y), 80), action: edge.candidate.action.clone() })
+                }
+            }
+        }
+    }
+    initial.sort_by { a, b => a.cmp(b) }
+    changes.sort_by { a, b =>
+        if a.src != b.src { a.src.cmp(b.src) }
+        else if a.dst != b.dst { a.dst.cmp(b.dst) }
+        else { a.action.cmp(b.action) }
+    }
+    let out = "{\n  \"variable\": ${std.json.encode(s.result.vars[index])},\n  \"initial\": ${printed_list(initial)},\n  \"edges\": ["
+    let i: u64 = 0
+    while i < changes.len() {
+        if i > 0 { out.push(",") }
+        let pair = changes[i]
+        let actions: Vec<str> = []
+        while i < changes.len() && changes[i].src == pair.src && changes[i].dst == pair.dst {
+            actions.push(changes[i].action.clone())
+            i += 1
+        }
+        out.push("\n    {\"from\": ${std.json.encode(pair.src)}, \"to\": ${std.json.encode(pair.dst)}, \"actions\": ${printed_list(actions)}}")
+    }
+    if !changes.is_empty() { out.push("\n  ") }
+    out.push("]\n}\n")
+    out
+}

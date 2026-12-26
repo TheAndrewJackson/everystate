@@ -1,0 +1,199 @@
+namespace engine
+
+@derive(Copy)
+pub struct Simulation {
+    pub traces: u64 = 1000
+    pub depth: u64 = 100
+    pub seed: i64 = 0
+    pub aril: i64 = 0
+}
+
+// SplitMix64, including the discarded first draw used by the native checker.
+@overflow(wrap)
+priv fn draw(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn seeded(opts: Simulation) -> u64 {
+    let state = opts.seed.cast_unsigned() ^ (opts.aril.cast_unsigned() * 0xd6e8feb86659fd93).rotate_left(29)
+    let _ = draw(mut state)
+    state
+}
+
+priv fn pick(mut state: u64, size: u64) -> u64 {
+    std.u64.mul_wide(draw(mut state), size).hi
+}
+
+// Choose among actions before enumerating successors. A choice of a value
+// inside an action must not give that action extra weight.
+priv fn alternatives(m: Model, mut pool: Pool, id: u64, frame: Frame, empty: Vec<u64>, mut actions: Vec<Goal>) fails { Problem } {
+    let n = m.nodes[id]
+    if n.op == "\\/" {
+        for child in n.args { alternatives(m, mut pool, child, frame, empty, mut actions)? }
+    } else if n.op == "\\E" && !depends_on_state(m, n.args[0]) {
+        let set = eval(m, mut pool, n.args[0], empty, empty, frame)?
+        let xs = elements(mut pool, set)?
+        for x in xs { alternatives(m, mut pool, n.args[1], bind_pattern(pool, frame, n, x)?, empty, mut actions)? }
+    } else {
+        actions.push(Goal { id, named: true, frame: frame.clone() })
+    }
+}
+
+priv fn sim_failure(m: Model, mut s: Search, path: Vec<Candidate>, status: str, name: str, exit: u8) {
+    s.result.exit = exit
+    s.result.status = status.clone()
+    s.result.name = name.clone()
+    let previous: Vec<u64> = []
+    for i in 0..path.len() {
+        let c = path[i]
+        if i > 0 && previous == c.row { continue }
+        let fields: Vec<str> = []
+        for v in c.row { fields.push(render(s.pool, v)) }
+        let action = if i == 0 { "" } else { c.action.clone() }
+        let label = if i == 0 { "Initial predicate" } else { edge_name(m, mut s.pool, c, previous) }
+        if m.defs.get_view(action) is .Some(d) { label.push(" ${d.location}") }
+        s.result.trace.push(Step { action, location: label, state: fields })
+        previous = c.row.clone()
+    }
+    if s.result.trace.len() > s.result.depth { s.result.depth = s.result.trace.len() }
+}
+
+priv fn sim_candidates(m: Model, cfg: Config, mut s: Search, mut path: Vec<Candidate>, mut pending: Vec<Branch>, empty: Vec<u64>) -> Vec<Candidate> fails { Problem } {
+    let initial = path.is_empty()
+    let cur = if initial { empty.clone() } else { path[path.len() - 1].row.clone() }
+    let keepers: Vec<Candidate> = []
+    while true {
+        let .Some(c) = advance(m, mut s.pool, cur, initial, mut pending, true)? else { break }
+        s.result.generated += 1
+        let violation = violated(m, mut s.pool, cfg.invariants, c.row, empty)?
+        if violation.is_empty() {
+            for prop in cfg.always {
+                if !truth(eval(m, mut s.pool, prop.pred, c.row, empty, prop.scope)?)? { violation = prop.name.clone(); break }
+            }
+        }
+        if !violation.is_empty() {
+            path.push(move c)
+            sim_failure(m, mut s, path, if initial { "invariant-init" } else { "invariant" }, violation, 12)
+            break
+        }
+        if !initial {
+            for prop in cfg.steps {
+                if !truth(eval(m, mut s.pool, prop.pred, cur, c.row, prop.scope)?)? {
+                    path.push(move c)
+                    sim_failure(m, mut s, path, "action-property", prop.name, 13)
+                    return keepers
+                }
+            }
+        } else {
+            let name = initial_failure(m, mut s.pool, cfg, c.row, empty)?
+            if !name.is_empty() {
+                path.push(move c)
+                sim_failure(m, mut s, path, "implied-init", name, 13)
+                break
+            }
+        }
+        if !violated(m, mut s.pool, cfg.constraints, c.row, empty)?.is_empty() { continue }
+        if !initial && !violated(m, mut s.pool, cfg.action_constraints, cur, c.row)?.is_empty() { continue }
+        keepers.push(move c)
+    }
+    keepers
+}
+
+priv fn sample_liveness(m: Model, cfg: Config, mut s: Search, path: Vec<Candidate>) fails { Problem } {
+    s.states.clear()
+    s.seen.clear()
+    s.graph.clear()
+    let parent: u64 = 0
+    for c in path {
+        let key = row_bytes(c.row)
+        let dest = s.seen.lookup(key) ?? s.states.len()
+        if dest == s.states.len() {
+            s.seen.insert(move key, dest)
+            s.states.push(State { candidate: c.clone(), parent, depth: 0 })
+            s.graph.push([])
+        }
+        if parent != 0 && parent - 1 != dest {
+            s.graph[parent - 1].push(Edge { dest, candidate: c.clone() })
+        }
+        parent = dest + 1
+    }
+    let initial = s.result.initial
+    s.result.initial = 1
+    liveness(m, cfg, mut s)?
+    s.result.initial = initial
+}
+
+pub fn simulate(source: str, config: str, deadlock: bool, opts: Simulation) -> ResultData needs { Sources } fails { Problem } {
+    let pool = Pool {}
+    let (m, cfg) = prepare(source, config, mut pool)?
+    let s = Search { pool }
+    s.result.vars = m.vars.clone()
+    s.result.module_name = m.module_name.clone()
+    s.result.sim = .Some(opts)
+    let rng = seeded(opts)
+    // The reference reserves this draw for random operators inside expressions.
+    let _ = draw(mut rng)
+    let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
+    for pred in m.assumptions {
+        if !truth(eval(m, mut s.pool, pred, empty, empty, Frame {})?)? {
+            s.result.exit = 10
+            s.result.status = "assumption"
+            return s.result
+        }
+    }
+    let path: Vec<Candidate> = []
+    let init = start(m, cfg.init)?
+    let starts = sim_candidates(m, cfg, mut s, mut path, mut init, empty)?
+    if s.result.exit != 0 { return s.result }
+    if starts.is_empty() { fail evaluation("No initial state to simulate from") }
+    s.result.initial = starts.len()
+    s.result.depth = 1
+    let actions: Vec<Goal> = []
+    alternatives(m, mut s.pool, definition(m, cfg.next)?, Frame {}, empty, mut actions)?
+    let n = actions.len()
+    let primes: Vec<u64> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89]
+    while s.result.traces < opts.traces {
+        s.result.traces += 1
+        path.clear()
+        path.push(starts[pick(mut rng, starts.len())].clone())
+        while path.len() <= opts.depth {
+            let index = pick(mut rng, n)
+            let first = pick(mut rng, primes.len())
+            let stride: u64 = 1
+            for i in 0..primes.len() {
+                let p = primes[(first + i) % primes.len()]
+                if n % p != 0 { stride = p; break }
+            }
+            let before = s.result.generated
+            let progress = for _ in 0..n {
+                let c = Candidate { row: empty.clone(), action: cfg.next.clone() }
+                let pending: Vec<Branch> = [Branch { candidate: c, todo: [actions[index].clone()] }]
+                let xs = sim_candidates(m, cfg, mut s, mut path, mut pending, empty)?
+                if s.result.exit != 0 { return s.result }
+                if !xs.is_empty() {
+                    path.push(xs[pick(mut rng, xs.len())].clone())
+                    if path.len() > s.result.depth { s.result.depth = path.len() }
+                    break true
+                }
+                index = (index + stride) % n
+            } else { false }
+            if !progress {
+                if before == s.result.generated && cfg.deadlock && deadlock {
+                    sim_failure(m, mut s, path, "deadlock", "", 11)
+                    return s.result
+                }
+                break
+            }
+        }
+        if !cfg.temporal.is_empty() {
+            sample_liveness(m, cfg, mut s, path)?
+            if s.result.exit != 0 { return s.result }
+        }
+    }
+    s.result
+}

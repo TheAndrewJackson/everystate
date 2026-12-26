@@ -1,0 +1,198 @@
+namespace engine
+
+priv struct Goal {
+    id: u64
+    frame: Frame = Frame {}
+    named: bool = false
+    choices: u64 = 0
+    offset: u64 = 0
+    stutter: bool = false
+}
+
+priv struct Candidate {
+    row: Vec<u64>
+    part: Option<u64> = .None
+    action: str = ""
+    args: Vec<u64> = []
+    scope: Frame = Frame {}
+}
+
+priv struct Branch {
+    candidate: Candidate
+    todo: Vec<Goal>
+}
+
+priv fn start(m: Model, name: str) -> Vec<Branch> fails { Problem } {
+    let id = definition(m, name)?
+    let candidate = Candidate { row: Vec.filled(m.vars.len(), 0), action: name.clone() }
+    [Branch { candidate, todo: [Goal { id, named: true }] }]
+}
+
+priv fn keep(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, mut row: Vec<u64>, frame: Frame, unpack: bool) -> bool fails { Problem } {
+    let n = m.nodes[id]
+    if n.op == "<<" && unpack {
+        for item in n.args { if !keep(m, mut pool, item, cur, mut row, frame, true)? { return false } }
+        return true
+    }
+    if n.op == "local" { return keep(m, mut pool, n.args[0], cur, mut row, frame, false)? }
+    if n.op == "ref" && n.args.is_empty() {
+        if slot(m, n.name) is .Some(i) {
+            if row[i] != 0 && row[i] != cur[i] { return false }
+            row[i] = cur[i]
+            return true
+        }
+        let j = frame.locals.len()
+        while j > 0 {
+            j -= 1
+            let binding = frame.locals[j]
+            if binding.name != n.name { continue }
+            if binding.value != 0 { return true }
+            let caller = Frame { locals: frame.locals.slice(0, binding.caller), depth: frame.depth }
+            return keep(m, mut pool, binding.expr_id, cur, mut row, caller, unpack)?
+        }
+        if m.defs.get_view(n.name) is .Some(d) && d.body < id {
+            return keep(m, mut pool, d.body, cur, mut row, frame, unpack && !d.instance)?
+        }
+    }
+    // Complex expressions constrain already assigned slots. Only a
+    // variable or a transparent tuple above can create an assignment.
+    let next_frame = frame.clone()
+    next_frame.primed = true
+    eval(m, mut pool, id, cur, row, frame)? == eval(m, mut pool, id, cur, row, next_frame)?
+}
+
+priv fn target(m: Model, id: u64, initial: bool) -> Option<u64> {
+    let n = m.nodes[id]
+    if initial && n.op == "ref" && n.args.is_empty() { return slot(m, n.name) }
+    if !initial && n.op == "'" {
+        let base = m.nodes[n.args[0]]
+        if base.op == "ref" && base.args.is_empty() { return slot(m, base.name) }
+    }
+    .None
+}
+
+priv fn push_goal(mut b: Branch, id: u64, frame: Frame, named: bool) {
+    b.todo.push(Goal { id, frame: frame.clone(), named })
+}
+
+// One continuation for the remaining choices, independent of domain size.
+priv fn choose_next(pool: Pool, mut b: Branch, mut pending: Vec<Branch>, g: Goal, set: u64) -> Option<u64> {
+    let choices = pool.values[set].items
+    if g.offset >= choices.len() { return .None }
+    if g.offset + 1 < choices.len() {
+        let other = b.clone()
+        other.todo.push(Goal { id: g.id, frame: g.frame.clone(), named: g.named, choices: set, offset: g.offset + 1 })
+        pending.push(move other)
+    }
+    .Some(choices[g.offset])
+}
+
+priv fn evaluate_goal(m: Model, mut pool: Pool, id: u64, initial: bool, cur: Vec<u64>, row: Vec<u64>, frame: Frame) -> u64 fails { Problem } {
+    if initial { eval(m, mut pool, id, row, row, frame)? }
+    else { eval(m, mut pool, id, cur, row, frame)? }
+}
+
+// Return one successor at a time. A violation must stop evaluation before
+// a later alternative can throw, even within a single disjunction.
+priv fn advance(m: Model, mut pool: Pool, cur: Vec<u64>, initial: bool, mut pending: Vec<Branch>, complete: bool) -> Option<Candidate> fails { Problem } {
+    while !pending.is_empty() {
+        let .Some(b) = (try pending.pop()).ok() else { break }
+        let valid = true
+        while !b.todo.is_empty() {
+            let .Some(g) = (try b.todo.pop()).ok() else { break }
+            let n = m.nodes[g.id]
+            if g.named && !n.location.is_empty() && n.op != "ref" { b.candidate.part = .Some(g.id) }
+            if n.op == "local" {
+                if g.named { b.candidate.action = n.name.clone() }
+                push_goal(mut b, n.args[0], g.frame, g.named)
+                continue
+            }
+            if n.op == "/\\" {
+                let i = n.args.len()
+                while i > 0 { i -= 1; push_goal(mut b, n.args[i], g.frame, false) }
+                continue
+            }
+            if n.op == "\\/" {
+                let i = n.args.len()
+                while i > 1 {
+                    i -= 1
+                    let other = b.clone()
+                    push_goal(mut other, n.args[i], g.frame, g.named)
+                    pending.push(move other)
+                }
+                push_goal(mut b, n.args[0], g.frame, g.named)
+                continue
+            }
+            if n.op == "box" && !initial && !g.stutter {
+                let other = b.clone()
+                other.todo.push(Goal { id: g.id, frame: g.frame.clone(), stutter: true })
+                pending.push(move other)
+                push_goal(mut b, n.args[0], g.frame, g.named)
+                continue
+            }
+            if (n.op == "UNCHANGED" || g.stutter) && !initial {
+                let arg = if g.stutter { n.args[1] } else { n.args[0] }
+                if !keep(m, mut pool, arg, cur, mut b.candidate.row, g.frame, true)? { valid = false; break }
+                continue
+            }
+            if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
+                let nested = call(g.frame, d, n.args)?
+                if g.named {
+                    b.candidate.action = n.name.clone()
+                    b.candidate.part = .None
+                    b.candidate.args = n.args.clone()
+                    b.candidate.scope = g.frame.clone()
+                }
+                push_goal(mut b, d.body, nested, g.named)
+                continue
+            }
+            if n.op == "IF" || n.op == "=>" {
+                let yes = truth(evaluate_goal(m, mut pool, n.args[0], initial, cur, b.candidate.row, g.frame)?)?
+                if yes { push_goal(mut b, n.args[1], g.frame, false) }
+                else if n.op == "IF" { push_goal(mut b, n.args[2], g.frame, false) }
+                continue
+            }
+            if n.op == "\\E" || n.op == "\\A" {
+                if initial && !b.candidate.row.contains(0) {
+                    if !truth(evaluate_goal(m, mut pool, g.id, initial, cur, b.candidate.row, g.frame)?)? { valid = false; break }
+                    continue
+                }
+                let set = g.choices
+                if set == 0 {
+                    let domain = evaluate_goal(m, mut pool, n.args[0], initial, cur, b.candidate.row, g.frame)?
+                    set = enumerable(mut pool, domain)?
+                }
+                if n.op == "\\E" {
+                    let .Some(value) = choose_next(pool, mut b, mut pending, g, set) else { valid = false; break }
+                    let named = g.named && !depends_on_state(m, n.args[0])
+                    push_goal(mut b, n.args[1], bind_pattern(pool, g.frame, n, value)?, named)
+                    continue
+                }
+                let xs = pool.values[set].items
+                let i = xs.len()
+                while i > 0 {
+                    i -= 1
+                    let nested = bind_pattern(pool, g.frame, n, xs[i])?
+                    push_goal(mut b, n.args[1], nested, false)
+                }
+                continue
+            }
+            if (n.op == "=" || n.op == "\\in") && target(m, n.args[0], initial) is .Some(index) && b.candidate.row[index] == 0 {
+                let rhs = if g.choices != 0 { g.choices } else { evaluate_goal(m, mut pool, n.args[1], initial, cur, b.candidate.row, g.frame)? }
+                if n.op == "=" { b.candidate.row[index] = rhs }
+                else {
+                    let set = enumerable(mut pool, rhs)?
+                    let .Some(value) = choose_next(pool, mut b, mut pending, g, set) else { valid = false; break }
+                    b.candidate.row[index] = value
+                }
+                continue
+            }
+            if !truth(evaluate_goal(m, mut pool, g.id, initial, cur, b.candidate.row, g.frame)?)? { valid = false; break }
+        }
+        if valid {
+            if complete && b.candidate.row.contains(0) { fail evaluation("State is not completely specified") }
+            return .Some(b.candidate)
+        }
+    }
+    .None
+}

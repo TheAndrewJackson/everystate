@@ -1,0 +1,29 @@
+namespace cli
+
+test "the CLI resolves default config and respects a deadlock override" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/A.tla", "---- MODULE A ----\nVARIABLE x\nI == x = 0\nN == FALSE /\\ x' = x\n====")?
+        std.sys.write_text("/A.cfg", "INIT I NEXT N")?
+        let (code, failure) = run(["/A"], true)?
+        assert code == 11
+        assert failure == "{\"status\":\"deadlock\",\"generated\":1,\"distinct\":1,\"queue\":0,\"depth\":1,\"trace\":[{\"action\":null,\"state\":{\"x\":\"0\"}}]}\n"
+        let (override, success) = run(["-deadlock", "/A.tla"], true)?
+        assert override == 0
+        assert success == "{\"status\":\"ok\",\"generated\":1,\"distinct\":1,\"queue\":0,\"depth\":1}\n"
+    }
+}
+
+test "an imported operator can use its private helper but the importing module cannot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/Lib.tla", "---- MODULE Lib ----\nLOCAL Hidden == 7\nPublic == Hidden\n====")?
+        std.sys.write_text("/Root.cfg", "INIT I NEXT N INVARIANT P")?
+        std.sys.write_text("/Root.tla", "---- MODULE Root ----\nEXTENDS Lib\nVARIABLE x\nI == x = Public\nN == x' = x\nP == x = 7\n====")?
+        let (code, result) = run(["/Root"], true)?
+        assert code == 0
+        assert result == "{\"status\":\"ok\",\"generated\":2,\"distinct\":1,\"queue\":0,\"depth\":1}\n"
+        std.sys.write_text("/Root.tla", "---- MODULE Root ----\nEXTENDS Lib\nVARIABLE x\nI == x = Hidden\nN == x' = x\nP == x = 7\n====")?
+        let .Err(e) = (try run(["/Root"], true)) else { fail engine.Problem { message: "Private name escaped its module" } }
+        assert e.exit == 150
+        assert e.message == "Unknown operator: Hidden"
+    }
+}

@@ -1,0 +1,177 @@
+namespace engine
+
+@derive(Copy)
+pub struct TraceOptions {
+    pub hidden: u64 = 0
+    pub limit: u64 = 100000
+    pub stutter: bool = false
+    pub behavior: bool = false
+    pub constraints: bool = true
+}
+
+priv struct History {
+    row: Vec<u64>
+    part: Option<u64> = .None
+    parent: u64 = 0
+    action: str = ""
+    label: str = ""
+    line: u64 = 0
+    bad: u64 = 0
+    name: str = ""
+    kind: str = ""
+}
+
+priv struct Replay {
+    pool: Pool = Pool {}
+    history: Vec<History> = [History { row: [] }]
+    frontier: Vec<u64> = []
+    options: TraceOptions
+    notes: Vec<str> = []
+}
+
+priv struct Matches {
+    ids: Vec<u64> = []
+    by_row: Map<Vec<u8>, u64> = Map.new()
+    enabled: Vec<u64> = []
+    constrained: str = ""
+    stutter: bool = false
+    overflow: bool = false
+}
+
+// When histories converge on the same state, any future observation accepts
+// both or neither. A clean history can therefore replace a violating one.
+priv fn accept(r: Replay, mut found: Matches, id: u64) {
+    let key = row_bytes(r.history[id].row)
+    if found.by_row.lookup(key) is .Some(i) {
+        if r.history[found.ids[i]].bad != 0 && r.history[id].bad == 0 { found.ids[i] = id }
+    } else if found.ids.len() == r.options.limit { found.overflow = true }
+    else {
+        found.by_row.insert(move key, found.ids.len())
+        found.ids.push(id)
+    }
+}
+
+priv fn consistent(m: Model, pool: Pool, ob: Observation, row: Vec<u64>) -> bool {
+    for i in ob.fields {
+        let .Some(value) = ob.state.get_view(m.vars[i]) else { return false }
+        if !agrees(pool, row[i], value) { return false }
+    }
+    true
+}
+
+priv fn observe_step(m: Model, cfg: Config, mut r: Replay, mut h: History) fails { Problem } {
+    if h.bad != 0 { return }
+    let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
+    h.name = violated(m, mut r.pool, cfg.invariants, h.row, empty)?
+    if !h.name.is_empty() { h.kind = "Invariant" }
+    if h.name.is_empty() {
+        for prop in cfg.always {
+            if !truth(eval(m, mut r.pool, prop.pred, h.row, empty, prop.scope)?)? {
+                h.name = prop.name.clone()
+                h.kind = "Invariant"
+                break
+            }
+        }
+    }
+    if h.name.is_empty() && h.parent == 0 {
+        h.name = initial_failure(m, mut r.pool, cfg, h.row, empty)?
+        if !h.name.is_empty() { h.kind = "Property" }
+    }
+    if h.name.is_empty() && h.parent != 0 {
+        for prop in cfg.steps {
+            let result = eval(m, mut r.pool, prop.pred, r.history[h.parent].row, h.row, prop.scope) catch {
+                e => fail evaluation("Evaluating action property ${prop.name} failed.\n${e.message}")
+            }
+            if !truth(result)? {
+                h.name = prop.name.clone()
+                h.kind = "Action property"
+                break
+            }
+        }
+    }
+    if !h.name.is_empty() { h.bad = r.history.len() }
+}
+
+priv fn replay_layer(m: Model, cfg: Config, mut r: Replay, ob: Observation, first: bool, extra: u64) -> Matches fails { Problem } {
+    let found = Matches {}
+    let queue = r.frontier.clone()
+    let zero = first && ob.action.is_empty()
+    let bound = extra + if zero { 0 } else { 1 }
+    let seen: Set<Vec<u8>> = Set.new()
+    let depth: u64 = 0
+    while !queue.is_empty() && depth <= bound {
+        let next: Vec<u64> = []
+        for parent in queue {
+            let initial = parent == 0
+            let cur = if initial { Vec.filled<u64>(m.vars.len(), 0) } else { r.history[parent].row.clone() }
+            if !initial && !first && depth == 0 && ob.action.is_empty() && consistent(m, r.pool, ob, cur) {
+                found.stutter = true
+                if r.options.stutter {
+                    let h = History { row: cur.clone(), parent, action: "(stuttering)", label: "(stuttering)", line: ob.line, bad: r.history[parent].bad }
+                    r.history.push(move h)
+                    accept(r, mut found, r.history.len() - 1)
+                }
+            }
+            let pending = if initial { start(m, cfg.init)? } else { start(m, cfg.next)? }
+            while !found.overflow {
+                let .Some(c) = advance(m, mut r.pool, cur, initial, mut pending, true)? else { break }
+                let action = if initial { "" } else { c.action.clone() }
+                let label = action.clone()
+                let offered = ob.action.is_empty() || ob.action == action
+                if !initial && !c.args.is_empty() {
+                    let args: Vec<str> = []
+                    if ob.params.is_array() && ob.params.len() != c.args.len() { offered = false }
+                    let .Some(d) = m.defs.get_view(action) else { fail evaluation("Missing action $action") }
+                    for i in 0..c.args.len() {
+                        let x = eval(m, mut r.pool, c.args[i], cur, c.row, c.scope)?
+                        args.push(render(r.pool, x))
+                        if ob.params.is_array() && ob.params.at_view(i) is .Some(v) && !agrees(r.pool, x, v) { offered = false }
+                        if ob.params.is_object() && ob.params.get_view(d.params[i]) is .Some(v) && !agrees(r.pool, x, v) { offered = false }
+                    }
+                    label.push("(${std.text.join(args, ", ")})")
+                }
+                let matches = offered && consistent(m, r.pool, ob, c.row)
+                if r.options.constraints {
+                    let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
+                    let name = violated(m, mut r.pool, cfg.constraints, c.row, empty)?
+                    if name.is_empty() && !initial { name = violated(m, mut r.pool, cfg.action_constraints, cur, c.row)? }
+                    if !name.is_empty() {
+                        if matches { found.constrained = name }
+                        continue
+                    }
+                }
+                let h = History { row: c.row, parent, action, label, part: c.part, bad: r.history[parent].bad }
+                let distance = if first { depth } else { depth + 1 }
+                let expand_more = distance < bound
+                let relevant = !initial || zero
+                if matches || expand_more { observe_step(m, cfg, mut r, mut h)? }
+                let id = r.history.len()
+                r.history.push(move h)
+                if relevant && depth <= 1 && found.enabled.len() < 100 { found.enabled.push(id) }
+                if expand_more {
+                    let key = row_bytes(r.history[id].row)
+                    key.push(if r.history[id].bad == 0 { 0 } else { 1 })
+                    if seen.insert(move key) {
+                        if next.len() >= r.options.limit { found.overflow = true; break }
+                        next.push(id)
+                    }
+                }
+                if relevant && matches {
+                    let selected = id
+                    if expand_more {
+                        let logged = r.history[id].clone()
+                        selected = r.history.len()
+                        if logged.bad == id { logged.bad = selected }
+                        r.history.push(move logged)
+                    }
+                    r.history[selected].line = ob.line
+                    accept(r, mut found, selected)
+                }
+            }
+            if found.overflow { return found }
+        }
+        queue = next
+        depth += 1
+    }
+    found
+}

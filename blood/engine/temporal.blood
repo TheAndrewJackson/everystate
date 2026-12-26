@@ -1,0 +1,237 @@
+namespace engine
+
+priv struct Fairness {
+    action: u64
+    strong: bool
+    scope: Frame
+    vars: u64
+}
+
+priv struct Eventual {
+    scope: Frame
+    trigger: Option<u64> = .None
+    name: str
+    pred: u64
+    recurring: bool = false
+    stabilization: bool = false
+}
+
+priv struct Edge {
+    dest: u64
+    candidate: Candidate
+    satisfies: u64 = 0
+    blocked: bool = false
+}
+
+priv fn projection(m: Model, mut pool: Pool, name: str, row: Vec<u64>) -> u64 fails { Problem } {
+    if slot(m, name) is .Some(index) { return row[index] }
+    eval(m, mut pool, definition(m, name)?, row, row, Frame {})?
+}
+
+// WF_v(A) requires a disabling state or a nonstuttering A step on the
+// cycle. Determine A by its relation, since a step may have several names.
+priv fn fairness(m: Model, cfg: Config, mut s: Search) -> Vec<u64> fails { Problem } {
+    let disabled: Vec<u64> = Vec.filled(s.states.len(), 0)
+    for i in 0..s.states.len() {
+        let row = s.states[i].candidate.row
+        for j in 0..cfg.fair.len() {
+            let clause = cfg.fair[j]
+            let bit = 1u64 << j
+            let before = eval(m, mut s.pool, clause.vars, row, row, clause.scope)?
+            let pending: Vec<Branch> = [Branch {
+                candidate: Candidate { row: Vec.filled(m.vars.len(), 0) }
+                todo: [Goal { id: clause.action, frame: clause.scope.clone() }]
+            }]
+            let enabled = false
+            while true {
+                let .Some(c) = advance(m, mut s.pool, row, false, mut pending, false)? else { break }
+                if eval(m, mut s.pool, clause.vars, c.row, c.row, clause.scope)? == before { continue }
+                enabled = true
+                for edge in mut s.graph[i] {
+                    // A fairness relation may constrain only part of Next.
+                    let matches = for k in 0..c.row.len() {
+                        if c.row[k] != 0 && edge.candidate.row[k] != c.row[k] { break false }
+                    } else { true }
+                    if matches { edge.satisfies = edge.satisfies | bit }
+                }
+            }
+            if !enabled { disabled[i] = disabled[i] | bit }
+        }
+    }
+    disabled
+}
+
+@derive(Copy)
+priv struct Visit {
+    state: u64
+    parent: u64
+    edge: u64 = 0
+    progress: u64 = 0
+    enabled: u64 = 0
+    taken: u64 = 0
+}
+
+// For <>P the entire path must avoid P. For []<>P only the loop has
+// that restriction, so its prefix may cross a state satisfying P.
+priv fn reachable(s: Search, allowed: Vec<bool>, recurring: bool) -> Vec<Visit> {
+    let queue: Vec<Visit> = []
+    let seen: Vec<bool> = Vec.filled(s.states.len(), false)
+    for i in 0..s.result.initial {
+        if recurring || allowed[i] {
+            queue.push(Visit { state: i, parent: 0 })
+            seen[i] = true
+        }
+    }
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let state = queue[cursor].state
+        cursor += 1
+        for k in 0..s.graph[state].len() {
+            let dest = s.graph[state][k].dest
+            if !seen[dest] && (recurring || allowed[dest]) {
+                queue.push(Visit { state: dest, parent: cursor, edge: k })
+                seen[dest] = true
+            }
+        }
+    }
+    queue
+}
+
+priv fn path(m: Model, mut s: Search, visits: Vec<Visit>, index: u64, include_root: bool) {
+    let indices: Vec<u64> = []
+    let i = index
+    while visits[i].parent != 0 {
+        indices.push(i)
+        i = visits[i].parent - 1
+    }
+    if include_root {
+        s.result.trace.push(step(m, mut s.pool, s.states[visits[i].state].candidate, 0, s.states))
+    }
+    indices.reverse()
+    for k in indices {
+        let parent = visits[visits[k].parent - 1].state
+        let edge = s.graph[parent][visits[k].edge]
+        s.result.trace.push(step(m, mut s.pool, edge.candidate, parent + 1, s.states))
+    }
+}
+
+// Count satisfied obligations in a fixed order. Any fair cycle can be
+// repeated until all obligations have been seen in that order.
+priv fn cycle(m: Model, mut s: Search, prefix_path: Vec<Visit>, index: u64, allowed: Vec<bool>, disabled: Vec<u64>, count: u64, strong: u64) -> bool {
+    let root = prefix_path[index].state
+    if disabled[root] == (1u64 << count) - 1 {
+        path(m, mut s, prefix_path, index, true)
+        return true
+    }
+    let queue: Vec<Visit> = [Visit { state: root, parent: 0 }]
+    let seen: Set<Vec<u8>> = Set.new()
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let state = queue[cursor].state
+        let progress = queue[cursor].progress
+        // Strong fairness remembers any enabling state on the loop. Taking
+        // the action before that state also counts, since the loop repeats.
+        let enabled = queue[cursor].enabled | (strong & ~disabled[state])
+        let previous = queue[cursor].taken
+        cursor += 1
+        for k in 0..s.graph[state].len() {
+            let dest = s.graph[state][k].dest
+            if !allowed[dest] || s.graph[state][k].blocked { continue }
+            let taken = previous | (strong & s.graph[state][k].satisfies)
+            let mask = strong | disabled[state] | s.graph[state][k].satisfies
+            let next = progress
+            while next < count && (mask & (1u64 << next)) != 0 { next += 1 }
+            if dest == root && next == count && (enabled & taken) == enabled {
+                path(m, mut s, prefix_path, index, true)
+                s.result.loop_to = s.result.trace.len().to_i64() - 1
+                s.result.loop_action = s.graph[state][k].candidate.action.clone()
+                path(m, mut s, queue, cursor - 1, false)
+                return true
+            }
+            if seen.insert(row_bytes([dest, next, enabled, taken])) {
+                queue.push(Visit { state: dest, parent: cursor, edge: k, progress: next, enabled, taken })
+            }
+        }
+    }
+    false
+}
+
+// P ~> Q fails when some reachable occurrence of P begins a suffix
+// avoiding Q. Keep the unrestricted prefix to reconstruct the witness.
+priv fn suffixes(s: Search, mut paths: Vec<Visit>, allowed: Vec<bool>, triggered: Vec<bool>) -> u64 {
+    let offset = paths.len()
+    let seen: Vec<bool> = Vec.filled(s.states.len(), false)
+    for i in 0..offset {
+        let visit = paths[i]
+        if triggered[visit.state] && allowed[visit.state] {
+            seen[visit.state] = true
+            paths.push(visit)
+        }
+    }
+    let cursor = offset
+    while cursor < paths.len() {
+        let state = paths[cursor].state
+        cursor += 1
+        for k in 0..s.graph[state].len() {
+            let dest = s.graph[state][k].dest
+            if !seen[dest] && allowed[dest] {
+                seen[dest] = true
+                paths.push(Visit { state: dest, parent: cursor, edge: k })
+            }
+        }
+    }
+    offset
+}
+
+priv fn liveness(m: Model, cfg: Config, mut s: Search) fails { Problem } {
+    let disabled = fairness(m, cfg, mut s)?
+    let strong: u64 = 0
+    for i in 0..cfg.fair.len() {
+        if cfg.fair[i].strong { strong = strong | (1u64 << i) }
+    }
+    for prop in cfg.temporal {
+        let allowed: Vec<bool> = []
+        let triggered: Vec<bool> = []
+        let action = m.nodes[prop.pred].op == "angle"
+        if action && !prop.recurring { fail config_error("Expected a recurring action property") }
+        for i in 0..s.states.len() {
+            let row = s.states[i].candidate.row
+            allowed.push(action || !truth(eval(m, mut s.pool, prop.pred, row, row, prop.scope)?)?)
+            if prop.trigger is .Some(pred) {
+                triggered.push(truth(eval(m, mut s.pool, pred, row, row, prop.scope)?)?)
+            }
+            for edge in mut s.graph[i] {
+                edge.blocked = action && truth(eval(m, mut s.pool, prop.pred, row, edge.candidate.row, prop.scope)?)?
+            }
+        }
+        // A counterexample to <>[]P must return to a state satisfying ~P.
+        // The rest of its loop may visit P, unlike a counterexample to []<>P.
+        let paths = reachable(s, allowed, prop.recurring || prop.stabilization || prop.trigger.is_some())
+        let offset = if prop.trigger.is_some() { suffixes(s, mut paths, allowed, triggered) } else { 0u64 }
+        let roots = allowed.clone()
+        if prop.stabilization { allowed = Vec.filled(s.states.len(), true) }
+        for k in offset..paths.len() {
+            let i = if cfg.fair.is_empty() { paths.len() - 1 - (k - offset) } else { k }
+            if roots[paths[i].state] && cycle(m, mut s, paths, i, allowed, disabled, cfg.fair.len(), strong) {
+                s.result.status = "liveness"
+                s.result.exit = 13
+                s.result.name = prop.name.clone()
+                return
+            }
+        }
+    }
+}
+
+// Keep the actual edge for action predicates. For state predicates a VIEW
+// must preserve the truth of every label on the projected graph.
+priv fn check_projection(m: Model, cfg: Config, mut pool: Pool, row: Vec<u64>, kept: Vec<u64>) fails { Problem } {
+    if row == kept { return }
+    for prop in cfg.temporal {
+        if m.nodes[prop.pred].op != "angle" && eval(m, mut pool, prop.pred, row, row, prop.scope)? != eval(m, mut pool, prop.pred, kept, kept, prop.scope)? {
+            fail config_error("VIEW merges different values of a temporal predicate")
+        }
+        if prop.trigger is .Some(id) && eval(m, mut pool, id, row, row, prop.scope)? != eval(m, mut pool, id, kept, kept, prop.scope)? {
+            fail config_error("VIEW merges different values of a leads-to trigger")
+        }
+    }
+}

@@ -1,0 +1,164 @@
+namespace engine
+
+// TLC wraps the printed value, including whitespace in any part that fits.
+// Keep byte offsets for slicing and UTF-16 offsets for the width calculation.
+priv struct Fragment {
+    kind: std.text.Char
+    start: u64
+    end: u64
+    width: i64
+    children: Vec<u64>
+}
+
+priv struct Layout {
+    chars: Vec<std.text.Char> = []
+    offsets: Vec<u64> = []
+    columns: Vec<i64> = []
+    nodes: Vec<Fragment> = []
+    at: u64 = 0
+}
+
+priv fn blank(c: std.text.Char) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32)
+        || (std.text.is_whitespace(c) && c != 0x85 && c != 0xa0 && c != 0x2007 && c != 0x202f)
+}
+
+priv fn here(p: Layout) -> std.text.Char {
+    if p.at < p.chars.len() { p.chars[p.at] } else { 0 }
+}
+
+priv fn spaces(mut p: Layout) {
+    while blank(here(p)) { p.at += 1 }
+}
+
+priv fn consume(mut p: Layout, text: str) -> bool {
+    if p.at + text.len() > p.chars.len() { return false }
+    for i in 0..text.len() { if text.byte(i).to_u32() != p.chars[p.at + i] { return false } }
+    p.at += text.len()
+    true
+}
+
+priv fn decimal(c: std.text.Char) -> bool {
+    std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c)
+}
+
+priv fn layout_node(mut p: Layout, depth: u64) -> u64 fails { std.Malformed } {
+    spaces(mut p)
+    if p.at >= p.chars.len() || depth > 128 { fail std.Malformed { at: p.at } }
+    let first = p.at
+    let c = here(p)
+    let kind: std.text.Char = 0
+    let children: Vec<u64> = []
+    if c == '{' || c == '<' || c == '[' || c == '(' {
+        kind = c
+        let close: std.text.Char = match c { '{' => '}', '<' => '>', '[' => ']', _ => ')' }
+        p.at += if c == '<' { 2 } else { 1 }
+        spaces(mut p)
+        while here(p) != close {
+            children.push(layout_node(mut p, depth + 1)?)
+            spaces(mut p)
+            if c == '[' || c == '(' {
+                if !consume(mut p, if c == '[' { "|->" } else { ":>" }) { fail std.Malformed { at: p.at } }
+                children.push(layout_node(mut p, depth + 1)?)
+                spaces(mut p)
+            }
+            let _ = consume(mut p, if c == '(' { "@@" } else { "," })
+            spaces(mut p)
+        }
+        p.at += if c == '<' { 2 } else { 1 }
+    } else if consume(mut p, "SUBSET") {
+        kind = std.text.Char('S')
+        children.push(layout_node(mut p, depth + 1)?)
+    } else if c == '"' {
+        p.at += 1
+        while here(p) != '"' {
+            if p.at >= p.chars.len() { fail std.Malformed { at: p.at } }
+            p.at += 1
+        }
+        p.at += 1
+    } else if c == '-' {
+        p.at += 1
+        while decimal(here(p)) { p.at += 1 }
+    } else if std.text.is_alphanumeric(c) {
+        while decimal(here(p)) { p.at += 1 }
+        if p.at != first && consume(mut p, "..") {
+            if !decimal(here(p)) { fail std.Malformed { at: p.at } }
+            while decimal(here(p)) { p.at += 1 }
+        } else {
+            while std.text.is_alphanumeric(here(p)) { p.at += 1 }
+        }
+    } else { fail std.Malformed { at: p.at } }
+    let id = p.nodes.len()
+    p.nodes.push(Fragment { kind, start: p.offsets[first], end: p.offsets[p.at], width: p.columns[p.at] - p.columns[first], children })
+    id
+}
+
+priv fn wrap_value(text: str, tree: Vec<Fragment>, id: u64, width: i64, trailer: i64, indent: str, mut out: str) {
+    let node = tree[id]
+    if node.kind == 0 || node.width <= width - trailer {
+        out.push(text[node.start..node.end])
+        return
+    }
+    let (open, close, pad, sep, divider) = match node.kind {
+        '{' => ("{ ", " }", "  ", ",", "")
+        '<' => ("<< ", " >>", "   ", ",", "")
+        '[' => ("[ ", " ]", "  ", ",", " |->")
+        '(' => ("( ", " )", "  ", " @@", " :>")
+        _ => ("SUBSET ", " ", " ", ",", "")
+    }
+    out.push(open)
+    let space = width - open.len().to_i64()
+    let last = trailer + close.len().to_i64()
+    let next = "$indent$pad"
+    let i: u64 = 0
+    while i < node.children.len() {
+        let left = node.children[i]
+        i += if divider.is_empty() { 1 } else { 2 }
+        let tail = if i == node.children.len() { last } else { sep.len().to_i64() }
+        if divider.is_empty() {
+            wrap_value(text, tree, left, space, tail, next, mut out)
+        } else {
+            let key = tree[left]
+            let rhs = node.children[i - 1]
+            let value = tree[rhs]
+            let head = key.width + divider.len().to_i64()
+            if head <= space { out.push(text[key.start..key.end]) }
+            else { wrap_value(text, tree, left, space, last + divider.len().to_i64(), next, mut out) }
+            out.push(divider)
+            if head + 1 + value.width + tail <= space {
+                out.push(" ")
+                out.push(text[value.start..value.end])
+            } else {
+                let hanging = "$next    "
+                out.push("\n$hanging")
+                wrap_value(text, tree, rhs, space - 4, tail, hanging, mut out)
+            }
+        }
+        if i < node.children.len() { out.push("$sep\n$next") }
+    }
+    out.push(close)
+}
+
+pub fn pretty(text: str, width: i64) -> str {
+    if text.is_empty() { return "" }
+    if text.len().to_i64() <= width && text.byte(0) < 128 && !blank(std.text.Char(text.byte(0).to_u32())) { return text.clone() }
+    let p = Layout {}
+    let columns: i64 = 0
+    for (offset, c) in text.char_indices() {
+        p.chars.push(c)
+        p.offsets.push(offset)
+        p.columns.push(columns)
+        columns += if c > 0xffff { 2 } else { 1 }
+    }
+    p.offsets.push(text.len())
+    p.columns.push(columns)
+    // Java skips the second closing angle without reading it. Only a
+    // wrapped outer tuple can use the extra column when it is missing.
+    p.offsets.push(text.len())
+    p.columns.push(columns + 1)
+    let root = layout_node(mut p, 0) catch { std.Malformed { .. } => return text.clone() }
+    if p.at < p.chars.len() { return text.clone() }
+    let out = ""
+    wrap_value(text, p.nodes, root, if width < 0 { 0 } else { width }, 0, "", mut out)
+    out
+}

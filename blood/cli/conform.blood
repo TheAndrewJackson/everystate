@@ -1,0 +1,54 @@
+namespace cli
+
+priv const TRACE_USAGE: str = "Usage: everystate conform [-config FILE] [-json] [-behavior] [-stutter] [-hidden N] [-limit N] [-noconstraints] -trace FILE SPEC[.tla]\nExit status: 0 the trace conforms, 20 it does not, 21 trace error, 22 limit,\n12 the recorded behaviour violates an invariant of the\nconfiguration, 13 it violates a property of the configuration,\n150 parse error, 151 config error.\n"
+
+priv fn conform_cli(args: Vec<str>, json: bool) -> (u8, str) needs { std.sys.Fs } fails { engine.Problem } {
+    let i: u64 = 1
+    let options = engine.TraceOptions {}
+    let file = ""
+    let libraries: Vec<str> = []
+    let trace = ""
+    let config = ""
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "-help" | "--help" | "-h" => return (0, TRACE_USAGE)
+            "-json" => {}
+            "-behavior" => options.behavior = true
+            "-noconstraints" => options.constraints = false
+            "-stutter" => options.stutter = true
+            "-config" | "-trace" | "-hidden" | "-limit" => {
+                if i == args.len() { return (1, TRACE_USAGE) }
+                if arg == "-config" { config = args[i].clone() }
+                else if arg == "-trace" { trace = args[i].clone() }
+                else {
+                    let n = std.num.parse_u64(args[i]) catch { std.Malformed { .. } => return (1, TRACE_USAGE), std.Overflow { .. } => return (1, TRACE_USAGE) }
+                    if arg == "-hidden" { options.hidden = n }
+                    else { options.limit = n }
+                }
+                i += 1
+            }
+            _ => {
+                if arg.starts_with("-DTLA-Library=") {
+                    libraries = arg[14..arg.len()].clone().replace(";", ":").split(":")
+                    continue
+                }
+                if arg.starts_with("-") { return (1, TRACE_USAGE) }
+                if file.is_empty() { file = arg.clone() }
+                else if trace.is_empty() { trace = arg.clone() }
+                else { return (1, TRACE_USAGE) }
+            }
+        }
+    }
+    if file.is_empty() || trace.is_empty() { return (1, TRACE_USAGE) }
+    if !file.ends_with(".tla") { file.push(".tla") }
+    if config.is_empty() { config = file[0..file.len() - 4].clone() }
+    if !config.ends_with(".cfg") { config.push(".cfg") }
+    let source = read(file)?
+    let cfg = read(config)?
+    let data = std.sys.Fs.read_text(trace) catch { std.Malformed { .. } => return (21, "Invalid UTF-8"), std.sys.IoError { .. } => return (21, "Error: Cannot read $trace\n") }
+    let dir = std.path.parent(file) ?? "."
+    let report = provide { Local(move dir, move libraries) } { engine.conform(source, cfg, data, options)? }
+    (report.exit, if json { "${report.json}\n" } else { report.text })
+}

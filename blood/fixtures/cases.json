@@ -1,0 +1,21 @@
+[
+  ["Counter", "examples/Counter", "examples/Counter", 12, 5, 5, 5],
+  ["Store", "examples/Store", "examples/Store", 12, 13, 12, 5],
+  ["Charge", "skills/formal-verification/example/Charge", "skills/formal-verification/example/Charge", 0, 53, 29, 10],
+  ["ChargeBroken", "skills/formal-verification/example/Charge", "skills/formal-verification/example/ChargeBroken", 12, 12, 10, 5],
+  ["TCommit", "test/conform/TCommit", "blood/fixtures/TCommit", 0, 94, 34, 7],
+  ["Return", "blood/fixtures/Return", "blood/fixtures/Return", 13, 3, 2, 2],
+  ["LazyParam", "test/regress/port/LazyParam", "test/regress/port/LazyParam", 0, 2, 1, 1],
+  ["Diamond", "blood/fixtures/Diamond", "blood/fixtures/Diamond", 12, 3, 3, 3, ["Left", "Right", "Shared"]],
+  ["LazyCup", "test/regress/port/LazyCup", "test/regress/port/LazyCup", 0, 2, 1, 1],
+  ["LazyUnion", "test/regress/port/LazyUnion", "test/regress/port/LazyUnion", 0, 2, 1, 1],
+  ["AxiomSkip", "test/regress/port/AxiomSkip", "test/regress/port/AxiomSkip", 0, 2, 1, 1],
+  ["AssertStep", "blood/fixtures/AssertStep", "blood/fixtures/AssertStep", 14, 2, 2, 2],
+  ["TwoPhase", "test/conform/TwoPhase", "test/conform/TwoPhase", 0, 1146, 288, 11, ["TCommit"]],
+  ["Issue31", "test/regress/Issue31", "blood/fixtures/Issue31", 0, 2, 2, 2],
+  ["LetMemo", "test/regress/LetMemo", "blood/fixtures/LetMemo", 12, 533, 437, 3],
+  ["Issue101", "test/regress/Issue101", "blood/fixtures/Issue101", 0, 73, 20, 5],
+  ["Swap", "blood/fixtures/Swap", "blood/fixtures/Swap", 0, 8, 6, 4, ["Pair"]],
+  ["Override", "blood/fixtures/Override", "blood/fixtures/Override", 12, 3, 3, 3, ["Issue268Lib"]],
+  ["Grid", "blood/fixtures/Grid", "blood/fixtures/Grid", 0, 26461, 9261, 61]
+]

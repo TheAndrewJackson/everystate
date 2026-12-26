@@ -1,0 +1,9 @@
+Package {
+    name: "web"
+    caps: []
+    deps: [Dep { name: "engine" }]
+    ffi: Ffi {
+        symbols: ["es_*"]
+        common: Link { c_sources: ["instance.c"] }
+    }
+}

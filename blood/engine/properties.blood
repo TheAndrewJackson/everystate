@@ -1,0 +1,73 @@
+namespace engine
+
+priv fn property(m: Model, mut cfg: Config, mut pool: Pool, frame: Frame, root: str, name: str, id: u64, depth: u64) fails { Problem } {
+    if depth > 100 { fail config_error("Recursive property $name") }
+    let n = m.nodes[id]
+    if n.op == "\\A" && !depends_on_state(m, n.args[0]) {
+        let empty = Vec.filled<u64>(m.vars.len(), 0)
+        let domain = eval(m, mut pool, n.args[0], empty, empty, frame)?
+        let xs = elements(mut pool, domain)?
+        if xs.is_empty() {
+            fail Problem { exit: 77, message: "Temporal formula is a tautology (its negation is unsatisfiable)." }
+        }
+        for v in xs {
+            property(m, mut cfg, mut pool, bind_pattern(pool, frame, n, v)?, root, name, n.args[1], depth + 1)?
+        }
+        return
+    }
+    if n.op == "~>" {
+        if mentions(m, n.args[0], true) || mentions(m, n.args[1], true) { fail config_error("Expected state predicates in leads-to") }
+        cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), trigger: .Some(n.args[0]), pred: n.args[1] })
+    } else if n.op == "/\\" {
+        for arg in n.args { property(m, mut cfg, mut pool, frame, root, name, arg, depth + 1)? }
+    } else if n.op == "ref" && n.args.is_empty() && m.defs.get_view(n.name) is .Some(d) {
+        property(m, mut cfg, mut pool, frame, root, n.name, d.body, depth + 1)?
+    } else if n.op == "<>" {
+        let child = m.nodes[n.args[0]]
+        if child.op == "[]" {
+            cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), pred: child.args[0], stabilization: true })
+        } else { cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), pred: n.args[0] }) }
+    } else if n.op == "[]" {
+        let child = m.nodes[n.args[0]]
+        if child.op == "<>" {
+            cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), pred: child.args[0], recurring: true })
+        } else if child.op == "box" { cfg.steps.push(Eventual { scope: frame.clone(), name: name.clone(), pred: n.args[0] }) }
+        else { cfg.always.push(Eventual { scope: frame.clone(), name: name.clone(), pred: n.args[0] }) }
+    } else {
+        if mentions(m, id, true) { fail config_error("Unsupported property $name") }
+        if !depends_on_state(m, id) {
+            let empty = Vec.filled<u64>(m.vars.len(), 0)
+            let value = eval(m, mut pool, id, empty, empty, frame)?
+            if value != 2 { fail config_error("The property of $name is equal to ${render(pool, value)}") }
+            return
+        }
+        cfg.initially.push(Eventual { scope: frame.clone(), name: name.clone(), pred: id })
+    }
+}
+
+// LET and operator references share subexpressions. Visit each one at most once.
+priv fn mentions(m: Model, id: u64, temporal: bool) -> bool {
+    let pending: Vec<u64> = [id]
+    let seen: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let .Some(index) = (try pending.pop()).ok() else { break }
+        if !seen.insert(index) { continue }
+        let n = m.nodes[index]
+        if temporal && (n.op == "[]" || n.op == "<>" || n.op == "~>" || n.op == "fair") { return true }
+        if n.op == "ref" {
+            if !temporal && m.vars.contains(n.name) { return true }
+            if m.defs.get_view(n.name) is .Some(d) { pending.push(d.body) }
+        }
+        for arg in n.args { pending.push(arg) }
+    }
+    false
+}
+
+priv fn depends_on_state(m: Model, id: u64) -> bool { mentions(m, id, false) }
+
+priv fn initial_failure(m: Model, mut pool: Pool, cfg: Config, row: Vec<u64>, empty: Vec<u64>) -> str fails { Problem } {
+    for prop in cfg.initially {
+        if !truth(eval(m, mut pool, prop.pred, row, empty, prop.scope)?)? { return prop.name.clone() }
+    }
+    ""
+}

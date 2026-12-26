@@ -1,0 +1,94 @@
+namespace engine
+
+priv fn failed_trace(log: Log, e: Problem) -> TraceReport {
+    let status = if e.exit == 21 { "trace-error" } else { "error" }
+    let code: u8 = if e.exit == 21 { 21 } else { 255 }
+    let json = "{\"status\":\"$status\",\"message\":${std.json.encode(e.message)},\"line\":${log.line}${trace_counts(log, 0, 0)},\"lastMatched\":null}"
+    TraceReport { json, exit: code, text: "Error: trace line ${log.line}: ${e.message}\n" }
+}
+
+priv fn rejected(m: Model, log: Log, r: Replay, index: u64) -> TraceReport {
+    let id = r.frontier[0]
+    let culprit = r.history[id].bad
+    let bad = r.history[culprit]
+    let line = log.observations[index].line
+    let cursor = id
+    while true {
+        let h = r.history[cursor]
+        if h.line > 0 { line = h.line }
+        if cursor == culprit || cursor == 0 { break }
+        cursor = h.parent
+    }
+    let where_at = if bad.line == 0 { ", in an unlogged step before line $line" } else { " at line $line" }
+    let message = "${bad.kind} ${bad.name} is violated by the recorded behaviour$where_at."
+    if bad.kind == "Property" { message = "Property ${bad.name} is violated by the initial state of the recorded behaviour." }
+    let status = if bad.kind == "Invariant" { "invariant" } else { "property" }
+    let report = TraceReport { exit: if status == "invariant" { 12 } else { 13 }, text: "Error: $message\n" }
+    report.json = "{\"status\":\"$status\",\"name\":${std.json.encode(bad.name)},\"message\":${std.json.encode(message)},\"line\":$line"
+    report.json.push(trace_counts(log, index + 1, r.frontier.len()))
+    report.json.push(previous(log, index + 1, r.frontier.len()))
+    behavior(m, r, culprit, mut report)
+    report.json.push("}")
+    report
+}
+
+pub fn conform(source: str, config: str, text: str, opts: TraceOptions) -> TraceReport needs { Sources } fails { Problem } {
+    let pool = Pool {}
+    let (m, cfg) = prepare(source, config, mut pool)?
+    let log = Log {}
+    read_trace(m, cfg, text, mut log) catch { e => return failed_trace(log, e) }
+    let r = Replay { pool, options: opts, frontier: [0] }
+    let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
+    for pred in m.assumptions {
+        if !truth(eval(m, mut r.pool, pred, empty, empty, Frame {})?)? {
+            return TraceReport { exit: 10, text: "Error: Assumption is false.\n", json: "{\"status\":\"assumption\"${trace_counts(log, 0, 0)}}" }
+        }
+    }
+    let witness_id: u64 = 0
+    for i in 0..log.observations.len() {
+        let ob = log.observations[i]
+        log.line = ob.line
+        let found = replay_layer(m, cfg, mut r, ob, i == 0, opts.hidden) catch { e => return failed_trace(log, e) }
+        if found.ids.is_empty() || found.overflow {
+            let hint: u64 = 0
+            if !found.overflow && !found.stutter && found.constrained.is_empty() && opts.hidden < 3 {
+                for steps in (opts.hidden + 1)..4u64 {
+                    let .Ok(probe) = (try replay_layer(m, cfg, mut r, ob, i == 0, steps)) else { break }
+                    if !probe.ids.is_empty() { hint = steps; break }
+                }
+            }
+            return no_match(m, r, log, i, found, hint)
+        }
+        r.frontier = found.ids
+        let bad_count: u64 = 0
+        let bad: u64 = 0
+        witness_id = 0
+        for id in r.frontier {
+            let violation = r.history[id].bad
+            if violation != 0 { bad_count += 1; bad = violation }
+            else if witness_id == 0 { witness_id = id }
+        }
+        if witness_id == 0 { return rejected(m, log, r, i) }
+        if bad_count > 0 {
+            let b = r.history[bad]
+            if b.line != ob.line { continue }
+            let relation = if b.kind == "Invariant" { "in" } else if b.kind == "Property" { "by the initial state on the way to" } else { "on the way to" }
+            let note = "${b.kind} ${b.name} is violated $relation $bad_count of the ${r.frontier.len()} spec states consistent with the trace at line ${ob.line}. The trace does not say which state the system was in; model-check the spec."
+            r.notes.push(move note)
+        }
+    }
+    if !cfg.temporal.is_empty() {
+        let names: Vec<str> = []
+        for prop in cfg.temporal { if !names.contains(prop.name) { names.push(prop.name.clone()) } }
+        r.notes.push("Temporal formulas of PROPERTY (liveness, fairness) are not checked: ${std.text.join(names, ", ")}. A recorded run is finite; model-check the spec for them.")
+    }
+    let count = log.observations.len()
+    let report = TraceReport {}
+    report.text = "Trace conforms: $count observations matched; the recorded run is a behaviour of ${m.module_name}.\n"
+    report.json = "{\"status\":\"conforms\"${trace_counts(log, count, r.frontier.len())}"
+    for note in r.notes { report.text.push("Note: $note\n") }
+    if !r.notes.is_empty() { report.json.push(",\"notes\":${std.json.encode(r.notes)}") }
+    if opts.behavior { behavior(m, r, witness_id, mut report) }
+    report.json.push("}")
+    report
+}
