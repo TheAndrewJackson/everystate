@@ -1,11 +1,37 @@
 namespace web
 
 priv extern service Output {
+    fn open() = "es_open"
+    fn put(start: u64, bytes: [u8]) = "es_put"
+    fn get(start: u64, mut bytes: [u8]) -> bool = "es_get"
+    fn seconds() -> i64 = "es_seconds"
+    fn print(data: [u8]) = "es_line"
     fn send(data: [u8]) -> u32 = "es_output"
     fn read(name: [u8], mut dst: [u8]) -> u32 = "es_source"
 }
 
+priv layer Browser: engine.Host needs { Output } {
+    fn seconds() -> i64 { Output.seconds() }
+    fn environment() -> Vec<(str, str)> { [] }
+    fn execute(_argv: Vec<str>, _env: Vec<(str, str)>) -> (i64, str, str) fails { engine.Problem } {
+        fail engine.Problem { exit: 75, message: "process execution is not available in this environment" }
+    }
+    fn write_text(_path: str, _text: str, _exclusive: bool) fails { engine.Problem } { fail engine.Problem { exit: 75, message: "File access is disabled" } }
+    fn open_store(_path: str) fails { engine.Problem } { Output.open() }
+    fn close_store() {}
+    fn put_chunk(start: u64, bytes: Vec<u8>) fails { engine.Problem } { Output.put(start, bytes.view_of()) }
+    fn get_chunk(start: u64, mut bytes: Vec<u8>) -> bool fails { engine.Problem } { Output.get(start, mut bytes.view_of_mut()) }
+    fn limit() -> str { "" }
+    fn over_budget() -> bool { false }
+    fn load_file(_path: str) -> Option<Vec<u8>> { .None }
+    fn save_file(_path: str, _bytes: Vec<u8>, _parents: bool) fails { engine.Problem } {
+        fail engine.Problem { message: "File access is disabled", exit: 255 }
+    }
+    fn line(text: str) fails { engine.Problem } { Output.print(text) }
+}
+
 priv layer Supplied: engine.Sources needs { Output } {
+    fn install() -> str { "everystate.wasm" }
     fn load(name: str) -> Option<str> {
         let bytes: Vec<u8> = []
         let len = Output.read(name, mut bytes.view_of_mut())
@@ -17,12 +43,20 @@ priv layer Supplied: engine.Sources needs { Output } {
 }
 
 @export("es_run")
-pub fn run(source: [u8], config: [u8], deadlock: i32, graph: [u8], project: i32) -> u32 needs { Output } {
+pub fn run(source: [u8], config: [u8], deadlock: i32, graph: [u8], project: i32, stored: i32) -> u32 needs { Output } {
     let text = std.bytes.to_str(source) ?? ""
     let cfg = std.bytes.to_str(config) ?? ""
     let result = try {
         let variable: engine.Dump = if project != 0 { .Project { name: std.bytes.to_str(graph) ?? "" } } else { .None }
-        provide { Supplied } { engine.json(engine.check_with_graph(text, cfg, deadlock != 0, variable)?, true) }
+        provide { Supplied, Browser, engine.Workers.Serial } {
+            let options = engine.CheckOptions {}
+            if stored != 0 { engine.Host.open_store("")?; options.store_bytes = 65536 }
+            let checked = engine.check_with_graph(text, cfg, deadlock != 0, variable, options)?
+            if checked.recursion_limit {
+                checked.message = "Stack overflow in the evaluator. ${checked.message}"
+            }
+            engine.json(checked, true)
+        }
     } catch {
         e => engine.problem_json(e, true)
     }
@@ -42,7 +76,7 @@ pub fn replay(source: [u8], config: [u8], trace: [u8], hidden: u32, limit: u32, 
         let text = std.bytes.to_str(source) ?? ""
         let cfg = std.bytes.to_str(config) ?? ""
         let data = std.bytes.to_str(trace) ?? ""
-        let report = provide { Supplied } { engine.conform(text, cfg, data, opts)? }
+        let report = provide { Supplied, Browser } { engine.conform(text, cfg, data, opts)? }
         let body = report.json[0..report.json.len() - 1].clone()
         body.push(",\"exit\":${report.exit}}")
         body
@@ -63,9 +97,16 @@ pub fn sample(source: [u8], config: [u8], deadlock: i32, traces: f64, depth: i32
     let result = try {
         let text = std.bytes.to_str(source) ?? ""
         let cfg = std.bytes.to_str(config) ?? ""
-        provide { Supplied } { engine.json(engine.simulate(text, cfg, deadlock != 0, opts)?, true) }
+        provide { Supplied, Browser, engine.Traces.Disabled } { engine.json(engine.simulate(text, cfg, deadlock != 0, opts)?, true) }
     } catch {
         e => engine.problem_json(e, true)
     }
     Output.send(result)
+}
+
+@export("es_pcal")
+pub fn translate(source: [u8], options: [u8]) -> u32 needs { Output } {
+    let flags = std.bytes.to_str(options) ?? ""
+    let translation = engine.translate(std.bytes.to_str(source) ?? "", flags.split("\n"))
+    Output.send(std.json.encode(translation))
 }

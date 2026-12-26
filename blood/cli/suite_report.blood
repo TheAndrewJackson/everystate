@@ -1,0 +1,130 @@
+namespace cli
+
+priv fn escaped(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+priv struct Digest {
+    summary: str = ""
+    distinct: str = "null"
+    violation: str = ""
+}
+
+priv fn digest(text: str) -> Digest {
+    let info = Digest {}
+    let counts = ""
+    let last = ""
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        if info.violation.is_empty() {
+            if line.starts_with("Error: Invariant ") || line.starts_with("@!@!@STARTMSG 2107:") || line.starts_with("@!@!@STARTMSG 2110:") { info.violation = "safety" }
+            if line.starts_with("Error: Action property ") || line.starts_with("@!@!@STARTMSG 2112:") { info.violation = "liveness" }
+            if line.starts_with("Error: Deadlock reached.") || line.starts_with("@!@!@STARTMSG 2114:") { info.violation = "deadlock" }
+        }
+        if line.starts_with("@!@!@") { continue }
+        if line.starts_with("Error: ") && info.summary.is_empty() { info.summary = line.clone() }
+        if line.starts_with("java.lang.OutOfMemoryError:") { info.summary = line.clone() }
+        if line.contains(" distinct states found") && line.contains(" states generated, ") {
+            let rest = line.split(" states generated, ")[1]
+            let number = rest.split(" ")[0].replace(",", "")
+            if (try std.num.parse_u64(number)).ok() is .Some(value) {
+                info.distinct = "$value"
+                counts = line.clone()
+            }
+        }
+        if !line.starts_with("Finished in ") { last = line.clone() }
+    }
+    if last.starts_with("{\"") && (try std.json.Value.parse(last)).ok() is .Some(doc) {
+        info.summary = field(doc, "message")
+        if info.summary.is_empty() { info.summary = "${field(doc, "status")} ${field(doc, "name")}".trim().clone() }
+        if doc.get_view("distinct") is .Some(n) && n.as_u64().is_some() { info.distinct = n.encode() }
+    }
+    if info.summary.is_empty() { info.summary = if counts.is_empty() { last } else { counts } }
+    info
+}
+
+priv fn report_check(s: Suite, c: Check, info: Run, status: Option<std.sys.Exit>, reason: str, elapsed: u64, mut score: Score) needs { std.sys.Fs, std.sys.Stdio } {
+    let result = digest(std.sys.Fs.read_text(c.log) ?? "")
+    let code = "null"
+    let got = reason.clone()
+    if status is .Some(exit) && exit is .Code { code: n } {
+        code = "$n"
+        if got.is_empty() {
+            got = outcome(n.to_u64())
+            if (n == 0 || n == 11 || n == 12 || n == 13) && c.args.contains("-continue") && !result.violation.is_empty() {
+                got = result.violation.clone()
+            }
+        }
+    }
+    if got.is_empty() { got = "crash" }
+    let pass = c.expected == got
+    if pass { score.passed += 1 } else { score.failed += 1 }
+    let ms = elapsed / 1000000
+    let spec = within(c.dir, c.spec)
+    let cfg = within(c.dir, c.cfg)
+    let title = if cfg.is_empty() || cfg == default_cfg(spec) { spec.clone() } else { "$spec ($cfg)" }
+    let peak = if info.peak > 0 { "${info.peak}" } else { "null" }
+    let line = ""
+    if s.human {
+        line = if pass { "PASS  $title  $got  $ms ms" }
+            else { "FAIL  $title  expected ${c.expected}, got $got  $ms ms\n      ${result.summary}\n      log: ${c.log}" }
+    } else {
+        let config = if cfg.is_empty() { "null" } else { std.json.encode(cfg) }
+        line = "{\"type\":\"check\",\"n\":${info.index + 1},\"spec\":${std.json.encode(spec)},\"cfg\":$config,\"args\":${std.json.encode(c.args)}"
+        line.push(",\"expected\":${std.json.encode(c.expected)},\"got\":${std.json.encode(got)},\"exit\":$code,\"pass\":$pass,\"wall_ms\":$ms,\"peak_rss_kb\":$peak")
+        line.push(",\"distinct\":${result.distinct},\"summary\":${std.json.encode(result.summary)},\"log\":${std.json.encode(c.log)}}")
+    }
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => { score.errors += 1 } }
+    if !s.history.is_empty() && (reason.is_empty() || reason == "timeout") {
+        score.history.push("$ms\t${info.peak}\t${c.key}\n")
+    }
+    if !s.junit.is_empty() {
+        score.junit.push("  <testcase name=\"${escaped(title)}\" time=\"${ms.to_f64() / 1000.0}\">")
+        if !pass {
+            score.junit.push("<failure message=\"expected ${escaped(c.expected)}, got ${escaped(got)}\">${escaped(result.summary)}</failure>")
+        }
+        score.junit.push("<system-out>${escaped(c.log)}</system-out></testcase>\n")
+    }
+}
+
+priv fn keep_history(path: str, current: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let updated = current.clone()
+    let keys: Set<str> = Set.new()
+    for line in current.split("\n") {
+        let fields = line.split("\t")
+        if fields.len() == 3 { let _ = keys.insert(fields[2].clone()) }
+    }
+    let old = std.sys.Fs.read_text(path) ?? ""
+    for line in old.split("\n") {
+        if keys.len() >= 10000 { break }
+        let fields = line.split("\t")
+        if fields.len() == 3 && keys.insert(fields[2].clone()) { updated.push("$line\n") }
+    }
+    dump(path, updated)?
+}
+
+priv fn suite_summary(s: Suite, count: u64, score: Score, ms: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SuiteError } {
+    let code: u8 = if score.interrupted { 3 } else if score.errors != 0 { 2 } else if score.failed != 0 { 1 } else { 0 }
+    if !s.history.is_empty() && !score.history.is_empty() {
+        keep_history(s.history, score.history) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.write_err_bytes("Cannot update history ${s.history}\n") catch { _ => fail SuiteError { reason: "cannot write diagnostic" } }
+            }
+        }
+    }
+    if !s.junit.is_empty() {
+        let report = "<testsuite name=\"everystate\" tests=\"$count\" failures=\"${score.failed}\" errors=\"${score.errors}\">\n${score.junit}</testsuite>\n"
+        dump(s.junit, report) catch { _ => fail SuiteError { reason: "cannot write ${s.junit}" } }
+    }
+    let skipped = count - score.passed - score.failed
+    let budget = if s.budget == 0 { "null" } else { "${s.budget}" }
+    let line = if s.human {
+        "$count checks: ${score.passed} passed, ${score.failed} failed in ${ms.to_f64() / 1000.0} s (${s.jobs} at a time); logs in ${s.out}"
+    } else {
+        let doc = "{\"type\":\"summary\",\"checks\":$count,\"passed\":${score.passed},\"failed\":${score.failed},\"errors\":${score.errors},\"not_run\":$skipped"
+        doc.push(",\"interrupted\":${score.interrupted},\"wall_ms\":$ms,\"jobs\":${s.jobs},\"mem_budget_kb\":$budget,\"exit\":$code,\"logs\":${std.json.encode(s.out)}}")
+        doc
+    }
+    std.sys.Stdio.write_out("$line\n") catch { _ => fail SuiteError { reason: "cannot write summary" } }
+    code
+}

@@ -1,0 +1,78 @@
+namespace engine
+
+priv struct PlanCursor {
+    pc: u64 = 0
+    limit: u64 = 0
+    enclosing: Vec<Enclosing> = []
+    produced: u64 = 0
+    copies: u64 = 0
+    tested: u64 = 0
+    through: u64 = 0
+    guarded: u64 = 0
+    result: bool = false
+    retry: bool = false
+    restart: bool = false
+}
+
+priv fn planned_step(m: Model, mut s: Search, cur: Vec<u64>, mut cursor: PlanCursor) -> Option<Candidate> needs { Host } fails { Problem } {
+    if cursor.restart { fail evaluation("Resume the action in source order") }
+    let row: Vec<u64> = []
+    while true {
+        if cursor.copies == 0 {
+            if !seek_program(m, mut s, cur, mut cursor)? { return .None }
+            cursor.copies = s.programs[cursor.pc].copies
+        }
+        row.append_copy(cur)
+        write_program(mut s, cursor, mut row)?
+        let follow = s.programs[cursor.pc].follow
+        if follow == 0 { break }
+        if !s.options.audit { s.pool.runtime.intermediate += 1 }
+        if follow_step(m, mut s, follow - 1, mut row)? { break }
+        cursor.copies = 0
+        cursor.pc += 1
+        row.clear()
+    }
+    let p = s.programs[cursor.pc]
+    cursor.copies -= 1
+    if cursor.copies == 0 { cursor.pc += 1 }
+    if p.template.known != 0 { return .Some(Candidate { row, known: p.template.known }) }
+    let next = p.template.clone()
+    next.row = move row
+    .Some(next)
+}
+
+priv fn same_step(s: Search, actual: Option<Candidate>, expected: Option<Candidate>) -> bool {
+    let .Some(a) = actual else { return expected.is_none() }
+    let .Some(b) = expected else { return false }
+    if a.row != b.row { return false }
+    let label = if a.known == 0 { a } else { s.transitions.actions[a.known - 1] }
+    label.action == b.action && label.args == b.args && label.part == b.part && label.callsite == b.callsite
+}
+
+// The source evaluator owns diagnostics. If a specialization fails, resume
+// its source stream just after the last delivered successor. An earlier
+// safety violation still stops the search before any later alternative.
+priv fn next_choice(m: Model, name: str, mut s: Search, cur: Vec<u64>, initial: bool, mut pending: Vec<Branch>, mut cursor: PlanCursor) -> Option<Candidate> needs { Host } fails { Problem } {
+    if initial || s.programs.is_empty() || cursor.retry {
+        return advance(m, mut s.pool, cur, initial, mut pending, true)?
+    }
+    if s.options.audit && cursor.produced == 0 { pending = start(m, name)? }
+    let step_result = planned_step(m, mut s, cur, mut cursor) catch {
+        _ => {
+            s.programs[cursor.pc].retries += 1
+            cursor.retry = true
+            if !s.options.audit {
+                pending = start(m, name)?
+                s.pool.runtime.intermediate = 0
+                for _ in 0..cursor.produced { let _ = advance(m, mut s.pool, cur, false, mut pending, true)? }
+            }
+            return advance(m, mut s.pool, cur, false, mut pending, true)?
+        }
+    }
+    if s.options.audit {
+        let expected = advance(m, mut s.pool, cur, false, mut pending, true)?
+        if !same_step(s, step_result, expected) { fail evaluation("Compiled successor disagrees with $name") }
+    }
+    cursor.produced += 1
+    step_result
+}

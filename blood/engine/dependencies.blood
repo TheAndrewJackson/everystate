@@ -1,0 +1,177 @@
+namespace engine
+
+// A dependency list is a proof obligation for a cache hit. Walk both arms
+// of conditionals and every actual argument. Reject effects and opaque
+// callbacks. Running out of analysis budget leaves the interpreter in charge.
+priv struct Dependencies {
+    slots: Vec<u64> = []
+    free: Vec<u64> = []
+    resolved: Vec<u64> = []
+    captures: Vec<u64> = []
+    expressions: Vec<u64> = []
+    bound: Vec<str> = []
+    action: bool = false
+    environment: bool = false
+    selects: bool = false
+    visiting: Vec<u64> = []
+    written: bool = false
+    creates_function: bool = false
+    recursive: bool = false
+    next: Vec<u64> = []
+    project: bool = false
+    remaining: u64 = 8192
+}
+
+// These library definitions dispatch to a host operation or an
+// evaluator override. Their TLA+ bodies alone do not describe what is
+// evaluated. In particular, CSV and SVG can write files.
+priv fn overridden_body(owner: str) -> bool {
+    match owner {
+        "CSV" | "SVG" | "Statistics" | "GraphViz" | "Graphs" | "UndirectedGraphs" |
+        "Functions" | "BagsExt" | "Combinatorics" | "VectorClocks" => true
+        _ => false
+    }
+}
+
+priv fn pure_call(name: str) -> bool {
+    match name {
+        "Nat" | "Int" | "BOOLEAN" | "STRING" | "Assert" | "Len" | "Head" | "Tail" |
+        "SubSeq" | "Append" | "Seq" | "Cardinality" | "IsFiniteSet" |
+        "Min" | "Max" | "Range" | "SumSet" | "ProductSet" |
+        "EmptyBag" | "IsABag" | "BagToSet" | "SetToBag" | "BagUnion" | "SubBag" |
+        "BagCardinality" | "BagIn" | "CopiesIn" => true
+        _ => false
+    }
+}
+
+// Only an inline lambda exposes all of a callback's captured names here.
+priv fn lambda_reads(m: Model, op: Node, arity: u64, mut deps: Dependencies, depth: u64) -> bool {
+    if op.op != "lambda" || op.unpack.len() != arity { return false }
+    let start = deps.bound.len()
+    for name in op.unpack { deps.bound.push(name.clone()) }
+    let ok = dependencies(m, op.args[0], mut deps, depth + 1)
+    deps.bound.truncate(start)
+    ok
+}
+
+// A caller can hide a name that analysis resolved in the module.
+priv fn shadowed(names: Vec<u64>, frame: Frame, limit: u64) -> bool {
+    if limit == 0 { return false }
+    for name in names { if lookup_binding(frame, limit, name).is_some() { return true } }
+    false
+}
+
+// Every external name must have a strict binding. A suspended argument
+// could read another variable or perform an effect in its own caller.
+priv fn concrete_scope(m: Model, deps: Dependencies, frame: Frame) -> bool {
+    let limit = frame.locals.len()
+    if shadowed(deps.resolved, frame, limit) { return false }
+    for name in deps.free {
+        let .Some(i) = lookup_binding(frame, limit, name) else { return false }
+        if !(frame.locals[argument_source(m, frame, i)].source is .Strict { .. }) { return false }
+    }
+    true
+}
+
+priv fn independent(m: Model, body: u64, params: Vec<str>) -> bool {
+    let deps = Dependencies { bound: params.clone() }
+    dependencies(m, body, mut deps, 0) && deps.slots.is_empty() && deps.free.is_empty()
+}
+
+priv fn dependencies(m: Model, id: u64, mut deps: Dependencies, depth: u64) -> bool {
+    if depth >= 96 || deps.remaining == 0 { return false }
+    deps.remaining -= 1
+    let n = m.nodes[id]
+    if (!deps.recursive && !n.recursive.is_empty()) || n.cache_level.is_some() { return false }
+    if deps.project && n.observation != 0 {
+        let key = n.observation - 1
+        if deps.expressions.contains(key) { return true }
+        // A substitution must stand on its own in either state. It cannot
+        // capture a parameter, inspect a successor or perform an effect.
+        let inner = Dependencies { remaining: deps.remaining }
+        if !dependencies(m, key, mut inner, depth + 1) || !inner.free.is_empty() { return false }
+        deps.remaining = inner.remaining
+        deps.expressions.push(key)
+        return true
+    }
+    if n.op == "function" || n.op == "UNION" { deps.creates_function = true }
+    if n.op == "[" { deps.selects = true }
+    match n.op {
+        "ENABLED" | "\\cdot" | "lambda" | "unbounded" | "fair" | "[]" | "<>" | "~>" => return false
+        "invoke" => {
+            let op = m.nodes[n.args[0]]
+            if !lambda_reads(m, op, n.args.len() - 1, mut deps, depth) { return false }
+            for i in 1..n.args.len() {
+                if !dependencies(m, n.args[i], mut deps, depth + 1) { return false }
+            }
+            return true
+        }
+        "'" => if !deps.action {
+            if !deps.written { return false }
+            let base = m.nodes[n.args[0]]
+            if base.op != "ref" || !base.args.is_empty() || deps.bound.contains(base.name) || deps.captures.contains(base.binding) { return false }
+            let .Some(i) = slot(m, base.name) else { return false }
+            if base.binding != 0 && !deps.resolved.contains(base.binding) { deps.resolved.push(base.binding) }
+            if !deps.next.contains(i) { deps.next.push(i) }
+            return true
+        }
+        "box" | "angle" | "UNCHANGED" => if !deps.action { return false }
+        // Action analysis follows the actual expression in both rows.
+        // A local cache cannot assume the same value while ENABLED is
+        // assigning shadow variables in an instance.
+        "substitution" => if !deps.action { return false }
+        "ref" => {
+            if deps.bound.contains(n.name) { return n.args.is_empty() }
+            if deps.captures.contains(n.binding) {
+                if !deps.free.contains(n.binding) { deps.free.push(n.binding) }
+                return n.args.is_empty()
+            }
+            if slot(m, n.name) is .Some(slot_id) {
+                if n.binding != 0 && !deps.resolved.contains(n.binding) { deps.resolved.push(n.binding) }
+                if !deps.slots.contains(slot_id) { deps.slots.push(slot_id) }
+                return n.args.is_empty()
+            }
+            if m.defs.get_view(n.name) is .Some(d) {
+                if overridden_body(d.owner) || d.params.len() != n.args.len() || (d.signature.any { arity => arity != 0 }) { return false }
+                // A recursive call revisits the same body. We still visit
+                // its actual arguments below, including every state read.
+                if !deps.visiting.contains(d.body) {
+                    let start = deps.bound.len()
+                    for param in d.params { deps.bound.push(param.clone()) }
+                    deps.visiting.push(d.body)
+                    if !dependencies(m, d.body, mut deps, depth + 1) { return false }
+                    let _ = deps.visiting.pop() ?? 0
+                    deps.bound.truncate(start)
+                }
+            } else if n.args.len() == 2 && (n.name == "SelectSeq" || n.name == "SortSeq" ||
+                n.name == "BagOfAll" || n.name == "MapThenSumSet") {
+                let callback = if n.name == "SelectSeq" || n.name == "SortSeq" { 1u64 } else { 0u64 }
+                let arity = if n.name == "SortSeq" { 2u64 } else { 1u64 }
+                if n.binding != 0 && !deps.resolved.contains(n.binding) { deps.resolved.push(n.binding) }
+                return lambda_reads(m, m.nodes[n.args[callback]], arity, mut deps, depth) &&
+                    dependencies(m, n.args[1 - callback], mut deps, depth + 1)
+            } else if !pure_call(n.name) {
+                // Only a host environment that was already read is stable.
+                if deps.environment && n.name == "IOEnv" && n.args.is_empty() { return true }
+                if !n.args.is_empty() || n.name == "IOEnv" || n.name == "JavaTime" ||
+                    n.name == "Trace" || n.name == "CounterExample" || n.name == "_Counts" ||
+                    n.name == "_PrintCounts" || n.name.starts_with("TLC") { return false }
+                if !deps.free.contains(n.binding) { deps.free.push(n.binding) }
+            }
+            if !deps.free.contains(n.binding) && n.binding != 0 && !deps.resolved.contains(n.binding) { deps.resolved.push(n.binding) }
+        }
+        _ => {}
+    }
+    for i in 0..n.args.len() {
+        let start = deps.bound.len()
+        if i == 1 && (n.op == "\\A" || n.op == "\\E" || n.op == "filter" || n.op == "image" || n.op == "function" || n.op == "CHOOSE") {
+            if !n.recursive.is_empty() { deps.bound.push(n.recursive.clone()) }
+            if n.unpack.is_empty() { deps.bound.push(n.name.clone()) }
+            else { for name in n.unpack { deps.bound.push(name.clone()) } }
+        }
+        if n.op == "update" && i + 1 == n.args.len() { deps.bound.push("@") }
+        if !dependencies(m, n.args[i], mut deps, depth + 1) { return false }
+        deps.bound.truncate(start)
+    }
+    true
+}

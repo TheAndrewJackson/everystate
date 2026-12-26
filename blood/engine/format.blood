@@ -1,0 +1,93 @@
+namespace engine
+
+priv struct Conversion {
+    start: u64
+    end: u64
+    index: u64
+    width: u64
+    precision: u64
+    flags: str
+    code: str
+}
+
+priv fn format_number(text: str, mut at: u64, missing: u64) -> u64 {
+    if at == text.len() || !digit(text.byte(at)) { return missing }
+    let n: u64 = 0
+    while at < text.len() && digit(text.byte(at)) {
+        if n <= 2147483647 { n = n * 10 + (text.byte(at) - '0').to_u64() }
+        at += 1
+    }
+    n
+}
+
+priv fn format_error(kind: str, message: str) -> Problem {
+    Problem { exit: 75, location: "java.util.${kind}Exception", message: message.clone() }
+}
+
+// Formatter parses the whole template before looking up any arguments.
+// A malformed width can therefore win over an earlier missing argument.
+priv fn conversions(text: str) -> Vec<Conversion> fails { Problem } {
+    let out: Vec<Conversion> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let start = i
+        i += 1
+        if text.byte(start) != '%' { continue }
+        let index = format_number(text, mut i, 0)
+        let numbered = i > start + 1 && i < text.len() && text.byte(i) == '$'
+        if numbered { i += 1 } else { i = start + 1 }
+        let first = i
+        while i < text.len() && text.byte(i) < 128 && "-#+ 0,(<".contains(text[i..i + 1]) { i += 1 }
+        let flags = text[first..i]
+        let width = format_number(text, mut i, 0)
+        let precision: u64 = 2147483647
+        if i + 1 < text.len() && text.byte(i) == '.' && digit(text.byte(i + 1)) {
+            i += 1
+            precision = format_number(text, mut i, 0)
+        }
+        if i == text.len() || (!letter(text.byte(i)) && text.byte(i) != '%') || text.byte(i) == '_' { i = start + 1; continue }
+        let code = text[i..i + 1]
+        i += 1
+        if numbered && index > 2147483647 { fail format_error("IllegalFormatArgumentIndex", "Format argument index: (not representable as int)") }
+        if width > 2147483647 { fail format_error("IllegalFormatWidth", "-2147483648") }
+        if precision > 2147483647 { fail format_error("IllegalFormatPrecision", "-2147483648") }
+        out.push(Conversion { start, end: i, index: if numbered { index } else { 2147483648u64 }, width, precision, flags: flags.clone(), code: code.clone() })
+        if !"bBhHsScCdoxXeEfgGaAtT%n".contains(code) { break }
+    }
+    out
+}
+
+priv fn format_strings(text: str, specs: Vec<Conversion>, args: Vec<str>) -> str fails { Problem } {
+    let at: u64 = 0
+    let next: u64 = 0
+    let out = ""
+    for spec in specs {
+        out.push(text[at..spec.start])
+        at = spec.end
+        if spec.code == "%" { out.push("%"); continue }
+        if spec.code == "n" { out.push("\n"); continue }
+        if spec.code != "s" && spec.code != "S" {
+            fail format_error("IllegalFormatConversion", "${spec.code} != java.lang.String")
+        }
+        let number = spec.index
+        if number == 2147483648 {
+            if !spec.flags.contains("<") { next += 1 }
+            number = next
+        }
+        if number == 0 || number > args.len() { fail format_error("MissingFormatArgument", "Format specifier in '$text'") }
+        let value = ""
+        let size: u64 = 0
+        for cp in args[number - 1].chars() {
+            if size >= spec.precision { break }
+            std.text.push_scalar(mut value, cp)
+            size += 1
+        }
+        if spec.code == "S" { value = std.text.upper(value); size = scalar_count(value) }
+        if spec.width > 16777216 { fail evaluation("Formatted field exceeds 16 MiB") }
+        let pad = if spec.width > size { std.text.repeat(" ", spec.width - size) } else { "" }
+        if spec.flags.contains("-") { out.push(value); out.push(pad) }
+        else { out.push(pad); out.push(value) }
+    }
+    out.push(text[at..text.len()])
+    out
+}

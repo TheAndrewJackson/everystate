@@ -1,0 +1,240 @@
+namespace engine
+
+priv struct UnseenView {
+    parent: u64
+    future: Vec<u64>
+}
+
+priv struct Arrival {
+    index: u64
+    row: Vec<u64> = []
+    level: u64 = 0
+}
+
+priv fn view_candidate(m: Model, cfg: Config, mut s: Search, row: Vec<u64>, state: u64) -> Option<Candidate> needs { Host } fails { Problem } {
+    let pending = start(m, cfg.next)?
+    while advance(m, mut s.pool, row, false, mut pending, true)? is .Some(c) {
+        let key = identity(m, cfg, mut s.pool, mut s.sym, c.row)?
+        if lookup_key(s.seen, key) == .Some(state) { return .Some(move c) }
+    }
+    .None
+}
+
+// The checker prints the first concrete successor with the requested
+// view, starting at the state just printed. A view path need not have a
+// concrete realization, even when each pair of views is connected.
+priv fn recover_views(m: Model, cfg: Config, mut s: Search, path: Vec<u64>, back: u64) -> bool needs { Host } fails { Problem } {
+    let trace: Vec<Step> = []
+    let src = path[0]
+    trace.push(step(m, mut s.pool, saved_candidate(s.transitions, state_at(s.states, src)), 0, s.states))
+    let entry: u64 = 0
+    for i in 1..path.len() {
+        let dest = path[i]
+        if dest != src {
+            s.pool.runtime.level = trace.len()
+            let row = trace[trace.len() - 1].row
+            let .Some(c) = view_candidate(m, cfg, mut s, row, dest)? else { return false }
+            trace.push(step(m, mut s.pool, c, src + 1, s.states))
+            src = dest
+        }
+        if i == back { entry = trace.len() - 1 }
+    }
+    if back < path.len() && entry + 1 < trace.len() {
+        s.pool.runtime.level = trace.len()
+        let row = trace[trace.len() - 1].row
+        let .Some(c) = view_candidate(m, cfg, mut s, row, path[back])? else {
+            s.result.trace = move trace
+            return false
+        }
+        s.result.loop_to = entry.to_i64()
+        s.result.loop_action = c.action.clone()
+        s.result.loop_parent = src + 1
+        s.result.loop_location = step(m, mut s.pool, c, src + 1, s.states).location
+    }
+    s.result.trace = move trace
+    true
+}
+
+priv fn view_prefix(g: ProductGraph, index: u64) -> Vec<u64> {
+    let through = Vec.filled(g.vertices.len(), 0u64)
+    let todo: Vec<u64> = []
+    for i in 0..g.vertices.len() {
+        if g.vertices[i].parent == 0 { todo.push(i); through[i] = i + 1 }
+    }
+    let head: u64 = 0
+    while head < todo.len() && through[index] == 0 {
+        let src = todo[head]
+        head += 1
+        for edge in g.links[src] {
+            if through[edge.dest] != 0 { continue }
+            through[edge.dest] = src + 1
+            todo.push(edge.dest)
+        }
+    }
+    let path: Vec<u64> = []
+    let at = index + 1
+    while at != 0 {
+        let v = g.vertices[at - 1]
+        path.push(v.state)
+        if v.parent == 0 { break }
+        at = if through[at - 1] == 0 { v.parent } else { through[at - 1] }
+    }
+    path.reverse()
+    path
+}
+
+priv fn view_cycle(m: Model, cfg: Config, mut s: Search, g: ProductGraph, root: u64, queue: Vec<Visit>, last: u64) needs { Host } {
+    let path = view_prefix(g, root)
+    let back = path.len() - 1
+    let cycle: Vec<u64> = []
+    let i = last
+    while queue[i].parent != 0 {
+        cycle.push(g.vertices[queue[i].state].state)
+        i = queue[i].parent - 1
+    }
+    while (try cycle.pop()) is .Ok(dest) { path.push(dest) }
+    while path.len() > back + 1 && path[path.len() - 1] == path[back] { path.truncate(path.len() - 1) }
+    if !(recover_views(m, cfg, mut s, path, back) ?? false) { s.result.lost = true }
+}
+
+priv fn extra_labels(m: Model, cfg: Config, mut pool: Pool, row: Vec<u64>, dest: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let bits: u64 = 0
+    for i in 0..cfg.fair.len() {
+        let clause = cfg.fair[i]
+        let before = eval(m, mut pool, clause.vars, row, row, clause.scope)?
+        let after = eval(m, mut pool, clause.vars, dest, dest, clause.scope)?
+        if !equal_values(mut pool, after, before)? && truth(eval(m, mut pool, clause.action, row, dest, clause.scope)?)? {
+            bits = bits | (1u64 << i)
+        }
+    }
+    bits
+}
+
+// Evaluate a particle on arrival. If its view is still queued, it will
+// inherit the kept state's outgoing edges. Otherwise expand this concrete
+// row now, with its own level. Neither operation changes search counts.
+priv fn view_step(m: Model, cfg: Config, mut s: Search, mut monitor: Monitor, f: Formula, parent: u64, early: bool) -> bool needs { Host } fails { Problem } {
+    monitor.graph.projected = true
+    if monitor.waiting.len() < s.states.count {
+        monitor.waiting.reserve(s.states.count - monitor.waiting.len())
+        while monitor.waiting.len() < s.states.count { monitor.waiting.push([]) }
+    }
+    let mode: Progress = if early { .Prefix } else { .Full }
+    if parent == 0 {
+        s.pool.runtime.level = 1
+        for state in 0..s.result.initial {
+            let row = state_row(s.states, state)
+            let options = progress_formula(m, mut s.pool, f, [f.first], row, row, mode)?
+            for option in move options {
+                let v = vertex(mut monitor.graph, Vertex { state, obligations: option.future, parent: 0 })
+                monitor.waiting[state].push(v)
+            }
+        }
+        return false
+    }
+    let state = parent - 1
+    if !monitor.unseen.is_empty() {
+        let key = identity(m, cfg, mut s.pool, mut s.sym, state_row(s.states, state))?
+        if monitor.unseen.remove(row_bytes(key)) is .Some(deferred) {
+            for wait in move deferred {
+                let before = monitor.graph.vertices.len()
+                let v = vertex(mut monitor.graph, Vertex { state, obligations: wait.future, parent: wait.parent })
+                monitor.graph.links[wait.parent - 1].push(Link { dest: v, edge: 0, accepts: 0 })
+                if v == before { monitor.waiting[state].push(v) }
+            }
+        }
+    }
+    let ready: Vec<Arrival> = []
+    let waiting = std.mem.replace(mut monitor.waiting[state], [])
+    waiting.reverse()
+    for index in waiting { ready.push(Arrival { index }) }
+    let mask = ((1u64 << f.count) - 1) & ~((1u64 << cfg.fair.len()) - 1)
+    while (try ready.pop()) is .Ok(item) {
+        let index = item.index
+        let src = monitor.graph.vertices[index].state
+        let extra = !item.row.is_empty()
+        if early && monitor.graph.vertices[index].obligations.is_empty() {
+            let path = view_prefix(monitor.graph, index)
+            let prior = std.mem.replace(mut s.result.trace, [])
+            if !recover_views(m, cfg, mut s, path, path.len())? {
+                s.result.trace = move prior
+                s.lost_at = parent
+                return false
+            }
+            if s.result.exit == 11 { s.result.counterexample = std.mem.replace(mut s.result.trace, move prior) }
+            return true
+        }
+        let level = if extra { item.level } else { state_depth(s.states, src) }
+        let row = if extra { item.row.clone() } else { state_row(s.states, src) }
+        let more: Vec<Vec<u64>> = []
+        if extra {
+            s.pool.runtime.level = level
+            let disabled: u64 = 0
+            for j in 0..cfg.fair.len() {
+                let clause = cfg.fair[j]
+                if !enabled_action(m, mut s.pool, clause.action, .Some(clause.vars), row, clause.scope, clause.boundary)? {
+                    disabled = disabled | (1u64 << j)
+                }
+            }
+            monitor.graph.vertices[index].off = .Some(disabled)
+            let pending = start(m, cfg.next)?
+            while advance(m, mut s.pool, row, false, mut pending, true)? is .Some(c) {
+                more.push(move c.row)
+            }
+        }
+        let reached: Set<u64> = Set.new()
+        let base = ready.len()
+        let count = if extra { more.len() } else { s.graph[src].len() }
+        let twin = false
+        let same = row.clone()
+        for pos in 0..(count + 1) {
+            let k = if !extra { pos } else if pos == 0 { count } else { pos - 1 }
+            let stutter = k == count
+            if !extra && stutter && twin && m.tokens.contains("\"level\"") { continue }
+            let dest = if stutter { std.mem.replace(mut same, []) } else if extra { std.mem.replace(mut more[k], []) }
+                else { edge_row(s.transitions, s.states, s.graph[src][k]) }
+            if !stutter && row == dest { twin = true }
+            s.pool.runtime.level = level
+            let taken = if stutter { 0u64 } else if extra { extra_labels(m, cfg, mut s.pool, row, dest)? } else { s.graph[src][k].satisfies }
+            let key = if extra && !stutter { identity(m, cfg, mut s.pool, mut s.sym, dest)? } else { [] }
+            let target: Option<u64> = if stutter { .Some(src) } else if extra { lookup_key(s.seen, key) } else { .Some(s.graph[src][k].dest) }
+            s.pool.runtime.level = if stutter { level } else { level + 1 }
+            let options = progress_formula(m, mut s.pool, f, monitor.graph.vertices[index].obligations, dest, dest, mode)?
+            for option in move options {
+                let .Some(to) = target else {
+                    if early {
+                        let stored = row_bytes(key)
+                        let list = monitor.unseen.remove(stored) ?? []
+                        list.push(UnseenView { parent: index + 1, future: option.future })
+                        monitor.unseen.insert(move stored, move list)
+                    }
+                    continue
+                }
+                let before = monitor.graph.vertices.len()
+                // A particle which discharges a promise has a different
+                // current predicate from one carrying only its suffix.
+                let arrival = if !early && option.future != monitor.graph.vertices[index].obligations {
+                    monitor.graph.vertices[index].obligations.clone()
+                } else { [] }
+                let v = vertex(mut monitor.graph, Vertex { state: to, obligations: option.future, parent: index + 1, arrival })
+                let accepts = taken | (mask & ~option.delayed)
+                if !reached.insert(v) { continue }
+                monitor.graph.links[index].push(Link { dest: v, edge: k, accepts })
+                if v < before { continue }
+                if to < parent { ready.push(Arrival { index: v, row: dest.clone(), level: s.pool.runtime.level }) }
+                else { monitor.waiting[to].push(v) }
+            }
+        }
+        let total = ready.len() - base
+        for i in 0..(total / 2) { ready.swap(base + i, base + total - i - 1) }
+    }
+    false
+}
+
+priv fn view_product(m: Model, cfg: Config, mut s: Search, f: Formula) -> ProductGraph needs { Host } fails { Problem } {
+    let monitor = Monitor {}
+    for parent in 0..(s.disabled.len() + 1) {
+        let _ = view_step(m, cfg, mut s, mut monitor, f, parent, false)?
+    }
+    monitor.graph
+}

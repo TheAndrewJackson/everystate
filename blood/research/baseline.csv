@@ -1,0 +1,48 @@
+suite,model,matched,runs_each,status_Rust,status_Blood,generated,distinct,depth,Rust_wall_ms,Rust_cpu_ms,Rust_rss_MiB,Blood_wall_ms,Blood_cpu_ms,Blood_rss_MiB,Blood_over_Rust_wall,Blood_over_Rust_peak
+Refines 7,Full,True,3,ok,ok,4615557,172286,21,10162.483,10159.506,54.465,73604.219,73588.358,326.129,7.243,5.988
+Refines 7,Liveness off,True,2,ok,ok,4615557,172286,21,10169.073,10166.142,29.428,70883.239,70862.016,34.783,6.97,1.182
+Refines 7,Liveness only at end,True,2,ok,ok,4615557,172286,21,10470.932,10468.099,52.725,75579.113,75556.712,326.209,7.218,6.187
+Refines 7,Init / Next only,True,3,ok,ok,4615557,172286,21,205.313,205.17,25.086,9650.877,9649.725,34.668,47.006,1.382
+Refines 7,"Init / Next, step cache off",True,3,ok,ok,4615557,172286,21,1529.834,1529.526,21.684,9681.011,9680.114,34.75,6.328,1.603
+Refines 7,"Full, step cache off",True,1,ok,ok,4615557,172286,21,11293.35,11292.171,48.254,74446.443,74436.629,325.418,6.592,6.744
+Derived spec,Progress property alone,True,2,ok,ok,4615557,172286,21,795.141,794.757,53.137,13741.668,13739.526,324.648,17.282,6.11
+Derived spec,Safety property alone,True,2,ok,ok,4615557,172286,21,5740.994,5740.137,35.424,71325.353,71312.67,41.41,12.424,1.169
+Scaled,"TwoPhase, 5 managers",True,8,ok,ok,58146,8832,17,12.26,12.182,16.016,231.836,231.716,8.291,18.91,0.518
+Scaled,"TwoPhase, 6 managers",True,8,ok,ok,402306,50816,20,54.971,54.882,18.088,1586.893,1586.555,17.32,28.868,0.958
+Scaled,Grid 50,True,9,ok,ok,390151,132651,151,41.212,41.09,22.855,127.939,127.797,22.793,3.104,0.997
+Scaled,Grid 80,True,5,ok,ok,1574641,531441,241,156.063,155.918,37.148,566.635,566.378,84.5,3.631,2.275
+Scaled,"Grid 80, no invariant",True,5,ok,ok,1574641,531441,241,107.011,106.855,36.07,390.027,389.805,90.547,3.645,2.51
+tlaplus/Examples,ACP_SB_TLC,True,3,ok,ok,218352,54944,21,102.486,102.326,17.824,2185.834,2185.045,15.844,21.328,0.889
+tlaplus/Examples,Barriers,True,3,ok,ok,104515,29279,93,411.065,410.848,24.324,11375.573,11372.858,29.738,27.673,1.223
+tlaplus/Examples,GameOfLife,True,3,ok,ok,131072,65536,1,825.467,825.148,43.652,43350.296,43333.516,526.5,52.516,12.061
+tlaplus/Examples,MCBakery,True,3,ok,ok,3403584,655200,1,1286.861,1286.355,59.707,26157.622,26148.613,121.922,20.327,2.042
+tlaplus/Examples,MCLamportMutex,True,3,ok,ok,2729079,724274,61,2647.523,2646.528,72.078,52278.252,52263.428,213.75,19.746,2.966
+tlaplus/Examples,MCNanoMedium,True,3,ok,ok,1120079,530587,11,3734.877,3733.555,163.988,27242.317,27232.873,308.754,7.294,1.883
+tlaplus/Examples,MCbtree,False,1,ok,setup-error,,,,,,,,,,,
+tlaplus/Examples,Paxos,True,3,ok,ok,13290,1207,22,54.937,54.817,18.043,6947.295,6945.844,23.836,126.46,1.321
+tlaplus/Examples,SimpleRegular,True,3,ok,ok,1454776,277726,25,667.443,667.04,50.062,14777.556,14772.93,107.73,22.141,2.152
+tlaplus/Examples,StaleShrinkV6Wait2x,True,3,ok,ok,111445,43348,64,133.955,133.803,18.004,1153.855,1153.377,17.312,8.614,0.962
+tlaplus/Examples,TCommit,True,3,ok,ok,94,34,7,1.481,1.407,14.074,1.385,1.315,5.586,0.935,0.397
+tlaplus/Examples,VoteProof,True,3,ok,ok,318877,6962,14,1403.554,1403.162,19.766,16893.179,16886.009,28.73,12.036,1.454
+Fixture,Counter,True,21,invariant,invariant,5,5,5,1.215,1.151,14.012,0.698,0.638,5.539,0.574,0.395
+Fixture,Store,True,21,invariant,invariant,13,12,5,1.241,1.181,13.953,0.828,0.766,5.578,0.667,0.4
+Fixture,Charge,True,21,ok,ok,53,29,10,1.312,1.252,14.184,1.046,0.984,5.465,0.797,0.385
+Fixture,ChargeBroken,True,21,invariant,invariant,12,10,5,1.277,1.212,14.129,0.888,0.825,5.496,0.695,0.389
+Fixture,TCommit,True,21,ok,ok,94,34,7,1.353,1.29,14.031,1.368,1.308,5.516,1.011,0.393
+Fixture,Return,True,21,action-property,action-property,3,2,2,1.162,1.101,13.969,0.679,0.617,5.539,0.584,0.397
+Fixture,LazyParam,True,21,ok,ok,2,1,1,1.19,1.127,14.039,0.715,0.653,5.543,0.601,0.395
+Fixture,Diamond,True,21,invariant,invariant,3,3,3,1.196,1.134,13.98,0.7,0.638,5.555,0.585,0.397
+Fixture,LazyCup,True,21,ok,ok,2,1,1,1.185,1.125,14.066,0.722,0.662,5.539,0.61,0.394
+Fixture,LazyUnion,True,21,ok,ok,2,1,1,1.174,1.114,14.023,0.696,0.636,5.527,0.593,0.394
+Fixture,AxiomSkip,True,21,ok,ok,2,1,1,1.149,1.084,13.977,0.673,0.612,5.496,0.586,0.393
+Fixture,AssertStep,True,21,error,error,2,2,2,1.155,1.092,14.008,0.665,0.605,5.547,0.576,0.396
+Fixture,TwoPhase,True,21,ok,ok,1146,288,11,1.607,1.541,13.992,6.111,6.049,6.289,3.803,0.449
+Fixture,Issue31,True,21,ok,ok,2,2,2,1.265,1.204,13.996,1.076,1.015,6.043,0.851,0.432
+Fixture,LetMemo,True,21,invariant,invariant,533,437,3,3.84,3.778,14.086,28.198,28.123,6.781,7.344,0.481
+Fixture,Issue101,True,21,ok,ok,73,20,5,1.724,1.664,14.059,1.947,1.884,6.043,1.129,0.43
+Fixture,Swap,True,21,ok,ok,8,6,4,1.224,1.162,14.008,0.752,0.687,5.492,0.615,0.392
+Fixture,Override,True,21,invariant,invariant,3,3,3,1.187,1.125,14.047,0.713,0.652,5.562,0.6,0.396
+Fixture,OverrideDirect,True,21,invariant,invariant,2,2,2,1.186,1.123,13.988,0.707,0.643,5.492,0.596,0.393
+Fixture,Labels,True,21,ok,ok,6,5,5,1.515,1.453,14.062,1.641,1.576,6.035,1.083,0.429
+Fixture,Issue52,True,21,ok,ok,4,4,4,1.454,1.385,14.082,1.388,1.326,6.078,0.954,0.432
+Fixture,Grid,True,21,ok,ok,26461,9261,61,4.285,4.212,14.016,9.883,9.815,7.535,2.307,0.538

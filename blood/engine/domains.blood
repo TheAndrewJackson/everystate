@@ -1,0 +1,169 @@
+namespace engine
+
+// Programs for a state-dependent domain follow the entry programs in
+// the same table. Each range is immutable once published. A cursor keeps
+// the enclosing programs' changes until all the children have run.
+@derive(Copy)
+priv struct DomainPlan {
+    key: u64
+    first: u64
+    limit: u64
+}
+
+@derive(Copy)
+priv struct Enclosing {
+    pc: u64
+    limit: u64
+    next: u64
+}
+
+priv fn same_guard(a: Program, b: Program) -> bool {
+    if a.start == 0 || a.start != b.start || a.first != b.first || a.equal != b.equal { return false }
+    let x = a.reads[0]
+    let y = b.reads[0]
+    x.slot == y.slot && x.access == y.access && x.key == y.key && x.inner == y.inner
+}
+
+priv fn label_programs(m: Model, mut s: Search, first: u64) {
+    // A leading condition can guard an entire list of alternatives.
+    // Index contiguous runs so that disabled lists cost one evaluation.
+    let end = s.programs.len()
+    let i = end
+    while i > first {
+        i -= 1
+        if s.pool.optimized && s.programs[i].fixed { index_changes(s.pool, mut s.changes, mut s.programs[i]) }
+        if s.pool.tables.enabled && !s.programs[i].expressions.is_empty() {
+            for op in mut s.programs[i].code {
+                if op is .Evaluate { at, previous, .. } && previous == 0 {
+                    let expr = s.programs[i].expressions[at]
+                    plan_guard(m, mut s.pool.guards, expr.id)
+                    if s.pool.guards.plans.contains(expr.id) {
+                        let point = guard_point(mut s.pool, expr.id, expr.frame)
+                        op = .Evaluate { at, previous, point }
+                    }
+                }
+            }
+        }
+        let p = s.programs[i]
+        if p.start != 0 {
+            let stop = if i + 1 < end && same_guard(p, s.programs[i + 1]) { s.programs[i + 1].skip } else { i + 1 }
+            s.programs[i].skip = stop
+            continue
+        }
+        if p.code.len() < 2 || !(p.code[0] is .Evaluate { .. }) { continue }
+        let .Evaluate { at, previous, .. } = p.code[0] else { continue }
+        let .Guard { want } = p.code[1] else { continue }
+        if previous != 0 || !p.expressions[at].frame.locals.is_empty() { continue }
+        let id = p.expressions[at].id + 1
+        let stop = if i + 1 < end && s.programs[i + 1].prefix == id && s.programs[i + 1].equal == want {
+            s.programs[i + 1].skip
+        } else { i + 1 }
+        s.programs[i].prefix = id
+        s.programs[i].skip = stop
+        s.programs[i].equal = want
+    }
+    if !s.result.coverage.is_empty() || s.options.continuing { return }
+    for i in first..s.programs.len() {
+        if s.programs[i].resume.is_empty() {
+            let id = action_index(mut s.transitions, s.programs[i].template)
+            s.programs[i].template.known = id + 1
+        }
+    }
+}
+
+// Use the same canonical enumeration order as the action interpreter.
+// Bound materialization by the number of bindings we can specialize.
+priv fn program_domain(mut pool: Pool, id: u64) -> u64 fails { Problem } {
+    let v = value_at(pool, id)
+    if !v.delayed && (v.kind == .Product || v.kind == .RecordSpace || v.kind == .Space || v.kind == .Interval) &&
+        indexed_count(mut pool, id)? <= 128 { return enumerable(mut pool, id)? }
+    id
+}
+
+// An existential binds one value at a time. Reuse its code across
+// overlapping sets, but retain each set's original enumeration order.
+// A universal forms one ordered conjunction and needs the entire set.
+priv fn specialize(m: Model, mut s: Search, pc: u64, offset: u64) -> Option<DomainPlan> needs { Host } fails { Problem } {
+    let parent = s.programs[pc]
+    let domain = parent.changes[parent.writes.len()]
+    let xs = value_at(s.pool, domain)
+    if xs.kind != .Set || xs.delayed || xs.symbolic { fail evaluation("Use the source action for this domain") }
+    if (parent.universal && offset > 0) || (!parent.universal && offset >= xs.items.len()) { return .None }
+    let key = if parent.universal { domain } else { xs.items[offset] }
+    for plan in parent.domains { if plan.key == key { return .Some(plan) } }
+    if parent.domains.len() >= 128 || s.programs.len() >= 1024 {
+        fail evaluation("Action specialization limit")
+    }
+    let todo = parent.resume.clone()
+    let g = todo.pop() catch { _ => fail evaluation("Missing action domain") }
+    let start = Program { template: parent.template.clone(), assigned: parent.assigned.clone() }
+    let d = Draft { program: start, todo }
+    let pending: Vec<Draft> = []
+    let items: Vec<u64> = if parent.universal { xs.items.clone() } else { [key] }
+    if !plan_choice(m, s.pool, mut pending, d, g, items, parent.bind_slot) {
+        fail evaluation("Use the source action for this domain")
+    }
+    let first = s.programs.len()
+    let options = s.options
+    options.cdot = false
+    if !lower_steps(m, mut s.pool, options, mut s.programs, mut pending, mut s.tails) {
+        s.programs.truncate(first)
+        fail evaluation("Use the source action for this binding")
+    }
+    label_programs(m, mut s, first)
+    let plan = DomainPlan { key, first, limit: s.programs.len() }
+    s.programs[pc].domains.push(plan)
+    s.pool.retained = next_id(s.pool)
+    .Some(plan)
+}
+
+priv fn seek_program(m: Model, mut s: Search, cur: Vec<u64>, mut cursor: PlanCursor) -> bool needs { Host } fails { Problem } {
+    while true {
+        if cursor.pc < cursor.limit {
+            let i = cursor.pc
+            let prefix = s.programs[i].prefix
+            if prefix != 0 {
+                if cursor.tested != prefix {
+                    let frame = s.programs[i].expressions[0].frame
+                    cursor.result = truth(eval(m, mut s.pool, prefix - 1, cur, cur, frame)?)?
+                    cursor.tested = prefix
+                }
+                if s.programs[i].equal != cursor.result { cursor.pc = s.programs[i].skip; continue }
+            }
+            let guarded = 0u64
+            if s.programs[i].start != 0 {
+                let stop = s.programs[i].skip
+                if cursor.through != stop && stop > i + 1 {
+                    if !guard_input(mut s.pool, cur, mut s.programs[i])? { cursor.pc = stop; continue }
+                    cursor.through = stop
+                    cursor.guarded = s.programs[i].inputs[0]
+                }
+                if cursor.through == stop { guarded = cursor.guarded }
+            }
+            if guarded != 0 && s.programs[i].fixed {
+                s.programs[i].runs += 1
+                return true
+            }
+            if !run_program(m, mut s.programs[i], mut s.pool, cur, guarded)? { cursor.pc += 1; continue }
+            if s.programs[i].resume.is_empty() { return true }
+            cursor.enclosing.push(Enclosing { pc: i, limit: cursor.limit, next: 0 })
+        }
+        let .Ok(outer) = try cursor.enclosing.pop() else { break }
+        cursor.pc = outer.pc
+        cursor.limit = outer.limit
+        if specialize(m, mut s, outer.pc, outer.next)? is .Some(plan) {
+            outer.next += 1
+            cursor.enclosing.push(outer)
+            cursor.pc = plan.first
+            cursor.limit = plan.limit
+        } else { cursor.pc += 1 }
+    }
+    false
+}
+
+priv fn write_program(mut s: Search, cursor: PlanCursor, mut row: Vec<u64>) fails { Problem } {
+    for outer in cursor.enclosing {
+        apply_changes(mut s.pool, mut s.changes, s.programs[outer.pc], mut row)?
+    }
+    apply_changes(mut s.pool, mut s.changes, s.programs[cursor.pc], mut row)?
+}

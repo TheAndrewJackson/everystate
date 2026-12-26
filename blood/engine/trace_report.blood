@@ -57,15 +57,16 @@ priv fn behavior(m: Model, r: Replay, end: u64, mut report: TraceReport) {
     report.json.push("]")
 }
 
-priv fn project_observation(m: Model, pool: Pool, row: Vec<u64>, ob: Observation) -> str {
+priv fn project_observation(m: Model, mut pool: Pool, row: Vec<u64>, ob: Observation) -> str {
     let fields: Vec<str> = []
     for i in ob.fields {
-        fields.push("${std.json.encode(m.vars[i])}:${observed_json(pool, row[i])}")
+        let key = canonical_key(mut pool, row[i])
+        fields.push("${std.json.encode(m.vars[i])}:${observed_json(pool, key)}")
     }
     "{${std.text.join(fields, ",")}}"
 }
 
-priv fn no_match(m: Model, r: Replay, log: Log, matched: u64, found: Matches, hidden_hint: u64) -> TraceReport {
+priv fn no_match(m: Model, mut r: Replay, log: Log, matched: u64, found: Matches, hidden_hint: u64) -> TraceReport {
     let ob = log.observations[matched]
     let line = ob.line
     let initial = matched == 0 && ob.action.is_empty()
@@ -80,13 +81,13 @@ priv fn no_match(m: Model, r: Replay, log: Log, matched: u64, found: Matches, hi
     let best = ob.fields.len() + 1
     for id in r.frontier {
         if id == 0 { continue }
-        let state = project_observation(m, r.pool, r.history[id].row, ob)
+        let state = project_observation(m, mut r.pool, r.history[id].row, ob)
         if !before.contains(state) { before.push(move state) }
     }
     for id in found.enabled {
         let h = r.history[id]
-        let produced = project_observation(m, r.pool, h.row, ob)
-        let agrees_all = consistent(m, r.pool, ob, h.row)
+        let produced = project_observation(m, mut r.pool, h.row, ob)
+        let agrees_all = consistent(m, mut r.pool, ob, h.row)
         if !h.action.is_empty() {
             let entry = "{\"action\":${action_json(h.label)},\"produces\":$produced,\"matchesState\":$agrees_all}"
             if !enabled.contains(entry) { enabled.push(move entry) }
@@ -98,8 +99,9 @@ priv fn no_match(m: Model, r: Replay, log: Log, matched: u64, found: Matches, hi
         let text = ""
         for i in ob.fields {
             let .Some(value) = ob.state.get_view(m.vars[i]) else { continue }
-            if agrees(r.pool, h.row[i], value) { continue }
-            let expected = observed_json(r.pool, h.row[i])
+            let key = canonical_key(mut r.pool, h.row[i])
+            if agrees(r.pool, key, value) { continue }
+            let expected = observed_json(r.pool, key)
             let observed = value.encode()
             diffs.push("{\"var\":${std.json.encode(m.vars[i])},\"observed\":$observed,\"expected\":$expected}")
             text.push("${h.label}: ${m.vars[i]} is $expected in the spec, $observed in the trace\n")

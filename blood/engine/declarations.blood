@@ -1,0 +1,47 @@
+namespace engine
+
+priv fn source_span(first: Token, last: Token, owner: str) -> str {
+    "line ${first.line}, col ${first.col} to line ${last.line}, col ${last.col + last.text.len() - 1} of module $owner"
+}
+
+// Report all clashes in source order. A later declaration must not change
+// the visibility of a formal in an earlier definition.
+priv fn conflict_at(mut p: Parser, name: str, here: str, prior: str) {
+    p.issues.push("$here\n\nMultiply-defined symbol '$name': this definition or declaration conflicts \nwith the one at $prior.")
+}
+
+priv fn check_binder(mut p: Parser, site: u64) {
+    let t = p.tokens[site].clone()
+    let here = source_span(t, t, p.model.module_name)
+    if p.model.declarations.lookup(t.text) is .Some(prior) {
+        conflict_at(mut p, t.text, here, prior)
+    } else if p.parameters.lookup(t.text) is .Some(prior) {
+        conflict_at(mut p, t.text, here, prior)
+    }
+}
+
+priv fn check_bindings(mut p: Parser, first: u64, count: u64) {
+    for i in 0..count { check_binder(mut p, first + 2 * i) }
+}
+
+priv fn check_declarations(p: Parser) fails { Problem } {
+    if !p.issues.is_empty() {
+        let errors = std.text.join(p.issues, "\n\n\n")
+        fail Problem { semantic: true, message: "Semantic errors:\n\n*** Errors: ${p.issues.len()}\n\n$errors\n\n" }
+    }
+}
+
+priv fn declare_definition(mut p: Parser, name: str, first: Token, last: Token, local: bool, function: bool) {
+    let here = source_span(first, last, p.model.module_name)
+    let builtin = (p.model.loaded.contains("Sequences") && (name == "Len" || name == "SubSeq" || name == "Head" || name == "Tail" || name == "Append" || name == "Seq")) ||
+        (p.model.loaded.contains("Naturals") && (name == "<=" || name == ">=" || name == "<" || name == ">" || name == "+" || name == "-" ||
+        name == "*" || name == "^" || name == "%" || name == "\\div" || name == ".."))
+    if p.model.declarations.contains(name) || p.parameters.contains(name) || builtin {
+        let what = if function { "Function name `$name'" } else { "Operator ${op_name(name)}" }
+        p.issues.push("$here\n\n$what already defined or declared.")
+        if p.model.constants.contains(name) && p.model.declarations.lookup(name) is .Some(prior) {
+            conflict_at(mut p, name, here, prior)
+        }
+    }
+    if !local { p.model.declarations.insert(name.clone(), here) }
+}

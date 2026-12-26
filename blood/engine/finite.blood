@@ -1,0 +1,101 @@
+namespace engine
+
+priv fn no_choice(location: str) -> Problem {
+    evaluation("Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.\n$location")
+}
+
+priv fn reduce_set(mut pool: Pool, name: str, set: u64) -> u64 fails { Problem } {
+    let xs = elements(mut pool, set)?
+    let result = if name == "ProductSet" { 1i64 } else { 0i64 }
+    let extremum = name == "Max" || name == "Min"
+    if extremum {
+        if xs.is_empty() {
+            let line: u64 = if name == "Max" { 121 } else { 122 }
+            fail no_choice("line $line, col 11 to line $line, col 46 of module FiniteSetsExt")
+        }
+        result = number(xs[0])?
+    }
+    for v in xs {
+        let n = number(v)?
+        if extremum {
+            if (name == "Max" && n > result) || (name == "Min" && n < result) { result = n }
+        } else {
+            let value = if name == "ProductSet" { result * n } else { result + n }
+            if value > 2147483647 || value < -2147483648 {
+                let op = if name == "ProductSet" { "*" } else { "+" }
+                fail module_error("Overflow when computing $n $op $result")
+            }
+            result = value
+        }
+    }
+    integer(result)?
+}
+
+priv fn fold_set(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let reduce = n.name == "ReduceSet"
+    let fold = n.name == "FoldSet" || reduce
+    let op = operator(m, frame, n.args[if fold { 0u64 } else { 1u64 }], frame.locals.len())?
+    let acc = if fold { eval(m, mut pool, n.args[if reduce { 2u64 } else { 1u64 }], cur, nxt, frame)? } else { 0u64 }
+    let set = eval(m, mut pool, n.args[if reduce { 1u64 } else if fold { 2u64 } else { 0u64 }], cur, nxt, frame)?
+    let xs = elements(mut pool, set) catch {
+        e => {
+            if fold { fail e }
+            fail evaluation("The first argument of ${n.name} should be a set, but instead it is:\n${render(pool, set)}")
+        }
+    }
+    let count: i64 = 0
+    for x in xs {
+        let args: Vec<u64> = [x]
+        if fold { args.push(acc) }
+        let nested = invoke(m, frame, op, args, true)?
+        let value = eval(m, mut pool, op.body, cur, nxt, nested)?
+        if fold { acc = value }
+        else if n.name == "Quantify" && value != 1 && value != 2 {
+            let predicate = m.nodes[n.args[1]]
+            let label = if predicate.op == "lambda" { "LAMBDA" } else { predicate.name.clone() }
+            fail evaluation("The second argument of Quantify should be a boolean-valued operator, but instead it is:\n<operator $label>")
+        } else if truth(value)? { count += 1; acc = x }
+    }
+    if fold { return acc }
+    if n.name == "Quantify" { return integer(count)? }
+    if count != 1 { fail no_choice("line 163, col 26 to line 164, col 64 of module FiniteSetsExt") }
+    acc
+}
+
+priv fn assert_error(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let expected = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+    let _ = eval(m, mut pool, n.args[1], cur, nxt, frame) catch {
+        e => {
+            if e.message == "Stack overflow" { fail e }
+            let actual = std.json.encode(e.message)
+            if value_at(pool, expected).kind == .Text && symbol_text(pool, value_at(pool, expected)) == actual { return 2 }
+            Host.line("\nAssertion failed:\n${render(pool, expected)}\n!=\n$actual\n")?
+            return 1
+        }
+    }
+    1
+}
+
+priv fn bitwise(mut pool: Pool, name: str, args: Vec<u64>) -> u64 fails { Problem } {
+    for i in 0..args.len() {
+        if value_at(pool, args[i]).kind != .Int {
+            let which = if i == 0 { "first" } else { "second" }
+            fail evaluation("The $which argument of $name should be an integer, but instead it is:\n${render(pool, args[i])}")
+        }
+    }
+    let x = int_value(args[0])
+    if name == "Not" {
+        if x < 0 { return integer(0)? }
+        let mask: i64 = 0
+        while mask < x { mask = 2 * mask + 1 }
+        return integer(mask - x)?
+    }
+    let y = int_value(args[1])
+    let n = match name {
+        "And" => x & y
+        "Or" => x | y
+        "Xor" => x ^ y
+        _ => ((x.to_u32() >> (y.to_u32() & 31)).to_i32()).to_i64()
+    }
+    integer(n)?
+}

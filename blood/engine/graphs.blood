@@ -1,0 +1,148 @@
+namespace engine
+
+// Value interning gives each node a dense position even if an edge and
+// the node set use different representations of the same finite set.
+priv fn presented_set(mut pool: Pool, ids: Vec<u64>) -> u64 fails { Problem } {
+    let keys: Vec<u64> = []
+    let first: Map<u64, u64> = Map.new()
+    for id in ids {
+        let key = state_value(mut pool, id)?
+        if !first.contains(key) {
+            keys.push(key)
+            first.insert(key, id)
+        }
+    }
+    let sorted = set_value(mut pool, move keys)?
+    let items = contents(value_at(pool, sorted))
+    for item in mut items { let key = item; item = first.lookup(key) ?? key }
+    intern(mut pool, Value { kind: .Set, items })
+}
+
+// A literal can survive in the printed result of SimplePath. Compare by
+// value but keep the spelling of the start node and each edge endpoint.
+priv fn presented_value(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let n = m.nodes[id]
+    if n.op != "record" && n.op != "{" && n.op != "<<" {
+        return eval(m, mut pool, id, cur, nxt, frame)?
+    }
+    let items: Vec<u64> = []
+    let keys: Vec<u64> = []
+    for i in 0..n.args.len() {
+        let value = presented_value(m, mut pool, n.args[i], cur, nxt, frame)?
+        if n.op == "record" && i % 2 == 0 { keys.push(value) }
+        else { items.push(value) }
+    }
+    if n.op == "record" { return function_value(mut pool, move keys, move items)? }
+    if n.op == "{" { return presented_set(mut pool, items)? }
+    tuple(mut pool, move items)
+}
+
+priv fn graph_reach(adj: Vec<Vec<u64>>, source: u64, mut seen: Vec<bool>) -> Vec<u64> {
+    let queue: Vec<u64> = [source]
+    seen[source] = true
+    let at: u64 = 0
+    while at < queue.len() {
+        let from = queue[at]
+        at += 1
+        for dest in adj[from] {
+            if seen[dest] { continue }
+            seen[dest] = true
+            queue.push(dest)
+        }
+    }
+    queue
+}
+
+priv fn simple_paths(mut pool: Pool, nodes: Vec<u64>, adj: Vec<Vec<u64>>, targets: Vec<Vec<u64>>) -> u64 fails { Problem } {
+    let paths: Vec<u64> = []
+    let used = Vec.filled(nodes.len(), false)
+    for root in 0..nodes.len() {
+        let stack: Vec<u64> = [root]
+        let next: Vec<u64> = [0u64]
+        let path: Vec<u64> = [nodes[root]]
+        while !stack.is_empty() {
+            let i = stack.len() - 1
+            let current = stack[i]
+            if next[i] == 0 {
+                used[current] = true
+                if paths.len() >= 1000000 { fail evaluation("Too many simple paths") }
+                paths.push(tuple(mut pool, path.clone()))
+            }
+            if next[i] == adj[current].len() {
+                used[current] = false
+                let _ = stack.pop() ?? 0
+                let _ = next.pop() ?? 0
+                let _ = path.pop() ?? 0
+                continue
+            }
+            let dest = adj[current][next[i]]
+            next[i] += 1
+            if !used[dest] { path.push(targets[current][next[i] - 1]); stack.push(dest); next.push(0) }
+        }
+    }
+    presented_set(mut pool, paths)?
+}
+
+priv fn graph_operation(mut pool: Pool, op: str, args: Vec<u64>, undirected: bool) -> u64 fails { Problem } {
+    let graph = args[args.len() - 1]
+    let which = if op == "AreConnectedIn" { "third" } else { "first" }
+    let kind = if undirected { "undirected graph" } else { "graph" }
+    let want = "The $which argument of $op should be a $kind record"
+    let n = option_field(pool, graph, "node")
+    let e = option_field(pool, graph, "edge")
+    if n == 0 || e == 0 { fail evaluation("$want with a node and an edge field, but instead it is:\n${render(pool, graph)}") }
+    let nodes = elements(mut pool, n) catch { _ => fail evaluation("$want whose node field is a set, but instead it is:\n${render(pool, graph)}") }
+    let edges = elements(mut pool, e) catch { _ => fail evaluation("$want whose edge field is a set, but instead it is:\n${render(pool, graph)}") }
+    let index: Map<u64, u64> = Map.new()
+    let adj: Vec<Vec<u64>> = []
+    let targets: Vec<Vec<u64>> = []
+    for i in 0..nodes.len() {
+        index.insert(state_value(mut pool, nodes[i])?, i)
+        adj.push([])
+        targets.push([])
+    }
+    for edge in edges {
+        let v = value_at(pool, edge)
+        if undirected {
+            if v.kind != .Set || v.items.is_empty() || item_count(v) > 2 { continue }
+        } else if v.kind != .Tuple || item_count(v) != 2 { continue }
+        let left = item_at(v, 0)
+        let right = item_at(v, item_count(v) - 1)
+        let .Some(i) = index.lookup(state_value(mut pool, left)?) else { continue }
+        let .Some(j) = index.lookup(state_value(mut pool, right)?) else { continue }
+        adj[i].push(j)
+        targets[i].push(right)
+        if i != j && undirected { adj[j].push(i); targets[j].push(left) }
+    }
+    let seen = Vec.filled(nodes.len(), false)
+    if op == "SimplePath" { return simple_paths(mut pool, nodes, adj, targets)? }
+    if op == "AreConnectedIn" {
+        let a = state_value(mut pool, args[0])?
+        let b = state_value(mut pool, args[1])?
+        if !nodes.is_empty() {
+            let middle = state_value(mut pool, nodes[nodes.len() / 2])?
+            comparable(pool, a, middle)?
+            comparable(pool, b, middle)?
+        }
+        let .Some(i) = index.lookup(a) else { return boolean(false) }
+        let .Some(j) = index.lookup(b) else { return boolean(false) }
+        let _ = graph_reach(adj, i, mut seen)
+        return boolean(seen[j])
+    }
+    if op == "IsStronglyConnected" {
+        if nodes.is_empty() { return boolean(true) }
+        if graph_reach(adj, 0, mut seen).len() != nodes.len() { return boolean(false) }
+        let reverse: Vec<Vec<u64>> = []
+        for i in 0..nodes.len() { reverse.push([]); seen[i] = false }
+        for i in 0..nodes.len() { for j in adj[i] { reverse[j].push(i) } }
+        return boolean(graph_reach(reverse, 0, mut seen).len() == nodes.len())
+    }
+    let parts: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if seen[i] { continue }
+        let component = graph_reach(adj, i, mut seen)
+        for item in mut component { item = nodes[item] }
+        parts.push(presented_set(mut pool, component)?)
+    }
+    presented_set(mut pool, parts)?
+}

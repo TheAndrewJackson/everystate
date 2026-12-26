@@ -1,0 +1,279 @@
+namespace engine
+
+// Translate the negation of a temporal property. Each Eventually node
+// gets an acceptance bit. Deferring it forever must reject a path.
+@derive(Copy, Eq)
+priv enum Rule { Atom, Both, Either, Always, Eventually, Repeated, Enabled, Taken, Yes, No }
+
+priv struct Term {
+    rule: Rule
+    choices: Vec<u64> = []
+    left: u64 = 0
+    right: u64 = 0
+    neg: bool = false
+    bit: u64 = 0
+    scope: Frame = Frame {}
+}
+
+priv struct Formula {
+    probe_initial: bool = false
+    plain: bool = true
+    terms: Vec<Term> = []
+    first: u64 = 0
+    count: u64 = 0
+}
+
+priv fn term(mut f: Formula, move t: Term) -> u64 fails { Problem } {
+    if f.terms.len() >= 16384 { fail config_error("Temporal formula too large") }
+    if t.rule == .Eventually || t.rule == .Repeated {
+        if f.count >= 63 { fail config_error("Too many temporal obligations") }
+        t.bit = 1u64 << f.count
+        f.count += 1
+    }
+    f.terms.push(move t)
+    f.terms.len() - 1
+}
+
+priv fn connective(mut f: Formula, both: bool, left: u64, right: u64) -> u64 fails { Problem } {
+    let a = f.terms[left].rule
+    let b = f.terms[right].rule
+    if a == .Yes { return if both { right } else { left } }
+    if a == .No { return if both { left } else { right } }
+    if b == .Yes { return if both { left } else { right } }
+    if b == .No { return if both { right } else { left } }
+    if both && (b == .Atom || (b == .Always && f.terms[f.terms[right].left].rule == .Atom && (a == .Either || (a == .Always && f.terms[f.terms[left].left].rule != .Atom && f.terms[f.terms[left].left].rule != .No)))) {
+        return term(mut f, Term { rule: .Both, left: right, right: left })?
+    }
+    term(mut f, Term { rule: if both { .Both } else { .Either }, left, right })?
+}
+
+priv fn modality(mut f: Formula, always: bool, left: u64) -> u64 fails { Problem } {
+    term(mut f, Term { rule: if always { .Always } else { .Eventually }, left })?
+}
+
+// A finite disjunction of recurring predicates is equivalent to the
+// recurrence of their disjunction. Track one acceptance bit and never
+// branch on whether to postpone a visit that is already available.
+priv fn recurring_choices(m: Model, id: u64, mut choices: Vec<u64>) -> bool {
+    let n = m.nodes[id]
+    if n.op == "\\/" {
+        for child in n.args { if !recurring_choices(m, child, mut choices) { return false } }
+        return true
+    }
+    if n.op != "[]" { return false }
+    let next = m.nodes[n.args[0]]
+    if next.op != "<>" || mentions(m, next.args[0], true) { return false }
+    choices.push(next.args[0])
+    true
+}
+
+priv fn temporal_term(m: Model, mut pool: Pool, mut f: Formula, id: u64, frame: Frame, neg: bool, depth: u64) -> u64 needs { Host } fails { Problem } {
+    if depth > 128 { fail config_error("Recursive temporal formula") }
+    let n = m.nodes[id]
+    let next = depth + 1
+    let choices: Vec<u64> = []
+    if neg && n.op == "<>" {
+        let inner = m.nodes[n.args[0]]
+        if inner.op == "[]" && !mentions(m, inner.args[0], true) {
+            return term(mut f, Term { rule: .Repeated, neg, choices: [inner.args[0]], scope: frame.clone() })?
+        }
+    }
+    if !neg && recurring_choices(m, id, mut choices) {
+        return term(mut f, Term { rule: .Repeated, choices, scope: frame.clone() })?
+    }
+    if n.op == "literal" && (n.name == "TRUE" || n.name == "FALSE") {
+        return term(mut f, Term { rule: if (n.name == "TRUE") != neg { .Yes } else { .No } })?
+    }
+    if n.op == "ref" && lookup_binding(frame, frame.locals.len(), n.binding) is .Some(i) {
+        let b = frame.locals[i]
+        if n.args.is_empty() && b.source is .Argument { expr, limit } {
+            let caller = Frame { locals: frame.locals.slice(0, limit), depth: frame.depth }
+            return temporal_term(m, mut pool, mut f, expr, caller, neg, next)?
+        }
+    }
+    if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) && mentions(m, id, true) {
+        let scope = call(frame, d, n.args)?
+        return temporal_term(m, mut pool, mut f, d.body, scope, neg, next)?
+    }
+    if n.op == "invoke" {
+        let op = operator(m, frame, n.args[0], frame.locals.len())?
+        let inner = invoke(m, frame, op, n.args.slice(1, n.args.len()), false)?
+        return temporal_term(m, mut pool, mut f, op.body, inner, neg, next)?
+    }
+    if n.op == "local" { return temporal_term(m, mut pool, mut f, n.args[0], frame, neg, next)? }
+    if n.op == "fair" {
+        // A weakly fair behavior visits a disabling state or takes the
+        // action infinitely often. Strong fairness uses eventual disabling.
+        let disabled = term(mut f, Term { rule: .Enabled, left: id, scope: frame.clone(), neg: !neg })?
+        let taken = term(mut f, Term { rule: .Taken, left: id, scope: frame.clone(), neg })?
+        let repeated = modality(mut f, neg, taken)?
+        let infinitely = modality(mut f, !neg, repeated)?
+        let off = modality(mut f, n.name.starts_with("SF_") != neg, disabled)?
+        let disabling = modality(mut f, n.name.starts_with("WF_") != neg, off)?
+        return connective(mut f, neg, disabling, infinitely)?
+    }
+    if n.op == "[]" || n.op == "<>" {
+        let child = temporal_term(m, mut pool, mut f, n.args[0], frame, neg, next)?
+        return modality(mut f, (n.op == "[]") != neg, child)?
+    }
+    if n.op == "~>" {
+        let a = temporal_term(m, mut pool, mut f, n.args[0], frame, !neg, next)?
+        let b = temporal_term(m, mut pool, mut f, n.args[1], frame, neg, next)?
+        let response = modality(mut f, neg, b)?
+        let clause = connective(mut f, neg, a, response)?
+        return modality(mut f, !neg, clause)?
+    }
+    if n.op == "~" { return temporal_term(m, mut pool, mut f, n.args[0], frame, !neg, next)? }
+    if n.op == "/\\" || n.op == "\\/" || n.op == "=>" {
+        let both = (n.op == "/\\") != neg
+        let first = temporal_term(m, mut pool, mut f, n.args[0], frame, neg != (n.op == "=>"), next)?
+        for i in 1..n.args.len() {
+            let right = temporal_term(m, mut pool, mut f, n.args[i], frame, neg, next)?
+            first = connective(mut f, both, first, right)?
+        }
+        return first
+    }
+    if n.op == "IF" || n.op == "<=>" {
+        let yes = temporal_term(m, mut pool, mut f, n.args[0], frame, false, next)?
+        let no = temporal_term(m, mut pool, mut f, n.args[0], frame, true, next)?
+        let a = temporal_term(m, mut pool, mut f, n.args[1], frame, neg, next)?
+        let b = temporal_term(m, mut pool, mut f, n.args[n.args.len() - 1], frame, neg != (n.op == "<=>"), next)?
+        let t = connective(mut f, true, yes, a)?
+        let e = connective(mut f, true, no, b)?
+        return connective(mut f, false, t, e)?
+    }
+    if (n.op == "\\E" || n.op == "\\A") && !depends_on_state(m, n.args[0]) {
+        let empty = Vec.filled<u64>(m.vars.len(), 0)
+        let set = eval(m, mut pool, n.args[0], empty, empty, frame)?
+        let xs = elements(mut pool, set)?
+        let both = (n.op == "\\A") != neg
+        let combined = term(mut f, Term { rule: if both { .Yes } else { .No } })?
+        for v in xs {
+            let scope = bind_pattern(m, pool, frame, n, v)?
+            let t = temporal_term(m, mut pool, mut f, n.args[1], scope, neg, next)?
+            combined = connective(mut f, both, combined, t)?
+        }
+        return combined
+    }
+    if mentions(m, id, true) { fail config_error("Unsupported temporal atom") }
+    if frame.locals.is_empty() && (!depends_on_state(m, id) || (n.op == "ref" && m.defs.contains(n.name) && !n.args.is_empty())) && expression_level(m, id)? == .Constant {
+        let empty = Vec.filled<u64>(m.vars.len(), 0)
+        let yes = truth(eval(m, mut pool, id, empty, empty, frame)?)?
+        return term(mut f, Term { rule: if yes != neg { .Yes } else { .No } })?
+    }
+    term(mut f, Term { rule: .Atom, left: id, neg, scope: frame.clone() })?
+}
+
+priv fn tableau(m: Model, mut cfg: Config, mut pool: Pool, frame: Frame, root: str, id: u64) needs { Host } fails { Problem } {
+    let f = Formula { count: cfg.fair.len() }
+    let first = temporal_term(m, mut pool, mut f, id, frame, true, 0)?
+    for assumption in cfg.temporal_assumptions {
+        let premise = temporal_term(m, mut pool, mut f, assumption.pred, assumption.scope, false, 0)?
+        first = connective(mut f, true, first, premise)?
+    }
+    f.first = first
+    if f.terms[first].rule == .No {
+        cfg.tautology = true
+        return
+    }
+    let finite = cfg.fair.is_empty() && finite_formula(m, f, first, false)?
+    let monitor = cfg.fair.is_empty() && finite_formula(m, f, first, true)?
+    f.probe_initial = f.terms[first].rule != .Always
+    for n in m.nodes {
+        if n.op == "ref" && (n.name.starts_with("TLC") || n.name.starts_with("Print") || n.name.starts_with("Random") || n.name.contains("Serialize") || n.name == "Trace") {
+            f.plain = false
+            break
+        }
+    }
+    cfg.temporal.push(Eventual { monitor, finite, name: root.clone(), scope: frame.clone(), pred: id, formula: .Some(f) })
+}
+
+priv struct Obligation {
+    pending: Vec<u64>
+    future: Vec<u64> = []
+    delayed: u64 = 0
+}
+
+priv fn fair_atom(m: Model, mut pool: Pool, t: Term, row: Vec<u64>, dest: Vec<u64>) -> bool needs { Host } fails { Problem } {
+    let n = m.nodes[t.left]
+    let before = eval(m, mut pool, n.args[0], row, row, t.scope)?
+    if t.rule == .Taken {
+        if before == eval(m, mut pool, n.args[0], dest, dest, t.scope)? { return false }
+        return truth(eval(m, mut pool, n.args[1], row, dest, t.scope)?)?
+    }
+    enabled_action(m, mut pool, n.args[1], .Some(n.args[0]), row, t.scope, n.boundary)?
+}
+
+@derive(Copy, Eq)
+priv enum Progress { Full, Prefix, Initial }
+
+priv fn temporal_truth(m: Model, mut pool: Pool, id: u64, row: Vec<u64>, dest: Vec<u64>, scope: Frame) -> bool needs { Host } fails { Problem } {
+    let node = m.nodes[id]
+    if node.op == "angle" {
+        let before = eval(m, mut pool, node.args[1], row, row, scope)?
+        let after = scope.clone()
+        after.primed = row != dest
+        if before == eval(m, mut pool, node.args[1], row, dest, after)? { return false }
+        return truth(eval(m, mut pool, node.args[0], row, dest, scope)?)?
+    }
+    truth(eval(m, mut pool, id, row, dest, scope)?)?
+}
+
+priv fn progress_formula(m: Model, mut pool: Pool, f: Formula, obligations: Vec<u64>, row: Vec<u64>, dest: Vec<u64>, mode: Progress) -> Vec<Obligation> needs { Host } fails { Problem } {
+    let todo: Vec<Obligation> = [Obligation { pending: obligations.clone() }]
+    let out: Vec<Obligation> = []
+    while !todo.is_empty() {
+        let .Some(b) = (try todo.pop()).ok() else { break }
+        let valid = true
+        while !b.pending.is_empty() {
+            let .Some(id) = (try b.pending.pop()).ok() else { break }
+            let t = f.terms[id]
+            if mode == .Prefix && (t.rule == .Always || t.rule == .Repeated || t.rule == .Enabled || t.rule == .Taken) {
+                valid = false
+                break
+            }
+            if mode == .Initial && (t.rule == .Repeated || t.rule == .Enabled || t.rule == .Taken) { continue }
+            if mode != .Full && t.rule == .Atom && level_number(checked_level(m, mut pool, t.left)?) > 1 { valid = false; break }
+            match t.rule {
+                .Yes => {}
+                .No => { valid = false; break }
+                .Both => { b.pending.push(t.right); b.pending.push(t.left) }
+                .Either => {
+                    let other = b.clone()
+                    other.pending.push(t.right)
+                    todo.push(move other)
+                    b.pending.push(t.left)
+                }
+                .Always => {
+                    if !b.future.contains(id) { b.future.push(id) }
+                    b.pending.push(t.left)
+                }
+                .Eventually => {
+                    let later = b.clone()
+                    if !later.future.contains(id) { later.future.push(id) }
+                    later.delayed = later.delayed | t.bit
+                    todo.push(move later)
+                    b.pending.push(t.left)
+                }
+                .Repeated => {
+                    if !b.future.contains(id) { b.future.push(id) }
+                    let satisfied = for arg in t.choices {
+                        if temporal_truth(m, mut pool, arg, row, dest, t.scope)? != t.neg { break true }
+                    } else { false }
+                    if !satisfied { b.delayed = b.delayed | t.bit }
+                }
+                .Enabled | .Taken => {
+                    if fair_atom(m, mut pool, t, row, dest)? == t.neg { valid = false; break }
+                }
+                .Atom => {
+                    if temporal_truth(m, mut pool, t.left, row, dest, t.scope)? == t.neg { valid = false; break }
+                }
+            }
+        }
+        if valid {
+            b.future.sort_by { a, b => a.cmp(b) }
+            out.push(move b)
+        }
+    }
+    out
+}

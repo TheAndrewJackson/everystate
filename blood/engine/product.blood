@@ -1,0 +1,258 @@
+namespace engine
+
+// Each vertex pairs a model state with the formulas still required of
+// its suffix. An edge index equal to the outdegree means implicit stutter.
+priv struct Vertex {
+    arrival: Vec<u64> = []
+    off: Option<u64> = .None
+    state: u64
+    obligations: Vec<u64>
+    parent: u64
+    edge: u64 = 0
+}
+
+@derive(Copy)
+priv struct Link {
+    dest: u64
+    edge: u64
+    accepts: u64
+}
+
+priv struct ProductGraph {
+    projected: bool = false
+    vertices: Vec<Vertex> = []
+    links: Vec<Vec<Link>> = []
+    seen: Map<Vec<u8>, u64> = Map.new()
+}
+
+priv fn vertex(mut graph: ProductGraph, move v: Vertex) -> u64 {
+    let key = row_bytes(v.obligations)
+    if graph.projected {
+        key.push_u64_le(v.obligations.len())
+        for arg in v.arrival { key.push_u64_le(arg) }
+        key.push_u64_le(v.arrival.len())
+    }
+    key.push_u64_le(v.state)
+    if graph.seen.lookup(key) is .Some(i) { return i }
+    let index = graph.vertices.len()
+    graph.seen.insert(move key, index)
+    graph.vertices.push(move v)
+    graph.links.push([])
+    index
+}
+
+priv fn product_graph(m: Model, cfg: Config, mut s: Search, f: Formula) -> ProductGraph needs { Host } fails { Problem } {
+    if s.projected && s.result.sim.is_none() {
+        let state_only = for t in f.terms {
+            if t.rule == .Taken || t.rule == .Enabled || t.rule == .Repeated { break false }
+            if t.rule == .Atom && level_number(expression_level(m, t.left)?) > 1 { break false }
+        } else { true }
+        if state_only && f.terms[f.first].rule != .Both { return view_product(m, cfg, mut s, f)? }
+    }
+    let g = ProductGraph {}
+    let all = (1u64 << f.count) - 1
+    let fair = (1u64 << cfg.fair.len()) - 1
+    for state in 0..s.result.initial {
+        if state >= s.disabled.len() { break }
+        let _ = vertex(mut g, Vertex { state, obligations: [f.first], parent: 0 })
+    }
+    let cursor: u64 = 0
+    while cursor < g.vertices.len() {
+        let v = g.vertices[cursor].clone()
+        let src = v.state
+        history(m, mut s, src + 1)?
+        let row = state_row(s.states, src)
+        let count = outdegree(s, src)
+        s.pool.runtime.level = state_depth(s.states, src)
+        for k in 0..(count + 1) {
+            let state = if k == count { src } else { edge_at(s, src, k).dest }
+            if state >= s.disabled.len() { continue }
+            let taken = if k == count { 0u64 } else { edge_at(s, src, k).satisfies }
+            let options = if k == count {
+                progress_formula(m, mut s.pool, f, v.obligations, row, row, .Full) catch {
+                    e => { e.state = .Some(src); fail e }
+                }
+            } else {
+                progress_formula(m, mut s.pool, f, v.obligations, row, edge_row(s.transitions, s.states, edge_at(s, src, k)), .Full) catch {
+                    e => { e.state = .Some(src); fail e }
+                }
+            }
+            for option in move options {
+                let accepts = taken | (all & ~fair & ~option.delayed)
+                let to = vertex(mut g, Vertex { state, obligations: option.future, parent: cursor + 1, edge: k })
+                g.links[cursor].push(Link { dest: to, edge: k, accepts })
+            }
+        }
+        cursor += 1
+    }
+    g
+}
+
+@derive(Copy)
+priv struct Dfs {
+    node: u64
+    at: u64 = 0
+}
+
+// Finish components in the order of a reverse successor walk. Inspect
+// the entry vertex first. If strong fairness rules it out there can
+// still be a fair subcycle that avoids it.
+priv fn components(g: ProductGraph, mut order: Vec<u64>) -> Vec<u64> {
+    let n = g.links.len()
+    let link = Vec.filled(n, 0u64)
+    let low = Vec.filled(n, 0u64)
+    let labels = Vec.filled(n, n)
+    let active: Vec<u64> = []
+    let stack: Vec<Dfs> = []
+    let clock: u64 = 0
+    for start in 0..n {
+        if link[start] != 0 { continue }
+        stack.push(Dfs { node: start })
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let node = stack[top].node
+            if link[node] == 0 {
+                clock += 1
+                link[node] = clock
+                low[node] = clock
+                stack[top].at = g.links[node].len()
+                active.push(node)
+            }
+            if stack[top].at != 0 {
+                stack[top].at -= 1
+                let dest = g.links[node][stack[top].at].dest
+                if link[dest] == 0 { stack.push(Dfs { node: dest }) }
+                else if labels[dest] == n && link[dest] < low[node] { low[node] = link[dest] }
+                continue
+            }
+            stack.truncate(top)
+            if top > 0 {
+                let parent = stack[top - 1].node
+                if low[node] < low[parent] { low[parent] = low[node] }
+            }
+            if low[node] != link[node] { continue }
+            order.push(node)
+            while true {
+                let v = active.pop() ?? node
+                labels[v] = node
+                if v == node { break }
+                order.push(v)
+            }
+        }
+    }
+    labels
+}
+
+priv fn product_witness(m: Model, mut s: Search, g: ProductGraph, start: u64, queue: Vec<Visit>, last: u64, closing: Link) needs { Host } {
+    product_prefix(m, mut s, g, start)
+    product_cycle(m, mut s, g, queue, last, closing)
+}
+
+priv fn product_prefix(m: Model, mut s: Search, g: ProductGraph, start: u64) needs { Host } {
+    let prefix_path: Vec<u64> = []
+    let node = start
+    while g.vertices[node].parent != 0 {
+        prefix_path.push(node)
+        node = g.vertices[node].parent - 1
+    }
+    let first = g.vertices[node].state
+    s.result.trace.push(step(m, mut s.pool, saved_candidate(s.transitions, state_at(s.states, first)), 0, s.states))
+    prefix_path.reverse()
+    for i in prefix_path {
+        let child = g.vertices[i]
+        let src = g.vertices[child.parent - 1].state
+        if child.edge < outdegree(s, src) {
+            if child.state == src { continue }
+            let k = child.edge
+            if s.projected {
+                for j in 0..k {
+                    if edge_at(s, src, j).dest == child.state { k = j; break }
+                }
+            }
+            s.result.trace.push(step(m, mut s.pool, edge_candidate(s.transitions, s.states, edge_at(s, src, k)), src + 1, s.states))
+        }
+    }
+}
+
+priv fn product_cycle(m: Model, mut s: Search, g: ProductGraph, queue: Vec<Visit>, last: u64, closing: Link) needs { Host } {
+    let back = s.result.trace.len().to_i64() - 1
+    let edges: Vec<Visit> = [Visit { state: queue[last].state, edge: closing.edge, parent: 0 }]
+    let i = last
+    while queue[i].parent != 0 {
+        let prev = queue[i].parent - 1
+        edges.push(Visit { state: queue[prev].state, edge: queue[i].edge, parent: 0 })
+        i = prev
+    }
+    edges.reverse()
+    let real: Vec<Visit> = []
+    for e in edges {
+        let src = g.vertices[e.state].state
+        if e.edge < outdegree(s, src) && edge_at(s, src, e.edge).dest != src { real.push(e) }
+    }
+    for k in 0..real.len() {
+        let src = g.vertices[real[k].state].state
+        let c = edge_candidate(s.transitions, s.states, edge_at(s, src, real[k].edge))
+        if k + 1 == real.len() {
+            s.result.loop_to = back
+            s.result.loop_action = c.action.clone()
+            s.result.loop_group = c.group
+            s.result.loop_parent = src + 1
+            s.result.loop_location = step(m, mut s.pool, c, src + 1, s.states).location
+        } else { s.result.trace.push(step(m, mut s.pool, c, src + 1, s.states)) }
+    }
+}
+
+// A component must contain a cycle and meet each weak fairness and
+// eventuality obligation. Strong fairness depends on the actual loop:
+// an enabled state in the component need not occur on that loop.
+priv fn accepting_loop(m: Model, cfg: Config, mut s: Search, g: ProductGraph, f: Formula, strong: u64, show: bool) -> bool needs { Host } {
+    let order: Vec<u64> = []
+    let labels = components(g, mut order)
+    let n = labels.len()
+    let all = (1u64 << f.count) - 1
+    let possible = Vec.filled(n, 0u64)
+    let cyclic = Vec.filled(n, false)
+    for i in 0..n {
+        let group = labels[i]
+        for edge in g.links[i] {
+            if labels[edge.dest] != group { continue }
+            cyclic[group] = true
+            possible[group] = possible[group] | edge.accepts | (g.vertices[i].off ?? s.disabled[g.vertices[i].state]) | strong
+        }
+    }
+    let action_obligation = f.terms.any { t => t.rule == .Repeated && (t.choices.any { i => m.nodes[i].op == "angle" }) }
+    for root in order {
+        let group = labels[root]
+        if !cyclic[group] || possible[group] != all { continue }
+        let queue: Vec<Visit> = [Visit { state: root, parent: 0 }]
+        let seen: Set<Vec<u8>> = Set.new()
+        let _ = seen.insert(row_bytes([root, 0, 0, 0]))
+        let cursor: u64 = 0
+        while cursor < queue.len() {
+            let v = queue[cursor]
+            let off = g.vertices[v.state].off ?? s.disabled[g.vertices[v.state].state]
+            let enabled = v.enabled | (strong & ~off)
+            for edge in g.links[v.state] {
+                if labels[edge.dest] != group { continue }
+                let taken = v.taken | (strong & edge.accepts)
+                let next = v.progress
+                let mask = strong | off | edge.accepts
+                while next < f.count && (mask & (1u64 << next)) != 0 { next += 1 }
+                if edge.dest == root && next == f.count && (enabled & taken) == enabled {
+                    if !show { return true }
+                    if g.projected || (!cfg.view_name.is_empty() && s.result.sim.is_none()) { view_cycle(m, cfg, mut s, g, root, queue, cursor) }
+                    else { product_witness(m, mut s, g, root, queue, cursor, edge) }
+                    return true
+                }
+                if seen.insert(row_bytes([edge.dest, next, enabled, taken])) {
+                    queue.push(Visit { state: edge.dest, parent: cursor + 1, edge: edge.edge, progress: next, enabled, taken })
+                }
+                // Once an edge settles all obligations, finish with a
+                // shortest path back to the root of the component.
+                if ((action_obligation && strong == 0) || (g.projected && !cfg.fair.is_empty() && (taken & enabled) == enabled)) && next > v.progress && next == f.count { break }
+            }
+            cursor += 1
+        }
+    }
+    false
+}

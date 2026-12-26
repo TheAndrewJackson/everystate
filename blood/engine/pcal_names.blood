@@ -1,0 +1,112 @@
+namespace engine
+
+// TLA+ actions and variables share a module namespace. PlusCal lets two
+// processes declare the same local name. Resolve collisions in declaration
+// order, keeping changes to references inside the declaring body.
+priv struct Renaming {
+    counts: Map<str, u64> = Map.new()
+    report: Vec<str> = []
+}
+
+priv fn declare_name(mut names: Renaming, name: str) {
+    let n = names.counts.lookup(name) ?? 0
+    names.counts.insert(name.clone(), n + 1)
+}
+
+priv fn distinct_name(mut names: Renaming, kind: u64, ctx: str, token: Token, process: bool) -> str {
+    let old = token.text
+    let n = names.counts.lookup(old) ?? 0
+    if n <= 1 { return old.clone() }
+    let fresh = "${old}_"
+    let i: u64 = 0
+    while names.counts.contains(fresh) {
+        if i >= ctx.len() { fresh.push("$kind") }
+        else { fresh.push(ctx[i..i+1]); i += 1 }
+    }
+    names.counts.insert(old.clone(), n - 1)
+    declare_name(mut names, fresh)
+    let title = ["", "Label", "Procedure", "Process", "Process variable", "Procedure variable", "Parameter"]
+    let owner = if ctx.is_empty() { "" } else if process { " of process $ctx" } else { " of procedure $ctx" }
+    names.report.push("\\* ${title[kind]} $old$owner at line ${token.line} col ${token.col} changed to $fresh")
+    fresh
+}
+
+priv fn rename_references(mut tokens: Vec<Token>, old: str, fresh: str) {
+    for i in 0..tokens.len() {
+        if tokens[i].text != old || (i > 0 && tokens[i-1].text == ".") { continue }
+        if i + 1 < tokens.len() && tokens[i+1].text == "|->" { continue }
+        tokens[i].original = old.clone()
+        tokens[i].text = fresh.clone()
+    }
+}
+
+priv fn scope_streams(a: Algorithm, id: u64, mut streams: Vec<(u64, u64)>) {
+    for i in 0..a.nested[id].len() {
+        streams.push((id, i))
+        for child in a.nested[id][i].branches { scope_streams(a, child, mut streams) }
+    }
+}
+
+priv fn resolve_labels(mut a: Algorithm, mut names: Renaming, main: u64, owner: str, process: bool) {
+    let streams: Vec<(u64, u64)> = []
+    scope_streams(a, main, mut streams)
+    let changes: Map<str, str> = Map.new()
+    for (id, i) in streams {
+        let op = a.nested[id][i].clone()
+        if op.label.is_empty() { continue }
+        let name = distinct_name(mut names, 1, owner, keyword_at(op.start, op.label), process)
+        if op.label == name { continue }
+        if a.modifiers.lookup(op.label) is .Some(mode) { a.modifiers.insert(name.clone(), mode) }
+        changes.insert(op.label.clone(), name.clone())
+        a.nested[id][i].label = move name
+    }
+    if changes.is_empty() { return }
+    for (id, i) in streams {
+        let op = a.nested[id][i].clone()
+        if op.kind == "goto" && changes.lookup(op.expression[0].text) is .Some(target) { a.nested[id][i].expression[0].text = target }
+        if changes.lookup(op.after) is .Some(target) { a.nested[id][i].after = target }
+    }
+}
+
+priv fn resolve_locals(mut a: Algorithm, mut names: Renaming, mut ctx: PcalProcess, kind: u64) {
+    let params = kind == 6
+    let count = if params { ctx.params.len() } else { ctx.variables.len() }
+    for i in 0..count {
+        let t = if params { ctx.params[i].clone() } else { ctx.variables[i].start.clone() }
+        let fresh = distinct_name(mut names, kind, ctx.name, t, kind == 4)
+        if fresh == t.text { continue }
+        if params { ctx.params[i].text = fresh.clone() }
+        else { ctx.variables[i].start.text = fresh.clone() }
+        for v in mut ctx.variables { rename_references(mut v.expression, t.text, fresh) }
+        for name in mut ctx.indexed { if name == t.text { name = fresh.clone() } }
+        rename_local(mut a, ctx.main, t.text, fresh)
+    }
+}
+
+priv fn resolve_names(mut a: Algorithm, main: u64) {
+    let names = Renaming {}
+    declare_name(mut names, "pc")
+    if !a.procedures.is_empty() { declare_name(mut names, "stack") }
+    for label in a.label_names { declare_name(mut names, label) }
+    for v in a.variables { declare_name(mut names, v.start.text) }
+    for ctx in a.procedures {
+        declare_name(mut names, ctx.name)
+        for v in ctx.variables { declare_name(mut names, v.start.text) }
+        for t in ctx.params { declare_name(mut names, t.text) }
+    }
+    for ctx in a.processes {
+        declare_name(mut names, ctx.name)
+        for v in ctx.variables { declare_name(mut names, v.start.text) }
+    }
+    let procs = std.mem.replace(mut a.procedures, [])
+    let processes = std.mem.replace(mut a.processes, [])
+    for ctx in procs { resolve_labels(mut a, mut names, ctx.main, ctx.name, false) }
+    if processes.is_empty() { resolve_labels(mut a, mut names, main, "", false) }
+    for ctx in processes { resolve_labels(mut a, mut names, ctx.main, ctx.name, true) }
+    for ctx in mut processes { resolve_locals(mut a, mut names, mut ctx, 4) }
+    for ctx in mut procs { resolve_locals(mut a, mut names, mut ctx, 5) }
+    for ctx in mut procs { resolve_locals(mut a, mut names, mut ctx, 6) }
+    a.procedures = move procs
+    a.processes = move processes
+    a.renames = move names.report
+}

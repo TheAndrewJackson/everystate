@@ -1,0 +1,88 @@
+namespace engine
+
+priv fn xml_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// A prime, temporal context or non-Leibniz formal prevents substitution
+// by an equal value. Propagate that restriction through calls until
+// recursive definitions agree on which formal parameters they affect.
+priv fn non_leibniz(m: Model, decl: Definition, affected: Set<str>) -> Vec<str> {
+    let marked: Vec<str> = []
+    let stack: Vec<(u64, bool)> = [(decl.body, false)]
+    let seen: Set<u64> = Set.new()
+    while (try stack.pop()) is .Ok((id, hidden)) {
+        if !seen.insert(id * 2 + if hidden { 1u64 } else { 0u64 }) { continue }
+        let n = m.nodes[id]
+        if hidden && n.op == "ref" && decl.params.contains(n.name) { marked.push(n.name.clone()) }
+        let inside = hidden || n.op == "'" || n.op == "ENABLED" || n.op == "UNCHANGED" || n.op == "[]" || n.op == "<>" || n.op == "~>" || n.op == "angle" || n.op == "box" || n.op == "fair"
+        for i in 0..n.args.len() {
+            let inherits = n.op == "ref" && affected.contains("${n.name}:$i")
+            stack.push((n.args[i], inside || inherits))
+        }
+    }
+    marked
+}
+
+priv fn restrictions(m: Model, names: Vec<str>) -> Set<str> {
+    let affected: Set<str> = Set.new()
+    while true {
+        let count = affected.len()
+        for name in names {
+            let .Some(d) = m.defs.get_view(name) else { continue }
+            if d.params.is_empty() { continue }
+            let marked = non_leibniz(m, d, affected)
+            for i in 0..d.params.len() {
+                if marked.contains(d.params[i]) { affected.insert("$name:$i") }
+            }
+        }
+        if affected.len() == count { break }
+    }
+    affected
+}
+
+pub fn xml_module(source: str) -> str needs { Sources } fails { Problem } {
+    let m = module_source(source)?
+    validate(m)?
+    check_assumptions(m)?
+    let root = xml_text(m.module_name)
+    let entries = ""
+    let refs = ""
+    let uid = 1u64
+    for i in 0..(m.vars.len() + m.constants.len()) {
+        let variable = i < m.vars.len()
+        let name = if variable { m.vars[i] } else { m.constants[i - m.vars.len()] }
+        let level = if variable { 1u64 } else { 0u64 }
+        let arity = m.arities.lookup(name) ?? 0
+        uid += 1
+        refs.push("<OpDeclNodeRef><UID>$uid</UID></OpDeclNodeRef>")
+        entries.push("<entry><UID>$uid</UID><OpDeclNode><level>$level</level><uniquename>${xml_text(name)}</uniquename><arity>$arity</arity><kind>${level + 2}</kind></OpDeclNode></entry>")
+    }
+    let names: Vec<str> = []
+    for name in m.defs.keys_view() {
+        if !name.contains("#") { names.push(name.clone()) }
+    }
+    names.sort_by { a, b =>
+        let x = if m.defs.get_view(a) is .Some(d) { d.rank } else { 0u64 }
+        let y = if m.defs.get_view(b) is .Some(d) { d.rank } else { 0u64 }
+        if x == y { a.cmp(b) } else { x.cmp(y) }
+    }
+    let affected = restrictions(m, names)
+    for name in names {
+        let .Some(d) = m.defs.get_view(name) else { continue }
+        let params = if d.params.is_empty() { "<params/>" } else { "<params>" }
+        for i in 0..d.params.len() {
+            uid += 1
+            let arity = if i < d.signature.len() { d.signature[i] } else { 0u64 }
+            entries.push("<entry><UID>$uid</UID><FormalParamNode><level>0</level><uniquename>${xml_text(d.params[i])}</uniquename><arity>$arity</arity></FormalParamNode></entry>")
+            let tag = if affected.contains("$name:$i") { "" } else { "<leibniz/>" }
+            params.push("<leibnizparam><FormalParamNodeRef><UID>$uid</UID></FormalParamNodeRef>$tag</leibnizparam>")
+        }
+        if !d.params.is_empty() { params.push("</params>") }
+        uid += 1
+        let level = level_number(expression_level(m, d.body)?)
+        refs.push("<UserDefinedOpKindRef><UID>$uid</UID></UserDefinedOpKindRef>")
+        entries.push("<entry><UID>$uid</UID><UserDefinedOpKind><level>$level</level><uniquename>${xml_text(name)}</uniquename><arity>${d.params.len()}</arity>$params</UserDefinedOpKind></entry>")
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<modules><RootModule>$root</RootModule><context><entry><UID>1</UID><ModuleNode><uniquename>$root</uniquename>$refs</ModuleNode></entry>$entries</context></modules>\n"
+}

@@ -14,12 +14,27 @@ cargo rustc --locked --release --target wasm32-unknown-unknown --lib --crate-typ
 )
 unset EVERYSTATE_CMD EVERYSTATE_WASM
 node blood/parity.mjs
+node blood/witness.mjs
+python3 blood/differential.py --seeds "${SEEDS:-24}"
+node blood/pluscal.mjs --guard
+if [ "${UPSTREAM:-0}" = 1 ]; then
+    node blood/pluscal.mjs --upstream --guard
+    EVERYSTATE_JAVA_CMD="$PWD/blood/dist/everystate java" node scripts/gates/statechart-corpus.mjs
+fi
+python3 blood/community.py
 python3 blood/bench.py --runs "${RUNS:-1}"
 
-# The whole trace suite runs alongside selected checks of supported options.
-node blood/shared-tests.mjs test/conform.test.ts
-node blood/shared-tests.mjs --test-name-pattern 'DieHard|liveness: weak|deadlock is|a check does not depend|constants, model values|errors: unknown|an absolute new value|counterexample found through cached|graph: the state graph|-dump projected:VAR: (a variable|each slot|an unknown)|DTLA-Library|an unknown option|a variable holding|records, functions keyed|the WebAssembly command|ppr |repeated checks keep|-config and -dump without|-dump dot: a rank|a trap is reported' test/dump.test.ts test/pprint.test.ts test/cli.test.ts test/wasm.test.ts test/stepcache.test.ts
-node blood/shared-tests.mjs --test-name-pattern 'simulate: random|a model that passes exhaustively|temporal properties are checked on each behaviour|an invariant violation is found|^deadlock: reported|an action property is checked on every step|the same seed repeats the run;|the JSON result: fields|WebAssembly build makes' test/simulate.test.ts test/wasm.test.ts
-
-# Unsupported cases remain visible. Fail on crashes and every incorrect clean result.
-node blood/regress.mjs --guard
+# Exercise the original suites against the new artifacts in isolation.
+node blood/shared-tests.mjs test/conform.test.ts test/coverage.test.ts test/stepcache.test.ts
+node blood/shared-tests.mjs test/dump.test.ts test/pcal.test.ts
+node blood/shared-tests.mjs test/store.test.ts
+node blood/shared-tests.mjs test/continue.test.ts test/suite.test.ts test/xmx.test.ts
+node blood/shared-tests.mjs test/print.test.ts test/pprint.test.ts test/wasm.test.ts
+node blood/shared-tests.mjs test/simulate.test.ts test/lncheck.test.ts
+node blood/shared-tests.mjs test/cli.test.ts
+node blood/shared-tests.mjs test/liveness.test.ts
+node blood/regress.mjs
+if [ "${EXTENDED:-0}" = 1 ]; then
+    node blood/shared-tests.mjs test/regress.test.ts
+    node test/workers.mjs --bin "$PWD/blood/dist/everystate" --repeat "${REPEAT:-1}"
+fi

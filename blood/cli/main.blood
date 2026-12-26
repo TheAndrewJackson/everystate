@@ -1,6 +1,119 @@
 namespace cli
 
+priv layer TraceFiles(move prefix: str, move source_path: str, move libraries: Vec<str>, options: engine.CheckOptions, opts: engine.Simulation): engine.Traces needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn started(r: engine.ResultData, printed: str) fails { engine.Problem } {
+        let now = std.time.format_rfc3339(std.sys.Clock.wall())
+        let time = now[0..19].clone().replace("T", " ")
+        let path = std.sys.Fs.resolve(source_path) ?? source_path.clone()
+        let out = preamble(options.tool, path, libraries, time, true, options, opts, r)
+        out.push(printed)
+        out.push(engine.message(options.tool, 2269, 0, "Computed ${r.initial} initial states..."))
+        let noun = if r.initial == 1 { "state" } else { "states" }
+        out.push(engine.message(options.tool, if r.initial > 1 { 2191u64 } else { 2190u64 }, 0, "Finished computing initial states: ${r.initial} distinct $noun generated at $time."))
+        std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => fail engine.Problem { message: "Cannot write output" } }
+    }
+    fn progress(r: engine.ResultData) fails { engine.Problem } {
+        let now = std.time.format_rfc3339(std.sys.Clock.wall())
+        let time = now[0..19].clone().replace("T", " ")
+        std.sys.Stdio.write_out(engine.sim_progress(r, options.tool, time)) catch { std.sys.IoError { .. } => fail engine.Problem { message: "Cannot write output" } }
+    }
+    fn save(index: u64, body: str) fails { engine.Problem } {
+        let path = "${prefix}_0_$index"
+        dump(path, "---------------- MODULE $path -----------------\n${body}=================================================\n") catch {
+            std.sys.IoError { .. } => fail engine.Problem { message: "Could not write $path" }
+        }
+    }
+}
+
+priv layer Native: engine.Workers needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.tasks.Tasks.width() }
+    fn generate(m: engine.Model, source: engine.Pool, batch: engine.Batch) -> Vec<engine.Shard> {
+        engine.parallel_steps(m, source, batch)
+    }
+}
+
+priv extern service Sql {
+    fn open(path: [u8]) -> bool = "es_db_open"
+    fn close() = "es_db_close"
+    fn error(mut text: [u8]) -> u64 = "es_db_error"
+    fn put(start: u64, bytes: [u8]) -> bool = "es_db_put"
+    fn get(start: u64, mut bytes: [u8]) -> i32 = "es_db_get"
+}
+
+priv fn db_error() -> str needs { Sql } {
+    let text = Vec.filled<u8>(512, 0)
+    let n = Sql.error(mut text.view_of_mut())
+    text.resize_u8(n, 0)
+    std.text.from_utf8(text) ?? "SQLite I/O error"
+}
+
+priv layer Terminal(move option: str, bytes: u64): engine.Host needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Sql } {
+    fn seconds() -> i64 { std.sys.Clock.wall().ns / 1000000000 }
+    fn environment() -> Vec<(str, str)> { std.sys.Env.vars() }
+    fn execute(argv: Vec<str>, env: Vec<(str, str)>) -> (i64, str, str) fails { engine.Problem } {
+        if argv.is_empty() { fail engine.Problem { exit: 75, message: "empty command" } }
+        let cmd = std.sys.argv_command(argv)
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        if !env.is_empty() {
+            let entries: Vec<str> = []
+            let replaced: Set<str> = Set.new()
+            for (name, value) in env {
+                let _ = replaced.insert(name.clone())
+                entries.push("$name=$value")
+            }
+            for (name, value) in std.sys.Env.vars() {
+                if !replaced.contains(name) { entries.push("$name=$value") }
+            }
+            cmd.env = .Some(move entries)
+        }
+        let result = std.sys.Process.run_status(cmd) catch { e => fail engine.Problem { exit: 75, message: reason(e) } }
+        let status = match result.status { .Code { code } => code.to_i64(), _ => 1i64 }
+        (status, result.stdout, result.stderr)
+    }
+    fn write_text(path: str, text: str, exclusive: bool) fails { engine.Problem } {
+        let fd = std.sys.Fs.open(path, if exclusive { .CreateNew } else { .Append }) catch { e => fail engine.Problem { message: "$path (${reason(e)})" } }
+        let bytes: Vec<u8> = []
+        bytes.push_str(text)
+        let result = try std.sys.Fs.write_all(fd, bytes.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        if result is .Err(e) { fail engine.Problem { message: "$path (${reason(e)})" } }
+    }
+    fn open_store(path: str) fails { engine.Problem } {
+        if !Sql.open(path) {
+            let message = db_error()
+            Sql.close()
+            fail engine.Problem { exit: 151, message: "The state store cannot be opened: $message" }
+        }
+    }
+    fn close_store() { Sql.close() }
+    fn put_chunk(start: u64, bytes: Vec<u8>) fails { engine.Problem } {
+        if !Sql.put(start, bytes.view_of()) { fail engine.store_failure(db_error()) }
+    }
+    fn get_chunk(start: u64, mut bytes: Vec<u8>) -> bool fails { engine.Problem } {
+        let found = Sql.get(start, mut bytes.view_of_mut())
+        if found < 0 { fail engine.store_failure(db_error()) }
+        found == 1
+    }
+    fn limit() -> str { option.clone() }
+    fn over_budget() -> bool { proc_kb("/proc/self/status", "VmRSS:") * 1024 > bytes }
+    fn load_file(path: str) -> Option<Vec<u8>> { (try std.sys.Fs.read(path)).ok() }
+    fn save_file(path: str, bytes: Vec<u8>, parents: bool) fails { engine.Problem } {
+        let dir = std.path.parent(path) ?? ""
+        if parents && !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir) catch { _ => fail engine.Problem { exit: 255, message: "Cannot create $dir" } }
+        }
+        std.sys.Fs.write(path, bytes) catch { e => fail engine.Problem { exit: 255, message: "$path (${reason(e)})" } }
+    }
+    fn line(text: str) fails { engine.Problem } {
+        std.sys.Stdio.write_out("$text\n") catch {
+            std.sys.IoError { .. } => fail engine.Problem { message: "Cannot write output" }
+        }
+    }
+}
+
 priv layer Local(move dir: str, move libraries: Vec<str>): engine.Sources needs { std.sys.Fs } {
+    fn install() -> str { std.sys.Fs.resolve("/proc/self/exe") ?? "everystate" }
     fn load(name: str) -> Option<str> {
         let local: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "$name.tla"))
         if local.is_some() { return local }
@@ -13,7 +126,6 @@ priv layer Local(move dir: str, move libraries: Vec<str>): engine.Sources needs 
 }
 
 priv const VERSION: str = "0.4.14"
-priv const USAGE: str = "Usage: everystate [-config FILE] [-deadlock] [-json] [-workers 1] SPEC[.tla]\n  -dump [dot[,actionlabels]|projected:VAR] FILE\n  -simulate [num=N] [-depth N] [-seed N] [-aril N]\n  -DTLA-Library=DIR[:DIR...]\n  everystate conform -help\n"
 
 priv fn dump(file: str, graph: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(file) ?? ""
@@ -25,7 +137,149 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { engine.Problem } {
     std.sys.Fs.read_text(path) catch { _ => fail engine.Problem { message: "Cannot read $path", exit: 151 } }
 }
 
-priv fn run(args: Vec<str>, json: bool) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } fails { engine.Problem } {
+priv fn add_libraries(mut paths: Vec<str>, option: str) {
+    for dir in option[14..option.len()].clone().replace(";", ":").split(":") {
+        if !dir.is_empty() { paths.push(dir.clone()) }
+    }
+}
+
+// A Java caller can provide the root module on the library path and
+// write a temporary configuration in its own working directory.
+priv fn module_file(file: str, dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    if dirs.is_empty() || (std.sys.Fs.exists(file) ?? false) { return file.clone() }
+    let name = std.path.file_name(file) ?? file.clone()
+    for dir in dirs {
+        let candidate = std.path.join(dir, name)
+        if std.sys.Fs.exists(candidate) ?? false { return candidate }
+    }
+    file.clone()
+}
+
+priv fn read_module(file: str, dirs: Vec<str>) -> str needs { std.sys.Fs } fails { engine.Problem } {
+    read(module_file(file, dirs))?
+}
+
+priv fn module_name(file: str) -> str {
+    let name = std.path.file_name(file) ?? file.clone()
+    if name.ends_with(".tla") { name[0..name.len()-4].clone() } else { name }
+}
+
+// An explicit path is relative to the working directory first. The
+// default configuration lives beside the specification.
+priv fn configuration(file: str, requested: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? "."
+    let name = if requested.is_empty() { "${module_name(file)}.cfg" } else { requested.clone() }
+    if !name.ends_with(".cfg") && !(std.sys.Fs.exists(name) ?? false) && !(std.sys.Fs.exists("$dir/$name") ?? false) {
+        name.push(".cfg")
+    }
+    if (requested.is_empty() || !(std.sys.Fs.exists(name) ?? false)) && (std.sys.Fs.exists("$dir/$name") ?? false) {
+        return "$dir/$name"
+    }
+    name
+}
+
+priv fn banner(tool: bool, simulate: bool, options: engine.CheckOptions, opts: engine.Simulation) -> str {
+    let out = engine.message(tool, 2262, 0, "TLC2 Version 2.19 of 08 August 2024 (everystate $VERSION)")
+    let workers = if options.workers == 1 { "1 worker" } else { "${options.workers} workers" }
+    if simulate { out.push(engine.message(tool, 2188, 0, "Running Random Simulation with seed ${opts.seed} with $workers on ${options.workers} cores with 0MB heap and 0MB offheap memory (everystate $VERSION, Blood).")) }
+    else { out.push(engine.message(tool, 2187, 0, "Running breadth-first search Model-Checking with fp ${options.fp} and seed 0 with $workers on ${options.workers} cores with 0MB heap and 0MB offheap memory (everystate $VERSION, Blood, HashFPSet, MemStateQueue).")) }
+    out
+}
+
+priv fn missing_input(reason: str, source: bool, simulate: bool, options: engine.CheckOptions, opts: engine.Simulation) -> (u8, str) needs { std.sys.Clock } {
+    let tool = options.tool
+    let out = banner(tool, simulate, options, opts)
+    if source {
+        if tool { out.push(engine.message(true, 2220, 0, "Starting SANY...")) }
+        out.push("$reason\n")
+        out.push(engine.message(tool, 3002, 1, "Parsing or semantic analysis failed."))
+    } else { out.push(engine.message(tool, 1000, 1, reason)) }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let duration = if tool { "0ms" } else { "00s" }
+    out.push(engine.message(tool, 2186, 0, "Finished in $duration at (${now[0..19].clone().replace("T", " ")})"))
+    (if source { 150u8 } else { 151u8 }, out)
+}
+
+priv fn preamble(tool: bool, path: str, libraries: Vec<str>, time: str, simulate: bool, options: engine.CheckOptions, opts: engine.Simulation, result: engine.ResultData) -> str needs { std.sys.Fs } {
+    let out = banner(tool, simulate, options, opts)
+    if tool { out.push(engine.message(tool, 2220, 0, "Starting SANY...")) }
+    out.push("Parsing file $path\n")
+    let dir = std.path.parent(path) ?? "."
+    for name in result.imports {
+        let imported = module_file(std.path.join(dir, "$name.tla"), libraries)
+        if std.sys.Fs.exists(imported) ?? false {
+            let resolved = std.sys.Fs.resolve(imported) ?? imported.clone()
+            out.push("Parsing file $resolved\n")
+        }
+    }
+    for name in result.processing { out.push("Semantic processing of module $name\n") }
+    if tool { out.push(engine.message(tool, 2219, 0, "SANY finished.")) }
+    out.push(engine.message(tool, 2185, 0, "Starting... ($time)"))
+    if result.branches > 0 { out.push(engine.message(tool, 2212, 0, "Implied-temporal checking--satisfiability problem has ${result.branches} branches.")) }
+    out
+}
+
+priv fn run_mode(args: Vec<str>, json: bool, legacy: bool) -> (u8, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, engine.Host, engine.Workers } fails { engine.Problem } {
+    if !args.is_empty() && args[0] == "pcal" { return pcal(args.slice(1, args.len())) }
+    if !args.is_empty() && args[0] == "java" {
+        for at in 1..args.len() {
+            if args[at] == "tlc2.TLC" || args[at] == "-jar" {
+                let first = if args[at] == "-jar" { at + 2 } else { at + 1 }
+                if first > args.len() { return (1, "Error: Missing input TLA+ module.\n$USAGE") }
+                let flags = args.slice(first, args.len())
+                for i in 1..at {
+                    if args[i].starts_with("-DTLA-Library=") { flags.push(args[i].clone()) }
+                }
+                if args.contains("-Dtlc2.tool.impl.Tool.cdot=true") { flags.push("-cdot") }
+                return run_mode(flags, json, true)?
+            }
+            if args[at] == "pcal.trans" { return pcal(args.slice(at + 1, args.len())) }
+            if args[at] == "tla2sany.SANY" || args[at] == "tla2sany.xml.XMLExporter" {
+                let quiet = args[at] == "tla2sany.SANY"
+                let files: Vec<str> = []
+                let libs: Vec<str> = []
+                let i = at + 1
+                while i < args.len() {
+                    let option = args[i]
+                    if option == "-I" {
+                        i += 1
+                        if i < args.len() { libs.push(args[i].clone()) }
+                    } else if quiet && (option == "-suppressMessages" || option == "-messagesAsErrors") { i += 1 }
+                    else if !option.starts_with("-") { files.push(option.clone()) }
+                    i += 1
+                }
+                for j in 1..at {
+                    if args[j].starts_with("-DTLA-Library=") { add_libraries(mut libs, args[j]) }
+                }
+                if files.is_empty() {
+                    return (1, if quiet { "At least 1 filename is required.\nTry 'SANY -help' for more information.\n" } else { "Usage: XMLExporter [-o] [-I dir] SPEC\n" })
+                }
+                let start = if quiet { 0u64 } else { files.len() - 1 }
+                for j in start..files.len() {
+                    let file = files[j].clone()
+                    if !file.ends_with(".tla") { file.push(".tla") }
+                    let dir = std.path.parent(file) ?? "."
+                    let modules = libs.clone()
+                    let source = read_module(file, modules) catch { e => return (1, "${e.message}\n*** Errors: 1\n") }
+                    provide { Local(move dir, move modules) } {
+                        if !quiet {
+                            let xml = engine.xml_module(source) catch { e => return (1, "${e.message}\n*** Errors: 1\n") }
+                            return (0, move xml)
+                        }
+                        engine.analyze(source) catch {
+                            e => {
+                                let location = if e.location.is_empty() { "" } else { " at ${e.location}" }
+                                return (1, "${e.message}$location\n*** Errors: 1\n")
+                            }
+                        }
+                    }
+                }
+                return (0, "")
+            }
+        }
+        let class = for i in 1..args.len() { if !args[i].starts_with("-") { break args[i].clone() } } else { "(none)" }
+        return (1, "everystate java shim: unsupported main class $class\n")
+    }
     if args.len() > 1 && args[0] == "conform" { return conform_cli(args, json)? }
     let file = ""
     let libraries: Vec<str> = []
@@ -33,8 +287,30 @@ priv fn run(args: Vec<str>, json: bool) -> (u8, str) needs { std.sys.Fs, std.sys
     let variable: engine.Dump = .None
     let output = ""
     let deadlock = true
+    let store = ""
     let simulate = false
+    let prefix = ""
+    let bounded = false
     let opts = engine.Simulation {}
+    let options = engine.CheckOptions { capture: !json, tool: args.contains("-tool") }
+    options.legacy_names = legacy
+    options.debug_plan = std.sys.Env.var("EVERYSTATE_EVAL_DEBUG") == .Some("1")
+    options.audit = std.sys.Env.var("EVERYSTATE_VERIFY_PLANS") == .Some("1")
+    options.statistics = std.sys.Env.var("EVERYSTATE_EVAL_STATS") == .Some("1")
+    options.compiled = std.sys.Env.var("EVERYSTATE_EVAL") != .Some("tree")
+    let cache = std.sys.Env.var("EVERYSTATE_STEP_CACHE") ?? ""
+    options.cache = cache != "off"
+    options.force_cache = cache == "always"
+    if std.sys.Env.var("EVERYSTATE_LNCHECK_FIRST") is .Some(text) {
+        options.first_check = std.num.parse_u64(text) ?? 65536
+    }
+    if std.sys.Env.var("EVERYSTATE_PAR_MIN") is .Some(text) {
+        options.threshold = std.num.parse_u64(text) ?? options.threshold
+    }
+    if std.sys.Env.var("EVERYSTATE_PAR_CHUNK") is .Some(text) {
+        let size = std.num.parse_u64(text) ?? 0
+        if size > 0 && size < 65536 { options.chunk = size }
+    }
     let seeded = false
     let i: u64 = 0
     while i < args.len() {
@@ -42,33 +318,81 @@ priv fn run(args: Vec<str>, json: bool) -> (u8, str) needs { std.sys.Fs, std.sys
         i += 1
         match arg {
             "-version" | "--version" => return (0, "everystate $VERSION\n")
-            "-help" | "--help" | "-h" => return (0, USAGE)
+            "-help" | "--help" | "-h" => return (0, "$USAGE$PCAL_USAGE")
+            "-store" => {
+                if i == args.len() || !args[i].starts_with("sqlite:") || args[i].len() == 7 {
+                    return (1, "Error: Error: expect sqlite:FILE for -store option.\n")
+                }
+                store = args[i][7..args[i].len()].clone()
+                i += 1
+            }
             "-config" => {
                 if i == args.len() { return (1, "Error: Error: expect a file name for -config option.\n") }
                 config = args[i].clone()
                 i += 1
             }
+            "-lncheck" => {
+                if i == args.len() { return (1, "Error: Error: expect a strategy such as final for -lncheck option.\n") }
+                let strategy = args[i].lower()
+                options.final_only = strategy == "final" || strategy == "seqfinal"
+                options.skip_liveness = strategy == "off"
+                i += 1
+            }
             "-deadlock" => deadlock = false
-            "-simulate" => {
+            "-coverage" => {
+                if i == args.len() { return (1, "Error: Error: coverage report interval required.\n") }
+                let interval = std.num.parse_i64(args[i]) catch {
+                    std.Malformed | std.Overflow => return (1, "Error: Error: An integer for coverage report interval required. But encountered ${args[i]}\n")
+                }
+                if interval < 0 { return (1, "Error: Error: expect a nonnegative integer for -coverage option.\n") }
+                options.coverage = true
+                i += 1
+            }
+            "-continue" => { options.continuing = true; opts.continuing = true }
+            "-fp" => {
+                if i < args.len() {
+                    let n = std.num.parse_u64(args[i]) ?? 131
+                    if n <= 130 { options.fp = n }
+                    i += 1
+                }
+            }
+            "-simulate" | "-generate" => {
                 simulate = true
-                if i < args.len() && args[i].starts_with("num=") {
-                    opts.traces = std.num.parse_u64(args[i][4..args[i].len()]) ?? 0
-                    if opts.traces == 0 { return (1, "Error: Invalid number of traces\n") }
+                opts.generate = opts.generate || arg == "-generate"
+                opts.capture = !json
+                if i < args.len() && (args[i].contains("num=") || args[i].contains("file=") || args[i].contains("stats=") || args[i].contains("sched")) {
+                    for item in args[i].split(",") {
+                        if item.starts_with("num=") {
+                            let text = item[4..item.len()]
+                            let .Some(num) = (try std.num.parse_i64(text)).ok() else {
+                                return (1, "Error: An integer for the number of traces required. But encountered $text\n")
+                            }
+                            opts.traces = if num < 0 { 0u64 } else { num.to_u64() }
+                            bounded = true
+                        } else if item.starts_with("file=") {
+                            prefix = item[5..item.len()].clone()
+                            opts.export_traces = true
+                        }
+                    }
+                    if !bounded && opts.export_traces { return (1, "Error: You need to specify a 'num' argument when using the 'file' argument, for example: '\"num=5,file=test.txt\"'.\n") }
                     i += 1
                 }
             }
             "-depth" | "-seed" | "-aril" => {
-                if i == args.len() { return (1, USAGE) }
+                let kind = if arg == "-depth" { "trace length" } else { arg[1..arg.len()].clone() }
+                if i == args.len() { return (1, "Error: $kind required.\n") }
                 let parsed: Option<i64> = try std.num.parse_i64(args[i])
-                let .Some(value) = parsed else { return (1, USAGE) }
+                let .Some(value) = parsed else { return (1, "Error: An integer for $kind required. But encountered ${args[i]}\n") }
                 if arg == "-depth" {
-                    if value < 0 { return (1, "Error: Only bounded simulation is supported\n") }
-                    opts.depth = value.to_u64()
+                    if value < -2147483648 || value > 2147483647 { return (1, "Error: An integer for $kind required. But encountered ${args[i]}\n") }
+                    opts.unlimited_depth = value == -1
+                    opts.depth = if value < 0 { 0u64 } else { value.to_u64() }
                 } else if arg == "-seed" { opts.seed = value; seeded = true }
                 else { opts.aril = value }
                 i += 1
             }
-            "-json" | "-Dtlc2.tool.impl.Tool.cdot=true" => {}
+            "-tool" | "-json" => {}
+            "-cdot" | "-Dtlc2.tool.impl.Tool.cdot=true" => { options.cdot = true }
             "-dump" => {
                 if i == args.len() || (args[i].starts_with("projected:") && i + 1 == args.len()) {
                     return (1, "Error: Error: A file name for dumping states required.\n")
@@ -89,12 +413,18 @@ priv fn run(args: Vec<str>, json: bool) -> (u8, str) needs { std.sys.Fs, std.sys
                 i += 1
             }
             "-workers" => {
-                if i == args.len() || args[i] != "1" { return (1, "Error: Only one worker is supported\n") }
+                if i == args.len() { return (1, "Error: Error: expect an integer or 'auto' for -workers option.\n") }
+                options.workers = if args[i] == "auto" { engine.Workers.width() } else {
+                    let .Some(n) = (try std.num.parse_u64(args[i])).ok() else { return (1, "Error: Error: worker number or 'auto' required. But encountered ${args[i]}\n") }
+                    n
+                }
+                if options.workers == 0 { return (1, "Error: Error: at least one worker required.\n") }
+                if options.workers > 65536 { return (1, "Error: Invalid worker count\n") }
                 i += 1
             }
             _ => {
                 if arg.starts_with("-DTLA-Library=") {
-                    libraries = arg[14..arg.len()].clone().replace(";", ":").split(":")
+                    add_libraries(mut libraries, arg)
                     continue
                 }
                 if arg.starts_with("-") { return (1, "Error: Error: unrecognized option: $arg\n$USAGE") }
@@ -103,22 +433,64 @@ priv fn run(args: Vec<str>, json: bool) -> (u8, str) needs { std.sys.Fs, std.sys
             }
         }
     }
-    if file.is_empty() { return (1, USAGE) }
+    if file.is_empty() { return (1, "Error: Missing input TLA+ module.\n$USAGE") }
     if !file.ends_with(".tla") { file.push(".tla") }
-    if config.is_empty() { config = file[0..file.len() - 4].clone() }
-    if !config.ends_with(".cfg") { config.push(".cfg") }
-    let source = read(file)?
-    let cfg = read(config)?
+    config = configuration(file, config)
+    let cfg = read(config) catch {
+        _ => {
+            let message = "TLC encountered the following error when trying to read the configuration file $config:\nFile not found."
+            if json { fail engine.Problem { exit: 151, message } }
+            return missing_input(message, false, simulate, options, opts)
+        }
+    }
+    file = module_file(file, libraries)
+    let source = read(file) catch {
+        _ => {
+            let message = "Cannot find source file for module ${module_name(file)}."
+            if json { fail engine.Problem { semantic: true, exit: 150, message } }
+            return missing_input(message, true, simulate, options, opts)
+        }
+    }
     let start = std.sys.Clock.wall()
     let tick = std.sys.Clock.now()
     let dir = std.path.parent(file) ?? "."
     if simulate && !output.is_empty() { return (1, "Error: Simulation has no state graph\n") }
+    if !store.is_empty() {
+        if simulate {
+            if !json { engine.Host.line("Note: -simulate keeps no states, so the state store (-store) is not used.")? }
+        } else {
+            if options.workers != 1 && !json {
+                engine.Host.line("Note: with a state store (-store) the search runs on one worker; -workers is not used.")?
+            }
+            options.workers = 1
+            options.store_bytes = std.num.parse_u64(std.sys.Env.var("EVERYSTATE_STORE_CHUNK") ?? "") ?? 65536
+            if options.store_bytes == 0 || options.store_bytes > 16777216 { options.store_bytes = 65536 }
+            engine.Host.open_store(store)?
+        }
+    }
+    opts.unlimited_traces = !bounded && !json
     if !seeded { opts.seed = start.ns % 9007199254740991 }
-    let result = provide { Local(move dir, move libraries) } {
+    let result = provide { Local(move dir, libraries.clone()), TraceFiles(move prefix, file.clone(), libraries.clone(), options, opts) } {
         if simulate { engine.simulate(source, cfg, deadlock, opts)? }
         else {
-            engine.check_with_graph(source, cfg, deadlock, variable) catch {
-                e => {
+            let checked = try engine.check_with_graph(source, cfg, deadlock, variable, options)
+            if options.store_bytes != 0 { engine.Host.close_store() }
+            match move checked {
+                .Ok(report) => report
+                .Err(e) => {
+                    if !json && e.semantic {
+                        let reason = if e.location.is_empty() { e.message.clone() } else { "${e.location}\n\n${e.message}" }
+                        let detail = if reason.starts_with("Semantic errors:") { reason.trim() } else {
+                            let count = reason.split("\n\n\n").len()
+                            "Semantic errors:\n\n*** Errors: $count\n\n$reason"
+                        }
+                        return (e.exit, "$detail\n\n\nError: Parsing or semantic analysis failed.\n")
+                    }
+                    if !json && (e.exit == 151 || e.exit == 77) {
+                        let out = engine.message(options.tool, 2262, 0, "TLC2 Version 2.19 of 08 August 2024 (everystate $VERSION)")
+                        out.push(engine.message(options.tool, 2102, 1, e.message))
+                        return (e.exit, out)
+                    }
                     if e.exit != 1 { fail e }
                     let message = e.message.replace("graph:", "-dump projected:")
                     if !json { return (1, "TLC2 Version 2.19 of 08 August 2024 (everystate $VERSION)\nError: $message\n") }
@@ -127,30 +499,97 @@ priv fn run(args: Vec<str>, json: bool) -> (u8, str) needs { std.sys.Fs, std.sys
             }
         }
     }
+    if result.exhausted {
+        let end = std.time.format_rfc3339(std.sys.Clock.wall())
+        let stamp = end[0..19].clone().replace("T", " ")
+        return (255, over_limit(engine.Host.limit(), result, json, options.tool, stamp))
+    }
+    if options.statistics || options.debug_plan {
+        std.sys.Stdio.write_err_bytes(result.stats) catch { std.sys.IoError { .. } => return (1, "Error: Cannot write diagnostics\n") }
+    }
+    if std.sys.Env.var("EVERYSTATE_STEP_DEBUG") == .Some("1") {
+        std.sys.Stdio.write_err_bytes("steps: ${result.plan_runs} compiled, ${result.plan_hits} cache hits\n") catch { std.sys.IoError { .. } => return (1, "Error: Cannot write diagnostics\n") }
+    }
+    if options.workers > 1 && std.sys.Env.var("EVERYSTATE_PAR_DEBUG") == .Some("1") {
+        let stats = "${result.init_workers}par: ${result.parallel_levels} levels, ${result.parallel_states} of ${result.expanded} states expanded by workers, ${result.handed_back} handed back\n"
+        std.sys.Stdio.write_err_bytes(stats) catch { std.sys.IoError { .. } => return (1, "Error: Cannot write diagnostics\n") }
+    }
+    let dump_error = ""
     if !output.is_empty() {
-        dump(output, result.graph) catch { std.sys.IoError { .. } => return (1, "Error: Could not write $output\n") }
+        let graph = std.mem.replace(mut result.dump, .None)
+        if graph is .Some(job) {
+            let data = job
+            dump_error = stream_dump(output, mut data)
+        } else {
+            dump(output, result.graph) catch { e => { dump_error = "$output (${reason(e)})" } }
+        }
     }
     if json { return (result.exit, "${engine.json(result, false)}\n") }
     let now = std.time.format_rfc3339(start)
     let time = now[0..19].clone().replace("T", " ")
     let path = std.sys.Fs.resolve(file) ?? file.clone()
-    let out = "TLC2 Version 2.19 of 08 August 2024 (everystate $VERSION)\n"
-    if simulate { out.push("Running Random Simulation with seed ${opts.seed}.\n") }
-    else { out.push("Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker on 1 cores with 0MB heap and 0MB offheap memory (everystate $VERSION, Blood, HashFPSet, MemStateQueue).\n") }
-    out.push("Parsing file $path\nSemantic processing of module ${result.module_name}\nStarting... ($time)\nComputing initial states...\n")
+    let tool = args.contains("-tool")
+    let out = if result.streaming { "" } else { preamble(tool, path, libraries, time, simulate, options, opts, result) }
+    out.push(result.assumption_output)
+    if result.exit == 10 && result.generated == 0 {
+        out.push(engine.summary(result, tool, time))
+        return (10, out)
+    }
+    if !result.streaming {
+        if simulate {
+            out.push(result.printed)
+            out.push(engine.message(tool, 2269, 0, "Computed ${result.initial} initial states..."))
+        } else { out.push(engine.message(tool, 2189, 0, "Computing initial states...")) }
+    }
+    out.push(result.initial_output)
     let noun = if result.initial == 1 { "state" } else { "states" }
-    out.push("Finished computing initial states: ${result.initial} distinct $noun generated at $time.\n")
-    out.push(engine.summary(result))
+    if !result.streaming && (result.initialized || (simulate && result.initial != 0)) {
+        if simulate || result.initial == result.initial_generated {
+            out.push(engine.message(tool, 2190, 0, "Finished computing initial states: ${result.initial} distinct $noun generated at $time."))
+        } else {
+            let count = result.initial_generated
+            let units = if count == 1 { "state" } else { "states" }
+            out.push(engine.message(tool, 2191, 0, "Finished computing initial states: $count $units generated, with ${result.initial} of them distinct at $time."))
+        }
+    }
+    if !simulate { out.push(result.printed) }
     let elapsed = (std.sys.Clock.now() - tick) / 1000000000
     let end = std.time.format_rfc3339(std.sys.Clock.wall())
     let stamp = end[0..19].clone().replace("T", " ")
     let duration = if elapsed < 10 { "0${elapsed}s" } else { "${elapsed}s" }
-    out.push("Finished in $duration at ($stamp)\n")
+    if !dump_error.is_empty() { out.push(engine.message(tool, 1000, 1, "Failed to write the state dump: $dump_error")) }
+    out.push(engine.summary(result, tool, stamp))
+    if result.lost { return (result.exit, out) }
+    out.push(engine.message(tool, 2186, 0, "Finished in $duration at ($stamp)"))
     (result.exit, out)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals } {
     let args = std.os.args()
+    if std.os.argv0_bytes() is .Some(bytes) {
+        let path = bytes.into_str() ?? ""
+        if path == "java" || path.ends_with("/java") {
+            args.reverse()
+            args.push("java")
+            args.reverse()
+        }
+    }
+    if args.len() > 1 && args[0] == "test" {
+        let width = provide { std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+        return suite(args, width) catch {
+            e => {
+                std.sys.Stdio.write_err_bytes("everystate test: ${e.reason}\n") catch { std.sys.IoError { .. } => return 2 }
+                2
+            }
+        }
+    }
+    if args.len() == 2 && args[0] == "java" && (args[1] == "-version" || args[1] == "--version") {
+        let version = "openjdk version \"21\" (everystate $VERSION standing in for java)\n"
+        if args[1] == "-version" {
+            std.sys.Stdio.write_err_bytes(version) catch { std.sys.IoError { .. } => return 1 }
+        } else { std.sys.Stdio.write_out(version) catch { std.sys.IoError { .. } => return 1 } }
+        return 0
+    }
     if !args.is_empty() && args[0] == "--ppr" {
         let width: i64 = if args.len() > 1 { std.num.parse_i64(args[1]) ?? 80 } else { 80 }
         let bytes = std.sys.Stdio.read_all_bytes(67108864) catch { std.sys.IoError { .. } => return 1 }
@@ -159,12 +598,66 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         return 0
     }
     let json = args.contains("-json")
-    let (exit, output) = run(args, json) catch {
+    let warnings: Vec<str> = []
+    let limit = ""
+    let bytes: u64 = 0
+    let flags: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a.starts_with("-Xmx") {
+            limit = a.clone()
+            bytes = heap_bytes(a)
+            if bytes == 0 {
+                std.sys.Stdio.write_err_bytes("Invalid maximum heap size: $a\n") catch { std.sys.IoError { .. } => return 1 }
+                return 1
+            }
+            continue
+        }
+        match a {
+            "-debugger" => {
+                if i < args.len() && (args[i].starts_with("port") || args[i].starts_with("nosuspend")) { i += 1 }
+            }
+            "-difftrace" | "-view" => warnings.push(warning(a))
+            "-dumpTrace" | "-loadTrace" => { warnings.push(warning(a)); i += 2 }
+            "-dfid" | "-recover" | "-inv" | "-invlevel" | "-postCondition" => { warnings.push(warning(a)); i += 1 }
+            "-maxSetSize" => {
+                let error = ""
+                if i >= args.len() { error = "maxSetSize required." }
+                else {
+                    let raw = args[i]
+                    let n = std.num.parse_i64(raw) ?? 2147483648
+                    if n > 2147483647 || n < -2147483648 { error = "An integer for maxSetSize required. But encountered $raw" }
+                    else if n <= 0 { error = "Value in interval [0, 2147483647] for maxSetSize required. But encountered $raw" }
+                }
+                if !error.is_empty() {
+                    std.sys.Stdio.write_out("Error: Error: $error\n") catch { std.sys.IoError { .. } => return 1 }
+                    return 1
+                }
+                i += 1
+                warnings.push(warning(a))
+            }
+            "-metadir" | "-fpmem" | "-checkpoint" | "-fpbits" | "-userFile" | "-suppressMessages" | "-messagesAsErrors" | "-teSpecOutDir" => i += 1
+            "-cleanup" | "-nowarning" | "-terse" | "-gzip" | "-debug" | "-noGenerateSpecTE" | "-noGenerateSpecTEBin" => {}
+            _ => {
+                if a.lower() == "-note" || a.lower() == "-notebin" { continue }
+                if !a.starts_with("-X") && (!a.starts_with("-D") || a.starts_with("-DTLA-Library=") || a == "-Dtlc2.tool.impl.Tool.cdot=true") { flags.push(a.clone()) }
+            }
+        }
+    }
+    if bytes > 0 && bytes < 2097152 {
+        std.sys.Stdio.write_out("Error occurred during initialization of VM\nToo small maximum heap\n") catch { std.sys.IoError { .. } => return 1 }
+        return 1
+    }
+    if bytes > 0 && proc_kb("/proc/self/status", "VmRSS:") == 0 { warnings.push(warning("-Xmx")); limit = "" }
+    let (exit, output) = provide { std.tasks.PoolTasks, Native, Sql, Terminal(move limit, bytes) } { run_mode(flags, json, false) catch {
         e => {
             let msg = if json { engine.problem_json(e, false) } else { "Error: ${e.message}" }
             (e.exit, "$msg\n")
         }
-    }
-    std.sys.Stdio.write_out(output) catch { std.sys.IoError { .. } => return 1 }
+    } }
+    let text = if warnings.is_empty() { output } else { warned(output, warnings, json) }
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
     exit
 }

@@ -1,0 +1,82 @@
+namespace engine
+
+priv fn proof_step(p: Parser) -> bool {
+    if p.tokens[p.at].text != "<" || p.at + 2 >= p.tokens.len() || p.tokens[p.at + 2].text != ">" { return false }
+    let token = p.tokens[p.at + 1].text
+    token == "+" || token == "*" || digit(token.byte(0))
+}
+
+priv fn theorem_key(key: str) -> bool {
+    key == "THEOREM" || key == "LEMMA" || key == "PROPOSITION" || key == "COROLLARY"
+}
+
+priv fn unit_start(p: Parser) -> bool {
+    let word = peek(p)
+    if word == "====" || word == "----" || word.is_empty() { return true }
+    if p.at == 0 || p.tokens[p.at - 1].line == p.tokens[p.at].line { return false }
+    if theorem_key(word) { return true }
+    match word {
+        "ASSUMPTION" | "AXIOM" | "LOCAL" | "RECURSIVE" | "INSTANCE" | "VARIABLE" | "VARIABLES" | "CONSTANT" | "CONSTANTS" => true
+        "ASSUME" => p.tokens[p.at].col == 1
+        _ => {
+            if !letter(word.byte(0)) || p.tokens[p.at].col != 1 { return false }
+            let next = p.tokens[p.at + 1].text
+            next == "==" || next == "(" || next == "["
+        }
+    }
+}
+
+// A proof has no runtime value. Keep declarations after it visible and
+// check TAKE and PICK bounds with the same parser used for quantifiers.
+priv fn skip_proof(mut p: Parser) needs { Sources } fails { Problem } {
+    let heads: Vec<str> = ["PROOF", "OBVIOUS", "OMITTED", "BY", "USE", "HIDE"]
+    if !proof_step(p) && !heads.contains(peek(p)) { return }
+    p.at += 1
+    while !unit_start(p) {
+        if eat(mut p, "TAKE") || eat(mut p, "PICK") {
+            let start = p.at
+            let _ = names(mut p)?
+            if peek(p) == "\\in" {
+                p.at = start
+                let _ = bounds(mut p, "\\A")?
+            }
+        } else { p.at += 1 }
+    }
+}
+
+priv fn theorem_statement(mut p: Parser) -> u64 needs { Sources } fails { Problem } {
+    if !eat(mut p, "ASSUME") { return expr(mut p, 1)? }
+    // NEW introduces a name for the following hypotheses and PROVE.
+    // Earlier hypotheses can bind that same spelling independently.
+    let declarations: Vec<Node> = []
+    let positions: Vec<u64> = []
+    let statements: Vec<u64> = []
+    while true {
+        let new_name = eat(mut p, "NEW")
+        let level = eat(mut p, "STATE") || eat(mut p, "ACTION") || eat(mut p, "CONSTANT") || eat(mut p, "VARIABLE") || eat(mut p, "TEMPORAL")
+        if new_name || level {
+            positions.push(statements.len())
+            let name = ident(mut p)?
+            if eat(mut p, "(") {
+                let arity: u64 = 1
+                expect_token(mut p, "_")?
+                while eat(mut p, ",") { expect_token(mut p, "_")?; arity += 1 }
+                expect_token(mut p, ")")?
+                declarations.push(Node { op: "formal", name, shadow: arity })
+            } else if eat(mut p, "\\in") {
+                declarations.push(Node { op: "\\A", name, args: [expr(mut p, 1)?] })
+            } else { declarations.push(Node { op: "unbounded", name, unpack: ["\\A"] }) }
+        } else { statements.push(theorem_statement(mut p)?) }
+        if !eat(mut p, ",") { break }
+    }
+    expect_token(mut p, "PROVE")?
+    statements.push(expr(mut p, 1)?)
+    while (try positions.pop()) is .Ok(index) {
+        let tail = statements.slice(index, statements.len())
+        statements.truncate(index)
+        let body = add(mut p, Node { op: "assume_prove", args: tail })
+        let .Ok(decl) = try declarations.pop() else { fail syntax(p, "Missing declaration") }
+        statements.push(wrap_bounds(mut p, [decl], body))
+    }
+    add(mut p, Node { op: "assume_prove", args: statements })
+}

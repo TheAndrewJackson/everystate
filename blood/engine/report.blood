@@ -3,10 +3,12 @@ namespace engine
 pub fn json(r: ResultData, extended: bool) -> str {
     let out = "{\"status\":${std.json.encode(r.status)}"
     if !r.message.is_empty() { out.push(",\"message\":${std.json.encode(r.message)}") }
-    if extended && r.exit == 14 { out.push(",\"code\":2132") }
+    if extended && r.error_code != 0 { out.push(",\"code\":${r.error_code}") }
+    else if extended && r.exit == 14 { out.push(",\"code\":2132") }
     if !r.name.is_empty() { out.push(",\"name\":${std.json.encode(r.name)}") }
     if r.sim is .Some(opts) {
-        out.push(",\"mode\":\"simulate\",\"generated\":${r.generated},\"distinct\":-1,\"queue\":-1,\"depth\":${r.depth}")
+        let mode = if opts.generate { "generate" } else { "simulate" }
+        out.push(",\"mode\":\"$mode\",\"generated\":${r.generated},\"distinct\":-1,\"queue\":-1,\"depth\":${r.depth}")
         out.push(",\"traces\":${r.traces},\"seed\":${opts.seed},\"aril\":${opts.aril}")
     } else {
         out.push(",\"generated\":${r.generated},\"distinct\":${r.distinct},\"queue\":${r.queue},\"depth\":${r.depth}")
@@ -37,6 +39,17 @@ pub fn json(r: ResultData, extended: bool) -> str {
         }
         out.push("]")
     }
+    if !r.coverage.is_empty() {
+        out.push(",\"coverage\":[")
+        for i in 0..r.coverage.len() {
+            let line = r.coverage[i]
+            if i > 0 { out.push(",") }
+            out.push("{\"label\":${std.json.encode(line.label)},\"distinct\":${line.distinct},\"generated\":${line.generated}")
+            if line.init { out.push(",\"init\":true") }
+            out.push("}")
+        }
+        out.push("]")
+    }
     if extended { out.push(",\"exit\":${r.exit}") }
     if extended && !r.graph.is_empty() { out.push(",\"graph\":"); out.push(r.graph) }
     out.push("}")
@@ -44,7 +57,7 @@ pub fn json(r: ResultData, extended: bool) -> str {
 }
 
 pub fn problem_json(e: Problem, extended: bool) -> str {
-    let kind = if e.exit == 77 { "tautology" } else if e.exit == 151 || e.exit == 1 { "config" } else { "parse" }
+    let kind = if e.semantic { "semantic" } else if e.exit == 77 { "tautology" } else if e.exit == 151 || e.exit == 1 { "config" } else { "parse" }
     let out = if e.exit == 75 || e.exit == 14 || e.exit == 255 || e.exit == 10 { "{\"status\":\"error\"" } else { "{\"status\":\"setup-error\",\"kind\":\"$kind\"" }
     out.push(",\"message\":${std.json.encode(e.message)}")
     if extended { out.push(",\"exit\":${e.exit}") }
@@ -52,39 +65,195 @@ pub fn problem_json(e: Problem, extended: bool) -> str {
     out
 }
 
-pub fn summary(r: ResultData) -> str {
+pub fn message(tool: bool, code: u64, class: u64, text: str) -> str {
+    if tool { return "@!@!@STARTMSG $code:$class @!@!@\n$text\n@!@!@ENDMSG $code @!@!@\n" }
+    let tag = match class { 1 => "Error: ", 4 => "State ", _ => "" }
+    "$tag$text\n"
+}
+
+priv fn step_text(vars: Vec<str>, item: Step) -> str {
+    if !item.shown.is_empty() { return item.shown.clone() }
     let out = ""
-    match r.status {
-        "error" => out.push("Error: ${r.message}\n")
-        "ok" => out.push("Model checking completed. No error has been found.\n")
-        "action-property" => out.push("Error: Action property ${r.name} is violated.\n")
-        "implied-init" => out.push("Error: Property ${r.name} is violated by the initial state.\n")
-        "liveness" => out.push("Error: Temporal property ${r.name} is violated.\n")
-        "deadlock" => out.push("Error: Deadlock reached.\n")
-        "invariant" => out.push("Error: Invariant ${r.name} is violated.\n")
-        "invariant-init" => out.push("Error: Invariant ${r.name} is violated by the initial state:\n")
-        "assumption" => out.push("Error: Assumption is false.\n")
-        _ => out.push("Error: ${r.status}\n")
+    for j in 0..vars.len() {
+        if vars.len() > 1 { out.push("/\\ ") }
+        out.push("${vars[j]} = ${pretty(item.state[j], 80)}\n")
     }
-    if !r.trace.is_empty() { out.push("Error: The behavior up to this point is:\n") }
-    for i in 0..r.trace.len() {
-        let item = r.trace[i]
-        out.push("State ${i + 1}: <${item.location}>\n")
-        for j in 0..r.vars.len() {
-            if r.vars.len() > 1 { out.push("/\\ ") }
-            out.push("${r.vars[j]} = ${pretty(item.state[j], 80)}\n")
+    out
+}
+
+priv fn trace_text(tool: bool, vars: Vec<str>, trace: Vec<Step>, property: str) -> str {
+    let out = ""
+    if property.is_empty() { out.push(message(tool, 2121, 1, "The behavior up to this point is:")) }
+    else {
+        let text = if property.starts_with("Temporal ") { property.clone() } else { "Temporal property $property was violated." }
+        out.push(message(tool, 2116, 1, "$text\n"))
+        out.push(message(tool, 2264, 1, "The following behavior constitutes a counter-example:\n"))
+    }
+    for i in 0..trace.len() {
+        let item = trace[i]
+        if !item.alias_error.is_empty() { out.push(message(tool, 2102, 1, item.alias_error)); break }
+        out.push(message(tool, 2217, 4, "${i + 1}: <${item.location}>\n${step_text(vars, item)}"))
+    }
+    out
+}
+
+// Report TLC's estimate for a fingerprint-only search. Exact row
+// comparisons in this checker do not rely on the estimate.
+priv fn fingerprint_estimate(r: ResultData) -> str {
+    if r.distinct == 0 || r.generated <= r.distinct { return "0.0" }
+    let p = r.distinct.to_f64() * ((r.generated - r.distinct).to_f64() / 18446744073709551616.0)
+    let exponent = std.f64.floor(std.f64.log10(p)).to_i64()
+    let digits = std.f64.round_ties_even(p * std.f64.pow(10.0, 1.0 - exponent.to_f64())).to_u64()
+    if digits == 100 { return "1.0E${exponent + 1}" }
+    "${digits / 10}.${digits % 10}E$exponent"
+}
+
+priv fn nested_positions(r: ResultData, tool: bool) -> str {
+    let report = "The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n"
+    for i in 0..r.positions.len() {
+        let pos = r.positions[r.positions.len() - 1 - i].split(" ")
+        if pos.len() == 12 {
+            report.push("$i. Line ${pos[1]} column ${pos[3]} to line ${pos[6]} column ${pos[8]} in ${pos[11]}\n")
         }
-        out.push("\n")
     }
-    if r.status == "liveness" {
-        if r.loop_to < 0 { out.push("State ${r.trace.len() + 1}: Stuttering\n") }
-        else { out.push("Back to state ${r.loop_to + 1}: <${r.loop_action}>\n") }
+    message(tool, 2103, 1, if r.invariant_error { report.clone() } else { "$report\n" })
+}
+
+// Each completed expansion contributes one observation, even if all
+// successors had been seen. The histogram gives the nearest-rank p95.
+priv fn degree_report(degrees: Vec<u64>, tool: bool) -> str {
+    let n = 0u64
+    let sum = 0u64
+    let low = degrees.len()
+    for i in 0..degrees.len() {
+        if degrees[i] == 0 { continue }
+        if i < low { low = i }
+        n += degrees[i]
+        sum += i * degrees[i]
     }
-    if r.sim is .Some(opts) {
-        out.push("${r.generated} states generated, ${r.traces} traces, seed ${opts.seed}, aril ${opts.aril}.\n")
+    if n == 0 { return "" }
+    let mean = (sum + n / 2) / n
+    let seen = 0u64
+    let rank = for i in 0..degrees.len() {
+        seen += degrees[i]
+        if seen >= n - n / 20 { break i }
+    } else { degrees.len() - 1 }
+    message(tool, 2268, 0, "The average outdegree of the complete state graph is $mean (minimum is $low, the maximum ${degrees.len() - 1} and the 95th percentile is $rank).")
+}
+
+priv fn comma_count(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i+1])
+    }
+    out
+}
+
+pub fn summary(r: ResultData, tool: bool, stamp: str) -> str {
+    let out = ""
+    if r.lost {
+        if !r.trace.is_empty() { out.push(trace_text(tool, r.vars, r.trace, r.violation)) }
+        let reason = "Failed to recover the next state from its fingerprint."
+        let text = if tool { message(true, 2117, 0, reason).trim().clone() } else { reason.clone() }
+        out.push(message(tool, 1000, 1, exception_text("tlc2.tool.EvalException", text)))
         return out
     }
-    out.push("${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue.\n")
-    out.push("The depth of the complete state graph search is ${r.depth}.\n")
+    let cycle = r.status == "liveness" && r.exit == 13
+    let finished = message(tool, 2267, 0, "Finished checking temporal properties in 00s at $stamp")
+    let qualifier = if r.branches > 1 { "${r.branches} branches of " } else { "" }
+    for i in 0..r.periodic.len() {
+        out.push(message(tool, 2192, 0, "Checking ${qualifier}temporal properties for the current state space with ${r.periodic[i] * r.branches} total distinct states at ($stamp)"))
+        if !cycle || i + 1 < r.periodic.len() || r.final_states != 0 { out.push(finished) }
+    }
+    if r.final_states != 0 {
+        if !tool { out.push(message(false, 2200, 0, "Progress(${r.depth}) at $stamp: ${comma_count(r.generated)} states generated, ${comma_count(r.distinct)} distinct states found, 0 states left on queue.")) }
+        out.push(message(tool, 2192, 0, "Checking ${qualifier}temporal properties for the complete state space with ${r.final_states * r.branches} total distinct states at ($stamp)"))
+        if !cycle { out.push(finished) }
+    }
+    if r.sim.is_none() && r.exit == 0 { out.push(r.post_output) }
+    let initial = r.status == "invariant-init" || r.status == "implied-init"
+    match r.status {
+        "error" | "incomplete" => {
+            if r.positions.len() >= 3 {
+                out.push(nested_positions(r, tool))
+            }
+            let reason = if r.positions.len() >= 3 { unexpected("RuntimeException", r.message) }
+            else if r.message.starts_with("Attempted to construct a set with too many") {
+                exception_text("util.WrongInvocationException", r.message.split("\n(evaluating")[0])
+            } else if r.message.starts_with("TLCGet(") || r.message.starts_with("Size of interval value exceeds") || (r.sim.is_none() && r.message.starts_with("Overflow when computing the number of elements")) ||
+                r.message.starts_with("Attempted to apply the operator overridden by the Java method") {
+                unexpected("RuntimeException", r.message.split("\n(evaluating")[0])
+            } else if r.sim.is_none() && (r.message.starts_with("Attempted to compute the value of an expression of form") ||
+                r.message.starts_with("Attempted to apply function:") || r.message.starts_with("Attempted to apply tuple\n")) {
+                unexpected("RuntimeException", r.message)
+            } else { r.message.clone() }
+            out.push(message(tool, if r.error_code != 0 { r.error_code } else if r.exit == 14 { 2132u64 } else if r.invariant_error { 2111u64 } else { 2102u64 }, 1, reason))
+        }
+        "ok" => { if r.sim.is_none() { out.push(message(tool, 2193, 0, "Model checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = ${fingerprint_estimate(r)}")) } }
+        "action-property" => out.push(message(tool, 2112, 1, "Action property ${r.name} is violated."))
+        "implied-init" | "invariant-init" => {
+            let inv = r.status == "invariant-init"
+            let kind = if inv { "Invariant" } else { "Property" }
+            let value = if r.trace.is_empty() { "" } else { step_text(r.vars, r.trace[0]) }
+            out.push(message(tool, if inv { 2107u64 } else { 2108u64 }, 1, "$kind ${r.name} is violated by the initial state:\n$value"))
+        }
+        "liveness" => {}
+        "deadlock" => out.push(message(tool, 2114, 1, "Deadlock reached."))
+        "invariant" => out.push(message(tool, 2110, 1, "Invariant ${r.name} is violated."))
+        "assumption" => out.push(message(tool, 2104, 1, r.message))
+        _ => out.push(message(tool, 2102, 1, r.status))
+    }
+    if r.status == "error" && r.sim.is_none() && r.depth == 1 && r.trace.len() == 1 && r.queue == r.distinct {
+        out.push("While working on the initial state:\n${step_text(r.vars, r.trace[0])}")
+    } else if !r.trace.is_empty() && !initial {
+        out.push(trace_text(tool, r.vars, r.trace, if !r.violation.is_empty() { r.violation.clone() } else if r.status == "liveness" { r.name.clone() } else { "" }))
+    }
+    if r.invariant_error && !r.positions.is_empty() { out.push(nested_positions(r, tool)) }
+    if r.fingerprint_failure {
+        out.push(message(tool, 2154, 1, "TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n\nReason:\n${r.message}"))
+    }
+    if r.sim.is_none() && !cycle && r.exit != 0 { out.push(r.post_output) }
+    if !r.secondary.is_empty() {
+        out.push(trace_text(tool, r.vars, r.counterexample, r.secondary))
+        out.push(r.secondary_post)
+    }
+    if cycle {
+        if r.loop_to < 0 { out.push(message(tool, 2218, 4, "${r.trace.len() + 1}: Stuttering")) }
+        else if tool { out.push(message(true, 2122, 4, "${r.loop_to + 1}: Back to state: <${r.loop_location}>\n")) }
+        else { out.push("Back to state ${r.loop_to + 1}: <${r.loop_location}>\n\n") }
+        if r.sim.is_none() { out.push(r.post_output); out.push(finished) }
+    }
+    if r.sim is .Some(opts) {
+        if r.initial == 0 { return out }
+        let progress = sim_progress(r, tool, stamp)
+        if r.exit == 0 { out.push(progress) }
+        if !r.omit_stats {
+            out.push(message(tool, 2210, 0, "The number of states generated: ${r.generated}\nSimulation using seed ${opts.seed} and aril ${opts.aril}"))
+        }
+        out.push(r.post_output)
+        if r.exit != 0 { out.push(progress) }
+        return out
+    }
+    if r.status == "assumption" || (r.omit_stats || (r.generated == 0 && r.exit == 255)) || r.exit == 77 || (r.exit == 10 && r.generated == 0) || initial { return out }
+    if !r.coverage.is_empty() { out.push(coverage_text(r, tool, stamp)) }
+    if tool {
+        out.push(message(tool, 2200, 0, "Progress(${r.depth}) at $stamp: ${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue."))
+    }
+    out.push(message(tool, 2199, 0, "${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue."))
+    if !cycle { out.push(message(tool, 2194, 0, "The depth of the complete state graph search is ${r.depth}.")) }
+    if r.exit == 0 || (tool && r.status != "liveness") { out.push(degree_report(r.degrees, tool)) }
     out
+}
+
+pub fn sim_progress(r: ResultData, tool: bool, stamp: str) -> str {
+    let ratio = r.m2.to_f64() / (r.traces.to_f64() + 1.0)
+    let variance = (ratio + 0.5).to_i64()
+    let sd = (std.f64.sqrt(ratio) + 0.5).to_i64()
+    if tool {
+        message(true, 2209, 0, "Progress(${r.traces}) at $stamp: ${r.generated} states generated, -1 distinct states found, -1 states left on queue.")
+    } else {
+        "Progress: ${r.generated} states checked, ${r.traces} traces generated (trace length: mean=${r.mean}, var(x)=$variance, sd=$sd)\n"
+    }
 }

@@ -1,0 +1,47 @@
+suite,model,build,trial_file,case_code,build_code,runs,wall_ms,min_wall_ms,max_wall_ms,cpu_ms,peak_MiB,status,generated,distinct,depth,sha256_stdout
+"Full, unchanged input",Refines 7,Rust release,main,f7,r,3,10162.483,10128.582,10264.72,10159.506,54.465,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Full, unchanged input",Refines 7,Blood release,main,f7,b,3,73604.219,73250.039,75399.732,73588.358,326.129,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Full, unchanged input",Refines 7,Rust release,probes,f7,r,3,10324.949,10282.031,10369.925,10323.061,54.5,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Full, unchanged input",Refines 7,"Blood, Refines projection probe",probes,f7,c,3,13876.468,13824.041,14100.658,13875.199,326.215,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Full, unchanged input",Refines 7,"Blood, projection and direct bindings",probes,f7,t,3,11786.863,11734.798,11815.837,11785.652,325.008,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Full, unchanged input",Refines 7,"Blood, projection and direct bindings and opt 3 full LTO",probes,f7,w,3,10376.69,10293.488,10445.979,10375.57,325.465,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Full, unchanged input",Refines 7,Rust release,confirm,f7,r,7,10264.297,10231.923,10619.753,10263.454,54.426,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Full, unchanged input",Refines 7,"Blood, projection and direct bindings and opt 3 full LTO",confirm,f7,w,7,10151.561,10133.436,10314.863,10150.506,325.258,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+Other controls,Refines 6,Blood release,optbench,f6,b,3,10187.08,10086.105,10379.399,10185.624,66.215,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,"Blood, opt 3 full LTO",optbench,f6,o,3,8759.372,8758.238,8761.168,8758.222,66.285,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,Blood release,allocator,f6,b,3,9968.377,9814.736,10024.119,9966.713,66.297,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,"Blood, mimalloc",allocator,f6,bm,3,9386.971,9358.263,9410.312,9385.155,86.895,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,Blood release,limits,f6,b,3,9940.516,9936.452,9970.104,9939.205,66.145,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,"Blood, jemalloc",limits,f6,bj,3,9857.83,9824.58,9928.943,9856.649,79.09,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,Rust release,probes,f6,r,3,1358.661,1355.73,1362.77,1358.435,20.863,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,"Blood, direct binding probe",probes,f6,a,3,7059.089,7052.994,7391.369,7058.408,64.512,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,"Blood, Refines projection probe",probes,f6,c,3,2285.355,2280.926,2305.113,2285.041,65.254,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,"Blood, projection and direct bindings",probes,f6,t,3,1947.161,1915.667,1954.965,1946.841,64.219,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,Refines 6,"Blood, projection and direct bindings and opt 3 full LTO",probes,f6,w,3,1675.895,1666.552,1682.491,1675.641,64.461,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,"Init / Next only, 6",Blood release,probes,i6,b,5,1579.297,1552.807,1602.952,1579.05,14.402,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,"Init / Next only, 6","Blood, direct binding probe",probes,i6,a,5,1310.175,1290.866,1408.123,1309.958,11.469,ok,750020,36990,18,ede9d6d1cb3e7a1d308c6a14bbdaacd7aa452011e392a74b64571fc39947c75c
+Other controls,LetMemo,Blood release,probes,LetMemo,b,5,27.556,27.501,27.731,27.486,6.789,invariant,533,437,3,53c1abdbee5c15420aac98b4241b1943b970ba33cb7970317b82b8427a843a08
+Other controls,LetMemo,"Blood, direct binding probe",probes,LetMemo,a,5,27.625,27.448,27.71,27.547,6.738,invariant,533,437,3,53c1abdbee5c15420aac98b4241b1943b970ba33cb7970317b82b8427a843a08
+Other controls,"TwoPhase, 5 managers",Blood release,probes,t5,b,5,231.433,227.643,233.44,231.302,8.328,ok,58146,8832,17,94faa993625130a8d85ca8db748e513f35fe8eaf332c1c3179f7ec38c704bbcf
+Other controls,"TwoPhase, 5 managers","Blood, direct binding probe",probes,t5,a,5,204.698,203.375,211.014,204.594,7.469,ok,58146,8832,17,94faa993625130a8d85ca8db748e513f35fe8eaf332c1c3179f7ec38c704bbcf
+Expanded finite choices,"Refines 7, expanded Send and Stop","Blood, ViewKey probe",both,j7,k,3,11313.888,11310.323,11954.956,11310.966,326.25,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+Expanded finite choices,"Refines 7, expanded Send and Stop","Blood, ViewKey probe and opt 3 full LTO",both,j7,l,3,9515.756,9445.882,9590.781,9513.331,326.512,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Init / Next only, 7",All choices expanded,Rust release,mapping,c7,r,3,360.053,359.829,423.408,359.887,25.863,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Init / Next only, 7",All choices expanded,Blood release,mapping,c7,b,3,6083.37,5959.656,6249.367,6082.765,32.234,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Init / Next only, 7","Choices expanded, scalar variables",Rust release,enc,e7,r,3,688.468,679.142,695.727,688.254,39.984,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+"Init / Next only, 7","Choices expanded, scalar variables",Blood release,enc,e7,b,3,1480.357,1453.479,1484.696,1480.03,54.738,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd
+Added definition,Barriers,Rust release,barriersbench,Barriers,r,4,416.163,415.231,416.99,416.004,23.574,ok,104515,29279,93,ee383fe99e516a42a5563c5bd0a317370adafbca4cdd46abc076454c03f299de
+Added definition,Barriers,Blood release,barriersbench,Barriers,b,1,11265.098,11265.098,11265.098,11264.042,29.715,ok,104515,29279,93,ee383fe99e516a42a5563c5bd0a317370adafbca4cdd46abc076454c03f299de
+Added definition,Barriers,"Blood, ViewKey probe",barriersbench,Barriers,k,3,5034.772,5001.291,5079.586,5034.143,29.57,ok,104515,29279,93,ee383fe99e516a42a5563c5bd0a317370adafbca4cdd46abc076454c03f299de
+Added definition,Barriers,"Blood, ViewKey probe and opt 3 full LTO",barriersbench,Barriers,l,3,4269.944,4252.108,4323.727,4269.434,29.953,ok,104515,29279,93,ee383fe99e516a42a5563c5bd0a317370adafbca4cdd46abc076454c03f299de
+Added definition,Barriers,"Blood, direct binding probe",barriersbench,Barriers,a,3,8886.842,8768.568,8915.517,8886.064,29.992,ok,104515,29279,93,ee383fe99e516a42a5563c5bd0a317370adafbca4cdd46abc076454c03f299de
+Local values,LetMemo,Rust release,letprobe,LetMemo,r,12,4.138,3.856,4.253,4.069,14.117,invariant,533,437,3,53c1abdbee5c15420aac98b4241b1943b970ba33cb7970317b82b8427a843a08
+Local values,LetMemo,Blood release,letprobe,LetMemo,b,12,27.795,27.446,27.988,27.712,6.795,invariant,533,437,3,53c1abdbee5c15420aac98b4241b1943b970ba33cb7970317b82b8427a843a08
+Local values,LetConst,Rust release,letprobe,LetConst,r,12,4.062,4.004,4.33,3.999,14.021,invariant,533,437,3,53c1abdbee5c15420aac98b4241b1943b970ba33cb7970317b82b8427a843a08
+Local values,LetConst,Blood release,letprobe,LetConst,b,12,23.962,23.784,24.083,23.886,6.779,invariant,533,437,3,53c1abdbee5c15420aac98b4241b1943b970ba33cb7970317b82b8427a843a08
+Local values,LetFilter,Rust release,letprobe,LetFilter,r,12,3.348,3.323,3.455,3.28,14.055,invariant,533,437,3,53c1abdbee5c15420aac98b4241b1943b970ba33cb7970317b82b8427a843a08
+Local values,LetFilter,Blood release,letprobe,LetFilter,b,12,21.759,21.57,22.036,21.691,7.004,invariant,533,437,3,53c1abdbee5c15420aac98b4241b1943b970ba33cb7970317b82b8427a843a08
+Equivalent tuple syntax,MCbtree,Rust release,btree-probe,MCbtree,r,1,672.145,672.145,672.145,671.741,37.754,ok,2820091,374727,38,36f076c521bf6c174b6f1c850acf21a0c326f946987c5342c2c7ebee5c02056f
+Equivalent tuple syntax,MCbtree,Blood release,btree-probe,MCbtree,b,1,39668.899,39668.899,39668.899,39660.061,92.895,ok,2820091,374727,38,36f076c521bf6c174b6f1c850acf21a0c326f946987c5342c2c7ebee5c02056f
+Lifetime test,GameOfLife,"Blood, one sc closure per board",schol,game4,sh,2,41426.802,41339.22,41514.384,41418.694,115.74,ok,131072,65536,1,fe9bec3b3bbb9c390a2c94fc4a57df508acd58e91248cc486b42d6285cc1a5f6
+Compiler control,Refines 7,"Blood, opt 3 full LTO",confirm,f7,o,1,63962.167,63962.167,63962.167,63949.389,326.258,ok,4615557,172286,21,870d1ba6b734b1b71b2ec94272c99bf89d42b494b747289cb2d032f43f642efd

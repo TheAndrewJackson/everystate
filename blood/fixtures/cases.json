@@ -17,5 +17,8 @@
   ["Issue101", "test/regress/Issue101", "blood/fixtures/Issue101", 0, 73, 20, 5],
   ["Swap", "blood/fixtures/Swap", "blood/fixtures/Swap", 0, 8, 6, 4, ["Pair"]],
   ["Override", "blood/fixtures/Override", "blood/fixtures/Override", 12, 3, 3, 3, ["Issue268Lib"]],
+  ["OverrideDirect", "blood/fixtures/Override", "blood/fixtures/OverrideDirect", 12, 2, 2, 2, ["Issue268Lib"]],
+  ["Labels", "test/regress/Labels", "test/regress/Labels", 0, 6, 5, 5, ["LabelsBase"]],
+  ["Issue52", "test/regress/Issue52", "test/regress/Issue52", 0, 4, 4, 4],
   ["Grid", "blood/fixtures/Grid", "blood/fixtures/Grid", 0, 26461, 9261, 61]
 ]

@@ -1,0 +1,197 @@
+namespace engine
+
+priv fn override_fault(method: str, reason: str) -> Problem {
+    evaluation("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.overrides.$method,\nbut it produced the following error:\n$reason")
+}
+
+priv fn formatted_arg(method: str, text: str, args: Vec<str>) -> str fails { Problem } {
+    let specs = conversions(text) catch { e => fail override_fault(method, e.message) }
+    format_strings(text, specs, args)?
+}
+
+priv fn sequence_arg(pool: Pool, name: str, id: u64) fails { Problem } {
+    if value_at(pool, id).kind != .Tuple { fail evaluation("The argument of $name should be a sequence, but instead it is:\n${render(pool, id)}") }
+}
+
+priv fn csv_lines(path: str) -> Vec<str> needs { Host } fails { Problem } {
+    let .Some(bytes) = Host.load_file(path) else { return [] }
+    let text = std.text.from_utf8(bytes) catch { _ => fail evaluation("Invalid UTF-8 in $path") }
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+priv fn csv_records(mut pool: Pool, id: u64) -> u64 needs { Host } fails { Problem } {
+    let lines = csv_lines(path_arg(pool, "CSVRecords", id)?)?
+    integer(lines.len().to_i64())?
+}
+
+priv fn csv_read(mut pool: Pool, args: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    sequence_arg(pool, "CSVRead", args[0])?
+    let names: Vec<str> = []
+    for id in contents(value_at(pool, args[0])) {
+        if value_at(pool, id).kind != .Text { fail evaluation("Column name ${names.len() + 1} of CSVRead should be a string, but instead it is:\n${render(pool, id)}") }
+        names.push(raw_text(pool, id))
+    }
+    let delim = path_arg(pool, "CSVRead", args[1])?
+    let path = path_arg(pool, "CSVRead", args[2])?
+    let lines = csv_lines(path)?
+    let rows: Vec<u64> = []
+    for i in 0..lines.len() {
+        let cells = lines[i].split(delim)
+        let end = cells.len()
+        while end > 1 && cells[end - 1].is_empty() { end -= 1 }
+        let fields: Vec<str> = []
+        let values: Vec<u64> = []
+        for j in 0..end {
+            let cell = string_id(mut pool, cells[j])
+            if j < names.len() { fields.push(names[j].clone()); values.push(cell) }
+        }
+        rows.push(record_fields(mut pool, fields, move values)?)
+    }
+    tuple(mut pool, move rows)
+}
+
+priv fn csv_write(pool: Pool, name: str, args: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let path = path_arg(pool, name, args[args.len() - 1])?
+    let values: Vec<str> = []
+    let text = ""
+    let method = ""
+    if name == "CSVWriteRecord" {
+        method = "CSV.writeRecord(tlc2.value.impl.Value,tlc2.value.impl.StringValue,tlc2.value.impl.BoolValue,tlc2.value.impl.StringValue) throws java.io.IOException"
+        let record = value_at(pool, args[0])
+        if record.kind != .Function { fail evaluation("The argument of $name should be a record, but instead it is:\n${render(pool, args[0])}") }
+        let delim = path_arg(pool, name, args[1])?
+        if args[2] != 1 && args[2] != 2 { fail evaluation("The third argument of $name should be a boolean, but instead it is:\n${render(pool, args[2])}") }
+        if args[2] == 2 {
+            let keys: Vec<str> = []
+            for key in record.keys { keys.push(path_arg(pool, name, key)?) }
+            text.push(std.text.join(keys, delim))
+            text.push("\n")
+        }
+        for id in contents(record) { values.push(render(pool, id)) }
+        text.push(std.text.join(values, delim))
+    } else {
+        method = "CSV.write(tlc2.value.impl.StringValue,tlc2.value.impl.Value,tlc2.value.impl.StringValue) throws java.io.IOException"
+        let format = path_arg(pool, name, args[0])?
+        sequence_arg(pool, name, args[1])?
+        for id in contents(value_at(pool, args[1])) { values.push(render(pool, id)) }
+        text = formatted_arg(method, format, values)?
+    }
+    Host.write_text(path, "$text\n", false) catch {
+        e => fail override_fault(method, if e.message.ends_with("(No such file or directory)") { path.clone() } else { e.message.clone() })
+    }
+    2
+}
+
+priv fn command_strings(pool: Pool, name: str, tuple_id: u64) -> Vec<str> fails { Problem } {
+    sequence_arg(pool, name, tuple_id)?
+    let items: Vec<str> = []
+    for id in contents(value_at(pool, tuple_id)) {
+        if value_at(pool, id).kind != .Text { fail evaluation("The argument of IOExec should be a sequence, but instead it is:\n${render(pool, id)}") }
+        items.push(raw_text(pool, id))
+    }
+    items
+}
+
+priv fn run_command(mut pool: Pool, name: str, args: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let env: Vec<(str, str)> = []
+    let with_env = name.starts_with("IOEnv")
+    if with_env {
+        let record = value_at(pool, args[0])
+        if record.kind != .Function { fail evaluation("The argument of $name should be a record, but instead it is:\n${render(pool, args[0])}") }
+        for i in 0..record.keys.len() {
+            let id = item_at(record, i)
+            let value = if value_at(pool, id).kind == .Text { raw_text(pool, id) } else { render(pool, id) }
+            env.push((path_arg(pool, name, record.keys[i])?, value))
+        }
+    }
+    let i = if with_env { 1u64 } else { 0u64 }
+    let command = command_strings(pool, name, args[i])?
+    if name.ends_with("Template") {
+        let params = command_strings(pool, name, args[i + 1])?
+        let op = if with_env { "ioEnvExecTemplate" } else { "ioExecTemplate" }
+        let types = std.text.join(Vec.filled<str>(args.len(), "tlc2.value.impl.Value"), ",")
+        let method = "IOUtils.$op($types) throws java.io.IOException,java.lang.InterruptedException"
+        for j in 0..command.len() {
+            let formatted = formatted_arg(method, command[j], params)?
+            command[j] = move formatted
+        }
+    }
+    let (code, stdout, stderr) = Host.execute(command, env)?
+    io_result(mut pool, code, stdout, stderr)?
+}
+
+priv fn io_result(mut pool: Pool, code: i64, stdout: str, stderr: str) -> u64 fails { Problem } {
+    let status = integer(code)?
+    let output = string_id(mut pool, stdout)
+    let error = string_id(mut pool, stderr)
+    record_fields(mut pool, ["exitValue", "stdout", "stderr"], [status, output, error])?
+}
+
+priv fn option_field(pool: Pool, record: u64, key: str) -> u64 {
+    let v = value_at(pool, record)
+    if v.kind != .Function { return 0 }
+    for i in 0..v.keys.len() {
+        if raw_text(pool, v.keys[i]) == key { return item_at(v, i) }
+    }
+    0
+}
+
+priv fn write_payload(path: str, text: str, flags: Vec<str>) needs { Host } fails { Problem } {
+    for flag in flags {
+        match flag {
+            "READ" | "WRITE" | "APPEND" | "TRUNCATE_EXISTING" | "CREATE" | "CREATE_NEW" | "DELETE_ON_CLOSE" | "SPARSE" | "SYNC" | "DSYNC" => {}
+            _ => fail evaluation("java.lang.IllegalArgumentException: No enum constant java.nio.file.StandardOpenOption.$flag")
+        }
+    }
+    let exclusive = flags.contains("CREATE_NEW")
+    if !flags.is_empty() && !exclusive && !flags.contains("CREATE") && Host.load_file(path).is_none() {
+        fail evaluation("java.nio.file.NoSuchFileException: $path")
+    }
+    if exclusive || flags.contains("APPEND") {
+        Host.write_text(path, text, exclusive)?
+    } else {
+        let bytes: Vec<u8> = []
+        bytes.push_str(text)
+        Host.save_file(path, bytes, false)?
+    }
+}
+
+priv fn text_io(mut pool: Pool, name: str, args: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let opts = args[args.len() - 1]
+    let writing = name == "Serialize"
+    if raw_text(pool, option_field(pool, opts, "format")) != "TXT" {
+        let more = if writing { ", openOptions |-> ..." } else { "" }
+        fail evaluation("$name: only [format |-> \"TXT\", charset |-> ...$more] is supported.")
+    }
+    let id = args[args.len() - 2]
+    let path = raw_text(pool, id)
+    let valid = value_at(pool, id).kind == .Text && value_at(pool, option_field(pool, opts, "charset")).kind == .Text
+    if !writing {
+        if !valid { return io_result(mut pool, 1, "", "Deserialize error invalid parameters: file and charset must be strings")? }
+        let .Some(bytes) = Host.load_file(path) else {
+            return io_result(mut pool, 1, "", "Deserialize error reading from the file: java.nio.file.NoSuchFileException: $path")?
+        }
+        return io_result(mut pool, 0, std.sys.decode_utf8_lossy(bytes), "")?
+    }
+    let options = option_field(pool, opts, "openOptions")
+    let flags = (try command_strings(pool, name, options)).ok()
+    if !valid || value_at(pool, args[0]).kind != .Text || flags.is_none() {
+        return io_result(mut pool, 1, "", "Serialize error invalid parameters: payload and file must be strings, charset a string and openOptions a sequence of strings")?
+    }
+    let text = raw_text(pool, args[0])
+    serialize_text(mut pool, path, text, flags ?? [])?
+}
+
+priv fn serialize_text(mut pool: Pool, path: str, text: str, flags: Vec<str>) -> u64 needs { Host } fails { Problem } {
+    write_payload(path, text, flags) catch {
+        e => {
+            let why = if e.message.ends_with("(No such file or directory)") { "java.nio.file.NoSuchFileException: $path" }
+                else if e.message.ends_with("(File exists)") { "java.nio.file.FileAlreadyExistsException: $path" }
+                else { e.message.clone() }
+            return io_result(mut pool, 1, "", "Serialize error writing to the file: $why")?
+        }
+    }
+    io_result(mut pool, 0, "Finish writing to the file with success!", "")?
+}

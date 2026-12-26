@@ -1,0 +1,102 @@
+namespace engine
+
+priv struct EventClock {
+    event: u64
+    time: i64
+    hosts: Vec<u64>
+    times: Vec<i64>
+}
+
+// Each host's events have a total order. A head is ready when every
+// other host has delivered the prefix named in that head's clock.
+priv fn causal_order(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    if n.args.len() != 4 { fail evaluation("CausalOrder expects four arguments") }
+    let log = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+    if value_at(pool, log).kind != .Tuple { fail evaluation("CausalOrder expects a sequence") }
+    let events = contents(value_at(pool, log))
+    let clock = operator(m, frame, n.args[1], frame.locals.len())?
+    let host = operator(m, frame, n.args[2], frame.locals.len())?
+    let keys = operator(m, frame, n.args[3], frame.locals.len())?
+    let ids: Map<u64, u64> = Map.new()
+    let groups: Vec<Vec<EventClock>> = []
+    for event in events {
+        let node = eval(m, mut pool, host.body, cur, nxt, invoke(m, frame, host, [event], true)?)?
+        let vector = eval(m, mut pool, clock.body, cur, nxt, invoke(m, frame, clock, [event], true)?)?
+        let time_id = apply_value(m, mut pool, vector, node)?
+        let time = number(time_id)?
+        let set = eval(m, mut pool, keys.body, cur, nxt, invoke(m, frame, keys, [vector], true)?)?
+        let hosts = elements(mut pool, set)?
+        let times: Vec<i64> = []
+        for other in hosts {
+            let value = apply_value(m, mut pool, vector, other)?
+            times.push(number(value)?)
+        }
+        let index = ids.lookup(node) ?? groups.len()
+        if index == groups.len() { ids.insert(node, index); groups.push([]) }
+        groups[index].push(EventClock { event, time, hosts, times })
+    }
+    for group in mut groups { group.sort_by { a, b => a.time.cmp(b.time) } }
+    let heads = Vec.filled(groups.len(), 0u64)
+    let sorted: Vec<u64> = []
+    while sorted.len() < events.len() {
+        let before = sorted.len()
+        for i in 0..groups.len() {
+            if heads[i] == groups[i].len() { continue }
+            let head = groups[i][heads[i]]
+            let ready = true
+            for k in 0..head.hosts.len() {
+                let count = head.times[k]
+                if count <= 0 { continue }
+                let other = head.hosts[k]
+                let .Some(j) = ids.lookup(other) else {
+                    fail evaluation("CausalOrder: the log has no events of node ${render(pool, other)}, but a vector clock refers to its event $count.")
+                }
+                if i == j { continue }
+                if count.to_u64() > groups[j].len() {
+                    fail evaluation("CausalOrder: the log lacks event $count of node ${render(pool, other)} (vector clocks must be continuous).")
+                }
+                if count.to_u64() > heads[j] { ready = false }
+            }
+            if ready { heads[i] += 1; sorted.push(head.event) }
+        }
+        if sorted.len() == before { break }
+    }
+    tuple(mut pool, move sorted)
+}
+
+// A later event is concurrent with or follows an earlier one iff some
+// component has advanced. Missing keys count as zero. Demand the later
+// clock first, as in the DOMAIN union in the definition.
+priv fn clock_advanced(mut pool: Pool, later: u64, earlier: u64) -> bool fails { Problem } {
+    let keys = domain(mut pool, later)?
+    let previous = domain(mut pool, earlier)?
+    if !keys.is_empty() && !previous.is_empty() { comparable(pool, keys[0], previous[0])? }
+    for key in previous { if !keys.contains(key) { keys.push(key) } }
+    let zero = integer(0)?
+    for key in keys {
+        let a = if probe_position(pool, earlier, key) is .Some(index) { item_at(value_at(pool, earlier), index) } else { zero }
+        let b = if probe_position(pool, later, key) is .Some(index) { item_at(value_at(pool, later), index) } else { zero }
+        if value_at(pool, a).kind != .Int || value_at(pool, b).kind != .Int { let _ = binary(mut pool, "<=", a, b)? }
+        if int_value(a) < int_value(b) { return true }
+    }
+    false
+}
+
+priv fn causal_predicate(m: Model, mut pool: Pool, n: Node, op: Operator, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let log = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+    if value_at(pool, log).kind != .Tuple { fail seq_error(pool, "Len", log, "first ", "sequence") }
+    let events = contents(value_at(pool, log))
+    let clocks = Vec.filled<u64>(events.len(), 0)
+    for i in 0..events.len() {
+        for j in 0..i {
+            for k in [i, j] {
+                if clocks[k] != 0 { continue }
+                let inner = invoke(m, frame, op, [events[k]], true)?
+                inner.depth += 1
+                clocks[k] = eval(m, mut pool, op.body, cur, nxt, inner)?
+            }
+            if !clock_advanced(mut pool, clocks[i], clocks[j])? { return 1 }
+        }
+    }
+    2
+}

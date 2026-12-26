@@ -1,0 +1,111 @@
+namespace engine
+
+// The reference translator copies a labelled statement's list of operations,
+// but edits the lists inside if and either in place. The checksum sees those
+// edits. The -writeAST output still describes the original program.
+priv fn pc_update(start: Token, target: str) -> Instruction {
+    let value = keyword_at(start, std.json.encode(target))
+    let update = Update { name: "pc", expression: [value], subscript: [] }
+    Instruction { kind: "assignment", start: start.clone(), updates: [update] }
+}
+
+priv fn frame_update(name: str, source: str) -> Update {
+    let tokens = tokenize(source, true) ?? []
+    if !tokens.is_empty() { let _ = tokens.pop() ?? Token { line: 0, col: 0, text: "" } }
+    Update { name: name.clone(), subscript: [], expression: tokens }
+}
+
+priv fn expand_transfer(a: Algorithm, op: Instruction, next: str) -> Vec<Instruction> {
+    let out: Vec<Instruction> = []
+    if op.kind == "return" {
+        let ctx = a.procedures[procedure_index(a, op.caller)]
+        let fields: Vec<str> = ["pc"]
+        for name in procedure_names(ctx) { fields.push(name.clone()) }
+        for name in fields {
+            let update = frame_update(name, "Head(stack).$name")
+            out.push(Instruction { kind: "assignment", start: op.start.clone(), updates: [update] })
+        }
+        let stack = frame_update("stack", "Tail(stack)")
+        out.push(Instruction { kind: "assignment", start: op.start.clone(), updates: [stack] })
+        return out
+    }
+    let proc = a.procedures[procedure_index(a, op.variable)]
+    let updates: Vec<Update> = []
+    if !op.tail_call || op.caller != op.variable {
+        let dest = if op.after.is_empty() { "$next" } else { op.after.clone() }
+        let pc = if op.tail_call { "Head(stack).pc" } else { std.json.encode(dest) }
+        let stack = if op.tail_call { "Tail(stack)" } else { "stack" }
+        let frame = "<< [ procedure |-> \"${op.variable}\",\npc |-> $pc"
+        for name in procedure_names(proc) { frame.push(",\n$name |-> $name") }
+        frame.push(" ] >>\n\\o $stack")
+        updates.push(frame_update("stack", frame))
+        if op.tail_call {
+            for v in a.procedures[procedure_index(a, op.caller)].variables {
+                let name = v.start.text
+                updates.push(frame_update(name, "Head(stack).$name"))
+            }
+        }
+    }
+    for i in 0..proc.params.len() {
+        updates.push(Update { name: proc.params[i].text.clone(), expression: op.arguments[i].clone(), subscript: [] })
+    }
+    updates.sort_by { x, y => std.text.cmp(x.name, y.name) }
+    out.push(Instruction { kind: "assignment", start: op.start.clone(), updates })
+    for v in proc.variables {
+        let update = Update { name: v.start.text.clone(), expression: v.expression.clone(), subscript: [] }
+        out.push(Instruction { kind: "assignment", start: op.start.clone(), updates: [update] })
+    }
+    out.push(pc_update(op.start, proc.blocks[0].label))
+    out
+}
+
+priv fn record_branches(mut a: Algorithm, op: Instruction, next: str) {
+    let labelled = op.labelled_branch
+    for id in op.branches {
+        let target = if a.parts[id].is_empty() { "$next" } else { a.parts[id][0].label.clone() }
+        let count = a.nested[id].len()
+        if count == 0 {
+            if !labelled && op.transfer && op.kind == "if" { a.nested[id].push(pc_update(op.start, target)) }
+            continue
+        }
+        let last = a.nested[id][count - 1].clone()
+        if last.kind == "goto" && op.kind != "while" {
+            a.nested[id][count - 1] = pc_update(last.start, last.expression[0].text)
+        } else if op.kind != "while" && (last.kind == "return" || last.kind == "call") {
+            let expanded = expand_transfer(a, last, target)
+            let .Some(_) = (try a.nested[id].pop()).ok() else { continue }
+            for part in move expanded { a.nested[id].push(move part) }
+        } else if !last.branches.is_empty() {
+            record_branches(mut a, last, target)
+            if op.kind != "while" && (last.kind == "if" || last.kind == "either") {
+                for branch in last.branches {
+                    if last.labelled_branch && a.nested[branch].is_empty() {
+                        let destination = if a.parts[branch].is_empty() { "$target" } else { a.parts[branch][0].label.clone() }
+                        a.nested[branch].push(pc_update(last.start, destination))
+                    }
+                    a.parts[branch].clear()
+                }
+                a.nested[id][count - 1].labelled_branch = false
+            }
+        }
+        if op.transfer && op.kind != "while" && op.kind != "with" && !last.transfer {
+            a.nested[id].push(pc_update(last.start, target))
+        }
+    }
+}
+
+priv fn translated_record(move a: Algorithm) -> str {
+    let flat: Vec<Block> = []
+    collect_actions(a, a.blocks, "Done", mut flat)
+    for proc in a.procedures { collect_actions(a, proc.blocks, "Error", mut flat) }
+    for proc in a.processes { collect_actions(a, proc.blocks, "Done", mut flat) }
+    for block in flat {
+        let ops = block.statements
+        if ops.is_empty() { continue }
+        if ops[0].kind == "while" { record_branches(mut a, ops[0], block.label) }
+        let last = ops[ops.len() - 1]
+        if last.kind != "while" { record_branches(mut a, last, block.to) }
+    }
+    a.translated = true
+    algorithm_record(a)
+}

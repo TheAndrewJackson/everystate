@@ -1,0 +1,184 @@
+namespace engine
+
+// Compile the part of a choice that is independent of the source row.
+// The remaining goals keep the frame at the call site. In particular a
+// prime on an argument must read the current branch's partial successor.
+priv fn branch_program(m: Model, name: str) -> Vec<Branch> fails { Problem } {
+    let branches = start(m, name)?
+    let pc: u64 = 0
+    while pc < branches.len() && branches.len() <= 1024 {
+        let b = branches[pc].clone()
+        let .Some(g) = (try b.todo.pop()).ok() else { return [] }
+        let n = m.nodes[g.id]
+        if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) && !d.instance && !d.params.is_empty() {
+            let nested = call(g.frame, d, n.args)?
+            let dynamic = n.args.any { arg => depends_on_state(m, arg) }
+            b.candidate.action = n.name.clone()
+            b.candidate.callsite = g.id + 1
+            if dynamic { b.candidate.part = .Some(g.id) }
+            else { b.candidate.args = n.args.clone() }
+            push_goal(mut b, d.body, nested, !dynamic)
+        } else if n.op == "/\\" {
+            if g.named && !n.location.is_empty() { b.candidate.part = .Some(g.id) }
+            let j = n.args.len()
+            while j > 0 { j -= 1; push_goal(mut b, n.args[j], g.frame, false) }
+        } else if n.op == "\\/" && branches.len() == 1 {
+            if g.named && !n.location.is_empty() { b.candidate.part = .Some(g.id) }
+            branches.clear()
+            let j = n.args.len()
+            while j > 0 {
+                j -= 1
+                let other = b.clone()
+                push_goal(mut other, n.args[j], g.frame, g.named)
+                branches.push(move other)
+            }
+            if branches.len() <= 1 { return branches }
+            continue
+        } else {
+            pc += 1
+            continue
+        }
+        branches[pc] = move b
+        pc += 1
+    }
+    branches
+}
+
+@derive(Copy)
+priv struct Cell {
+    variable: u64
+    key: u64
+    value: u64
+}
+
+// Keep one extra read to tell learn_point that the observation was
+// incomplete. A single scan can otherwise retain millions of entries.
+priv fn note_cell(mut memo: GuardMemo, cell: Cell) {
+    if memo.cells.len() <= 1024 { memo.cells.push(cell) }
+}
+
+priv struct GuardMemo {
+    active: bool = false
+    enabled: bool = false
+    plans: Set<u64> = Set.new()
+    cells: Vec<Cell> = []
+    index: Map<Vec<u8>, u64> = Map.new()
+    points: Vec<Point> = []
+    stored: u64 = 0
+    hits: u64 = 0
+    skipped: u64 = 0
+}
+
+// A compiled step may still interpret expressions such as recursive
+// operators. Track the cells read by those expressions the same way as
+// a function body or a guard in the action interpreter.
+priv fn plan_guard(m: Model, mut memo: GuardMemo, id: u64) {
+    // LET expressions already share answers across all references.
+    if memo.plans.contains(id) || m.nodes[id].op == "local" { return }
+    let deps = Dependencies {}
+    if dependencies(m, id, mut deps, 0) && !deps.slots.is_empty() && deps.selects {
+        let _ = memo.plans.insert(id)
+        memo.enabled = true
+    }
+}
+
+// Only plan expensive pure guards. Reject primes and operators that
+// could observe the current trace, the clock, or a partially filled row.
+priv fn plan_guards(m: Model, mut memo: GuardMemo, root: u64) {
+    let todo: Vec<u64> = [root]
+    let done: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let id = todo.pop() ?? root
+        if !done.insert(id) { continue }
+        let n = m.nodes[id]
+        if n.op == "/\\" || n.op == "\\/" || n.op == "\\E" {
+            for arg in n.args { todo.push(arg) }
+            continue
+        }
+        if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
+            todo.push(d.body)
+            continue
+        }
+        plan_guard(m, mut memo, id)
+    }
+}
+
+priv fn guard_point(mut pool: Pool, id: u64, frame: Frame) -> u64 {
+    if frame.primed { return 0 }
+    let key = row_bytes([id, frame.depth])
+    for binding in frame.locals {
+        let .Strict { value } = binding.source else { return 0 }
+        if value == 0 || value_at(pool, value).delayed { return 0 }
+        key.push_u64_le(value)
+        key.push_u64_le(binding.name)
+    }
+    let at = pool.guards.index.lookup(key) ?? pool.guards.points.len()
+    if at == pool.guards.points.len() {
+        if at >= 4096 { return 0 }
+        pool.guards.index.insert(move key, at)
+        pool.guards.points.push(Point {})
+        pool.retained = next_id(pool)
+    }
+    at + 1
+}
+
+priv fn guard_value(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, row: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let point = guard_point(mut pool, id, frame)
+    if point != 0 && !pool.guards.points[point - 1].disabled && !pool.lazy && !pool.observing && pool.runtime.enabled_depth == 0 {
+        return evaluate_point(m, mut pool, point - 1, id, cur, row, frame)?
+    }
+    eval(m, mut pool, id, cur, row, frame)?
+}
+
+priv fn evaluate_point(m: Model, mut pool: Pool, at: u64, id: u64, cur: Vec<u64>, row: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let point = std.mem.replace(mut pool.guards.points[at], Point {})
+    let known = lookup_point(pool, cur, mut point)
+    if known != 0 {
+        pool.guards.hits += 1
+        point.hits += 1
+        pool.guards.points[at] = move point
+        if pool.audit { audit_value(m, mut pool, id, cur, row, frame, known) }
+        return known
+    }
+    let result = try track_value(m, mut pool, id, cur, row, frame, mut point, true)
+    pool.guards.points[at] = move point
+    match move result { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn execution_stats(m: Model, cfg: Config, s: Search) -> str {
+    let out = ""
+    let planned = !s.programs.is_empty() || !s.choices.is_empty()
+    if s.options.debug_plan && planned {
+        let path = if !s.programs.is_empty() { "bytecode" } else { "branch plan" }
+        out.push("action ${cfg.next}: runs on $path\n")
+    }
+    if !s.options.statistics { return out }
+    for i in 0..s.projections.len() {
+        let plan = s.projections[i]
+        if plan.enabled { out.push("action projection ${cfg.steps[i].name}: ${plan.rows.len()} rows, ${plan.pairs.len()} pairs, ${plan.hits} hits\n") }
+    }
+    if !s.programs.is_empty() { out.push("${s.programs.len()} action programs, ${s.changes.hits} of ${s.changes.uses} transformations reused\n") }
+    if !s.pool.locals.plans.is_empty() { out.push("local expressions: ${s.pool.locals.hits} hits and ${s.pool.locals.misses} evaluations\n") }
+    if s.pool.scope.recycled != 0 { out.push("lazy functions: ${s.pool.scope.recycled} released, ${s.pool.closures.len()} retained\n") }
+    if !s.pool.tables.plans.is_empty() { out.push("function cells: ${s.pool.tables.hits} hits and ${s.pool.tables.misses} evaluations\n") }
+    out.push(plan_stats(m, s.pool.predicates, s.pool.fallback))
+    let actions = if planned { 1u64 } else { 0u64 }
+    let invariants: u64 = 0
+    for name in cfg.invariants {
+        if (try definition(m, name)) is .Ok(id) && s.pool.predicates.index.contains(id) { invariants += 1 }
+    }
+    let retries: u64 = 0
+    let stored = s.pool.guards.stored
+    let hits = s.pool.guards.hits
+    for p in s.programs {
+        retries += p.retries
+        stored += p.stored
+        hits += p.hits
+    }
+    let runs = s.result.plan_runs
+    for part in s.pool.predicates.parts { runs += part.misses }
+    let tree = if planned { 0u64 } else { s.result.expanded }
+    out.push("$actions of 1 actions and $invariants of ${cfg.invariants.len()} invariants compiled; evaluations: $runs compiled, $tree by the tree-walker (not compiled), $retries redone by the tree-walker after a failed attempt\n")
+    out.push("step cache: $hits hits and $stored stored, ${s.pool.guards.skipped} evaluations not cacheable\n")
+    out
+}

@@ -1,71 +1,166 @@
 namespace engine
 
-// Resolve all names before the search, including in branches a check never takes.
-priv fn resolve(m: Model, id: u64, mut locals: Vec<str>, mut resolved: Set<Vec<u8>>, depth: u64) fails { Problem } {
+priv struct Formal {
+    name: str
+    arity: u64 = 0
+}
+
+priv fn local_arity(locals: Vec<Formal>, name: str) -> Option<u64> {
+    let i = locals.len()
+    while i > 0 {
+        i -= 1
+        if locals[i].name == name { return .Some(locals[i].arity) }
+    }
+    .None
+}
+
+priv fn declare(_m: Model, mut locals: Vec<Formal>, name: str, arity: u64) fails { Problem } {
+    let index = locals.len()
+    while index > 0 {
+        index -= 1
+        if locals[index].name.is_empty() { break }
+        if locals[index].name == name { fail Problem { message: "Name $name already in scope" } }
+    }
+    locals.push(Formal { name: name.clone(), arity })
+}
+
+priv fn operator_arity(m: Model, locals: Vec<Formal>, name: str) -> u64 fails { Problem } {
+    if local_arity(locals, name) is .Some(count) { return count }
+    if m.vars.contains(name) { return 0 }
+    if m.defs.get_view(name) is .Some(d) { return d.params.len() }
+    if m.arities.lookup(name) is .Some(count) { return count }
+    match name {
+        "_Counts" | "_PrintCounts" => 0
+        "_CheckName" => 1
+        "_Track" | "RandomSubset" => 2
+        "RandomSetOfSubsets" | "RandomSubsetSet" | "TestRandomSetOfSubsets" => 3
+        "RandomElement" | "ToString" | "TLCEval" | "Max" | "Min" | "SumSet" | "ProductSet" => 1
+        "Not" | "TLCNoOp" | "PickSuccessor" | "TLCFP" => 1
+        "BoundedSeq" | "SeqOf" | "IsPrefix" | "IsProperPrefix" | "IsStrictPrefix" | "SortSeq" | "TLCCache" | "TLCGetOrDefault" => 2
+        "|" | "&" | "zeroPadN" | "^^" | "RemoveAt" | "Or" | "And" | "Xor" | "shiftR" => 2
+        "SubSeqs" | "AllSubSeqs" | "Suffixes" | "Prefixes" | "SetToSeq" | "SetToSeqs" | "ToSet" => 1
+        "IsSuffix" | "IsStrictSuffix" | "IndexFirstSubSeq" | "Contains" | "Cons" | "Snoc" | "RemoveFirst" | "RemoveFirstMatch" | "SelectInSeq" | "SelectLastInSeq" | "MapThenSumSet" => 2
+        "TLCGetAndSet" | "SelectInSubSeq" | "SelectLastInSubSeq" | "ReplaceSubSeqAt" => 4
+        "ReplaceAllSubSeqs" | "ReplaceFirstSubSeq" => 3
+        "FoldSet" | "ReduceSet" | "FoldSeq" | "FoldLeft" | "FoldRight" | "FoldLeftDomain" | "FoldRightDomain" => 3
+        "AssertEq" | "kSubset" | "AssertError" | "Quantify" | "ChooseUnique" => 2
+        "JavaTime" | "IOEnv" | "Trace" | "CounterExample" | "EmptyBag" => 0
+        "TLCModelValue" | "Range" | "atoi" | "LongestCommonPrefix" | "ToTrace" | "Front" | "Last" | "Reverse" | "ToJson" | "ToJsonArray" | "ToJsonObject" |
+        "JsonDeserialize" | "ndJsonDeserialize" | "ToCBOR" | "FromCBOR" | "CBORDeserialize" => 1
+        "JsonSerialize" | "ndJsonSerialize" | "CBORSerialize" => 2
+        "IsABag" | "BagToSet" | "SetToBag" | "BagUnion" | "SubBag" | "BagCardinality" => 1
+        "BagIn" | "BagOfAll" | "CopiesIn" => 2
+        "Any" | "Real" | "Infinity" | "BOOLEAN" | "Nat" | "Int" | "STRING" => 0
+        "Cardinality" | "IsFiniteSet" | "Len" | "Head" | "Tail" | "Permutations" | "Seq" | "TLCDefer" | "TLCGet" | "PrintT" => 1
+        "Append" | "Assert" | "SelectSeq" | "Print" | "TLCSet" => 2
+        "SubSeq" | "IOSerialize" => 3
+        "IOExec" => 1
+        "Serialize" | "IOEnvExecTemplate" => 3
+        "Deserialize" | "IOExecTemplate" | "IOEnvExec" | "IODeserialize" => 2
+        _ => fail Problem { semantic: true, message: "Unknown operator: `$name'." }
+    }
+}
+
+// Check a suspended argument at its use as an operator even if the callee
+// will never demand it. Arity zero means a value expression.
+priv fn reference_span(n: Node) -> str {
+    let parts = n.location.replace(",", "").split(" ")
+    if parts.len() != 12 || n.name.is_empty() { return n.location.clone() }
+    let col = std.num.parse_u64(parts[3]) ?? 0
+    "line ${parts[1]}, col $col to line ${parts[1]}, col ${col + n.name.len() - 1} of module ${parts[11]}"
+}
+
+priv fn resolve(m: Model, id: u64, mut locals: Vec<Formal>, mut resolved: Set<Vec<u8>>, depth: u64, expected: u64) fails { Problem } {
     if depth > 256 { fail Problem { message: "Expression nesting limit exceeded" } }
     let n = m.nodes[id]
+    if n.op == "negative" && m.loaded.contains("Naturals") && !m.loaded.contains("Integers") && !m.loaded.contains("Reals") {
+        let fields = n.location.replace(",", "").split(" ")
+        if fields.len() == 12 {
+            let start = "line ${fields[1]}, col ${fields[3]} to line ${fields[1]}, col ${fields[3]} of module ${fields[11]}"
+            fail Problem { semantic: true, message: "$start\n\nCould not find declaration or definition of symbol '-.'.\n\n\n${n.location}\n\nCouldn't resolve prefix operator symbol `-.'." }
+        }
+    }
     if n.op == "local" {
-        let key = row_bytes([n.args[0]])
-        for name in locals {
-            key.push_u64_le(name.len())
-            for i in 0..name.len() { key.push(name.byte(i)) }
+        let key = row_bytes([n.args[0], expected])
+        for param in locals {
+            key.push_u64_le(param.arity)
+            key.push_u64_le(param.name.len())
+            for i in 0..param.name.len() { key.push(param.name.byte(i)) }
         }
         if !resolved.insert(move key) { return }
     }
     if n.op == "ref" {
-        let name = n.name.clone()
-        let arity: u64 = if locals.contains(name) || m.vars.contains(name) {
-            0
-        } else if m.defs.get_view(name) is .Some(d) {
-            d.params.len()
-        } else if m.arities.lookup(name) is .Some(count) {
-            count
-        } else {
-            match name {
-                "BOOLEAN" | "Nat" | "Int" | "STRING" => 0
-                "Cardinality" | "IsFiniteSet" | "Len" | "Head" | "Tail" | "Permutations" | "Seq" => 1
-                "Append" | "Assert" => 2
-                "SubSeq" => 3
-                _ => fail Problem { message: "Unknown operator: $name" }
-            }
+        let arity = operator_arity(m, locals, n.name) catch {
+            e => { e.location = reference_span(n); fail e }
         }
-        if n.args.len() != arity { fail Problem { message: "Wrong number of arguments to $name" } }
-    }
+        if !n.imported && local_arity(locals, n.name).is_none() && m.defs.get_view(n.name) is .Some(d) &&
+            d.owner == m.module_name && !d.overridden && d.visible_at > id {
+            fail Problem { semantic: true, location: reference_span(n), message: "Unknown operator: `${n.name}'." }
+        }
+        if expected > 0 {
+            if !n.args.is_empty() || arity != expected { fail Problem { message: "Wrong operator argument ${n.name}" } }
+        } else if n.args.len() != arity {
+            let location = n.location.clone()
+            if !n.args.is_empty() {
+                let fields = location.split(" ")
+                if fields.len() >= 5 {
+                    let col = (std.num.parse_u64(fields[3]) ?? 0) + n.name.len()
+                    fields[3] = "$col"
+                    location = std.text.join(fields, " ")
+                }
+            }
+            fail Problem { semantic: true, message: "$location\n\nThe operator ${n.name} requires $arity arguments." }
+        }
+    } else if n.op == "lambda" {
+        if n.unpack.len() != expected { fail Problem { message: "Incorrect lambda arity" } }
+    } else if expected > 0 { fail Problem { message: "Expected an operator argument" } }
     for i in 0..n.args.len() {
         let bound = i == 1 && (n.op == "\\A" || n.op == "\\E" || n.op == "CHOOSE" || n.op == "filter" || n.op == "function" || n.op == "image")
         let old = locals.len()
-        if bound && !n.unpack.is_empty() {
-            for name in n.unpack {
-                if m.vars.contains(name) || m.defs.contains(name) || locals.contains(name) {
-                    fail Problem { message: "Name already in scope" }
-                }
-                locals.push(name.clone())
-            }
-        } else if bound || n.op == "unbounded" {
-            if m.vars.contains(n.name) || m.defs.contains(n.name) || locals.contains(n.name) {
-                fail Problem { message: "Name already in scope" }
-            }
-            locals.push(n.name.clone())
+        if bound && !n.recursive.is_empty() { declare(m, mut locals, n.recursive, 0)? }
+        if n.imported || n.op == "local" || n.op == "lambda" || n.op == "substitution" {
+            locals.push(Formal { name: "" })
         }
-        if n.op == "update" && i + 1 == n.args.len() { locals.push("@") }
-        resolve(m, n.args[i], mut locals, mut resolved, depth + 1)?
+        if n.op == "formal" { declare(m, mut locals, n.name, n.shadow)? }
+        else if n.op == "lambda" {
+            for j in 0..n.unpack.len() {
+                let name = n.unpack[j]
+                if m.vars.contains(name) || m.defs.contains(name) || n.unpack.slice(0, j).contains(name) {
+                    fail Problem { message: "Duplicate lambda argument $name" }
+                }
+                locals.push(Formal { name: name.clone() })
+            }
+        } else if bound && !n.unpack.is_empty() {
+            for name in n.unpack { declare(m, mut locals, name, 0)? }
+        } else if bound || n.op == "unbounded" { declare(m, mut locals, n.name, 0)? }
+        if n.op == "update" && i + 1 == n.args.len() { locals.push(Formal { name: "@" }) }
+        let need: u64 = 0
+        if n.op == "ref" {
+            if m.defs.get_view(n.name) is .Some(d) {
+                if i < d.signature.len() { need = d.signature[i] }
+            } else if (n.name == "SelectSeq" || n.name == "Quantify" || n.name == "ChooseUnique") && i == 1 { need = 1 }
+            else if (n.name == "RemoveFirstMatch" || n.name.starts_with("SelectIn") || n.name.starts_with("SelectLastIn")) && i + 1 == n.args.len() { need = 1 }
+            else if n.name == "MapThenSumSet" && i == 0 { need = 1 }
+            else if (n.name == "SortSeq" || n.name == "TLCGetAndSet") && i == 1 { need = 2 }
+            else if (n.name.starts_with("Fold") || n.name == "ReduceSet") && i == 0 { need = 2 }
+            else if n.name == "BagOfAll" && i == 0 { need = 1 }
+        } else if n.op == "invoke" && i == 0 { need = n.args.len() - 1 }
+        resolve(m, n.args[i], mut locals, mut resolved, depth + 1, need)?
         locals.truncate(old)
     }
 }
 
 priv fn validate(m: Model) fails { Problem } {
-    let locals: Vec<str> = []
+    let locals: Vec<Formal> = []
     let resolved: Set<Vec<u8>> = Set.new()
     for name in m.defs.keys_view() {
         let .Some(d) = m.defs.get_view(name) else { fail Problem { message: "Missing definition" } }
-        for param in d.params {
-            if locals.contains(param) || m.vars.contains(param) || m.defs.contains(param) {
-                fail Problem { message: "Duplicate parameter $param" }
-            }
-            locals.push(param.clone())
+        if d.checked { continue }
+        for i in 0..d.params.len() {
+            declare(m, mut locals, d.params[i].clone(), if i < d.signature.len() { d.signature[i] } else { 0u64 })?
         }
-        resolve(m, d.body, mut locals, mut resolved, 0)?
+        resolve(m, d.body, mut locals, mut resolved, 0, 0)?
         locals.clear()
     }
-    for id in m.assumptions { resolve(m, id, mut locals, mut resolved, 0)? }
+
 }

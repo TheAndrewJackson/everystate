@@ -1,0 +1,297 @@
+namespace engine
+
+// A hit must imply the same answer, including for action predicates.
+// Read both rows for each variable reachable through a primed expression.
+// Unknown calls and observable effects disqualify the whole conjunct.
+priv struct PredicatePart {
+    label: str
+    body: u64
+    action: bool
+    cache: bool
+    compiled: Vec<Program> = []
+    direct: Vec<u64> = []
+    reads: Vec<u64> = []
+    memo: Map<Vec<u8>, bool> = Map.new()
+    hits: u64 = 0
+    misses: u64 = 0
+    rejected: u64 = 0
+    establish: bool = false
+    established: Vec<u64> = []
+}
+
+priv struct Predicates {
+    cache: bool = true
+    index: Map<u64, Vec<u64>> = Map.new()
+    parts: Vec<PredicatePart> = []
+    initial: Map<u64, Option<u64>> = Map.new()
+}
+
+priv fn plan_predicate(m: Model, pool: Pool, mut plans: Predicates, label: str, body: u64, action: bool, known: Set<str>) {
+    if plans.index.contains(body) { return }
+    let n = m.nodes[body]
+    let outer: Vec<u64> = if n.op == "/\\" { n.args.clone() } else { [body] }
+    let parts: Vec<u64> = []
+    for id in outer {
+        let ref = m.nodes[id]
+        if !action && ref.op == "ref" && ref.args.is_empty() && !known.contains(ref.name) &&
+            m.defs.get_view(ref.name) is .Some(d) && d.params.is_empty() && m.nodes[d.body].op == "/\\" {
+            parts.append_copy(m.nodes[d.body].args)
+        } else { parts.push(id) }
+    }
+    let ids: Vec<u64> = []
+    let start = plans.parts.len()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let child = m.nodes[part]
+        let deps = Dependencies { action, recursive: true, environment: pool.runtime.environment.is_some() }
+        if !dependencies(m, part, mut deps, 0) || !deps.free.is_empty() {
+            plans.parts.truncate(start)
+            return
+        }
+        let reads = move deps.slots
+        if child.op == "ref" && child.args.is_empty() && known.contains(child.name) { continue }
+        let name = if parts.len() > 1 { "$label, conjunct ${i + 1}" } else { label.clone() }
+        ids.push(plans.parts.len())
+        let cache = plans.cache && !(label.starts_with("invariant ") && reads.len() == m.vars.len())
+        plans.parts.push(PredicatePart { body: part, label: name, action, cache, reads })
+    }
+    plans.index.insert(body, move ids)
+}
+
+// In a scan the last column exists only in the compiler. A normal
+// state predicate can leave subexpressions for the interpreter.
+priv fn predicate_program(m: Model, mut pool: Pool, id: u64, frame: Frame, scan: bool) -> Option<Program> needs { Host } {
+    let p = Program { template: Candidate { row: [] }, predicate: true }
+    if !plan_value(m, mut pool, mut p, id, frame, .None, 0) { return .None }
+    if !p.expressions.is_empty() && (scan || p.code.len() < 5) { return .None }
+    p.code.push(.Guard { want: true })
+    finish_program(mut p, CheckOptions { cache: false }, m.vars.len())
+    .Some(p)
+}
+
+priv fn predicate_plans(m: Model, cfg: Config, mut pool: Pool, options: CheckOptions) -> Predicates needs { Host } fails { Problem } {
+    let plans = Predicates { cache: options.cache }
+    let prior: Set<str> = Set.new()
+    for name in cfg.constraints {
+        plan_predicate(m, pool, mut plans, "constraint $name", definition(m, name)?, false, prior)
+    }
+    for prop in cfg.steps {
+        if prop.scope.locals.is_empty() { plan_predicate(m, pool, mut plans, "action property ${prop.name}", prop.pred, true, prior) }
+    }
+    for name in cfg.invariants {
+        let id = definition(m, name)?
+        plan_predicate(m, pool, mut plans, "invariant $name", id, false, prior)
+        if plans.index.contains(id) { prior.insert(name.clone()) }
+    }
+    for i in 0..plans.parts.len() {
+        let part = plans.parts[i]
+        if part.action || pool.runtime.limited { continue }
+        let deps = Dependencies {}
+        if !dependencies(m, part.body, mut deps, 0) || !deps.free.is_empty() { continue }
+        let .Some(p) = predicate_program(m, mut pool, part.body, Frame {}, false) else { continue }
+        if options.cache && !part.cache {
+            plans.initial.insert(part.body, .Some(i))
+            plans.parts[i].establish = true
+        }
+        plans.parts[i].compiled.push(move p)
+    }
+    plans
+}
+
+// The first invariant check can materialize a constant that was
+// unavailable when planning began. Retry only the unplanned invariants.
+priv fn settled_invariants(m: Model, cfg: Config, mut pool: Pool) fails { Problem } {
+    let plans = std.mem.replace(mut pool.predicates, Predicates {})
+    let prior: Set<str> = Set.new()
+    for name in cfg.invariants {
+        let id = definition(m, name)?
+        if !plans.index.contains(id) {
+            plan_predicate(m, pool, mut plans, "invariant $name", id, false, prior)
+        }
+        if plans.index.contains(id) { prior.insert(name.clone()) }
+    }
+    pool.predicates = move plans
+}
+
+priv fn predicate_key(part: PredicatePart, cur: Vec<u64>, nxt: Vec<u64>) -> Vec<u8> {
+    let key: Vec<u8> = []
+    for i in part.reads {
+        key.push_u64_le(cur[i])
+        if part.action { key.push_u64_le(nxt[i]) }
+    }
+    key
+}
+
+// Single-slot checks are frequent on type invariants. Index small IDs
+// directly. A fresh row cannot hit an invariant keyed by every variable.
+priv fn test_part(m: Model, mut pool: Pool, mut part: PredicatePart, cur: Vec<u64>, nxt: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    if !part.established.is_empty() && part.established == cur {
+        part.hits += 1
+        if pool.audit { audit_value(m, mut pool, part.body, cur, nxt, Frame {}, 2) }
+        return 2
+    }
+    let key: Vec<u8> = []
+    let cell = if part.cache && !part.action && part.reads.len() == 1 { cur[part.reads[0]] } else { 0u64 }
+    let direct = cell != 0 && cell < 1048576
+    let word = cell >> 5
+    let shift = (cell & 31) * 2
+    let prior = 0u64
+    if direct {
+        if word < part.direct.len() { prior = (part.direct[word] >> shift) & 3 }
+    } else if part.cache {
+        key = predicate_key(part, cur, nxt)
+        if part.memo.lookup(key) is .Some(ok) { prior = boolean(ok) }
+    }
+    if prior != 0 {
+        part.hits += 1
+        if prior == 1 { part.rejected += 1 }
+        if pool.audit { audit_value(m, mut pool, part.body, cur, nxt, Frame {}, prior) }
+        return prior
+    }
+    part.misses += 1
+    let value = 0u64
+    if !part.compiled.is_empty() {
+        if (try run_program(m, mut part.compiled[0], mut pool, cur, 0)) is .Ok(ok) { value = boolean(ok) }
+        if pool.audit && value != 0 { audit_value(m, mut pool, part.body, cur, nxt, Frame {}, value) }
+    }
+    if value == 0 { value = eval(m, mut pool, part.body, cur, nxt, Frame {})? }
+    if value != 1 && value != 2 { return value }
+    if direct {
+        if part.direct.len() <= word {
+            part.direct.reserve(word + 1 - part.direct.len())
+            while part.direct.len() <= word { part.direct.push(0) }
+        }
+        part.direct[word] |= value << shift
+    } else if part.cache && part.memo.len() < 4096 { part.memo.insert(move key, value == 2) }
+    value
+}
+
+// Once all state slots are bound the remaining conjunct is a test.
+// Compile it once, with the same purity checks as an invariant. Refuse
+// calls that depend on an outer scope or on observable state.
+priv fn plan_initial(m: Model, mut pool: Pool, guard: Goal) needs { Host } {
+    if guard.frame.primed || !guard.frame.locals.is_empty() || pool.runtime.limited ||
+        pool.predicates.initial.contains(guard.id) { return }
+    let id = guard.id
+    pool.predicates.initial.insert(id, .None)
+    let deps = Dependencies {}
+    if !dependencies(m, id, mut deps, 0) || !deps.free.is_empty() { return }
+    let .Some(p) = predicate_program(m, mut pool, id, Frame {}, true) else { return }
+    let i = pool.predicates.parts.len()
+    pool.predicates.parts.push(PredicatePart { label: "initial guard", body: id, action: false,
+        cache: false, reads: deps.slots, compiled: [p] })
+    pool.predicates.initial.insert(id, .Some(i))
+    pool.retained = next_id(pool)
+}
+
+priv fn initial_part(plans: Predicates, id: u64, frame: Frame) -> Option<u64> {
+    if !frame.locals.is_empty() || frame.primed { return .None }
+    plans.initial.lookup(id) ?? .None
+}
+
+priv fn strict_row(pool: Pool, row: Vec<u64>) -> bool {
+    row.all { v => v != 0 && !value_at(pool, v).delayed && !value_at(pool, v).symbolic }
+}
+
+// An initial predicate may end with the very invariant that the search
+// will check after normalization. Keep that one positive answer, keyed
+// by the complete row. A changed value invalidates it automatically.
+priv fn initial_test(m: Model, mut pool: Pool, mut part: PredicatePart, row: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    if (try run_program(m, mut part.compiled[0], mut pool, row, 0)) is .Ok(holds) {
+        if holds && part.establish {
+            part.established = row.clone()
+            pool.retained = next_id(pool)
+        }
+        if pool.audit { audit_value(m, mut pool, part.body, row, row, frame, boolean(holds)) }
+        return boolean(holds)
+    }
+    eval(m, mut pool, part.body, row, row, frame)?
+}
+
+priv fn test_parts(m: Model, mut pool: Pool, mut plans: Predicates, body: u64, cur: Vec<u64>, nxt: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let .Some(ids) = plans.index.get_view(body) else { return eval(m, mut pool, body, cur, nxt, Frame {})? }
+    for j in 0..ids.len() {
+        let i = ids[j]
+        let value = test_part(m, mut pool, mut plans.parts[i], cur, nxt)?
+        if value == 1 { return 1 }
+        if value != 2 {
+            let id = plans.parts[i].body
+            if id == body { return value }
+            let _ = predicate_value(pool, value, m.nodes[id].location)?
+        }
+    }
+    2
+}
+
+
+priv fn plan_stats(m: Model, plans: Predicates, fallback: u64) -> str {
+    let out = "$fallback fallback expressions\n"
+    for part in plans.parts {
+        let names: Vec<str> = []
+        for i in part.reads { names.push(m.vars[i].clone()) }
+        let reads = std.text.join(names, ", ")
+        out.push("${part.label}: reads $reads, ${part.misses} evaluated, ${part.hits} known\n")
+        if part.rejected != 0 { out.push("${part.label}, false: reads $reads, ${part.rejected} known\n") }
+    }
+    out
+}
+
+priv fn check_predicate(m: Model, mut pool: Pool, body: u64, cur: Vec<u64>, nxt: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    if !pool.predicates.index.contains(body) { return eval(m, mut pool, body, cur, nxt, Frame {})? }
+    let plans = std.mem.replace(mut pool.predicates, Predicates {})
+    let result = try test_parts(m, mut pool, mut plans, body, cur, nxt)
+    pool.predicates = move plans
+    match move result { .Ok(value) => value, .Err(e) => fail e }
+}
+
+// A long scan can run one ordinary predicate program per homogeneous
+// domain. Model the candidate as a read-only extra column. The artificial
+// binding must never escape to an interpreter call or a cached expression.
+priv struct Scan {
+    domain: u64 = 0
+    trials: u64 = 0
+    row: Vec<u64> = []
+    program: Vec<Program> = []
+}
+
+priv fn plan_scan(m: Model, mut pool: Pool, mut scan: Scan, n: Node, source: u64, item: u64, cur: Vec<u64>) needs { Host } {
+    let deps = Dependencies { bound: [n.name.clone()] }
+    if !dependencies(m, n.args[1], mut deps, 0) || !deps.free.is_empty() { return }
+    for i in deps.slots {
+        if i >= cur.len() || cur[i] == 0 || value_at(pool, cur[i]).delayed || value_at(pool, cur[i]).symbolic { return }
+    }
+    let kind = value_at(pool, source).kind
+    let example = if kind == .Space || kind == .Product || kind == .RecordSpace { item } else { 0u64 }
+    let frame = Frame { locals: [Binding { name: n.binding, source: .Column { example } }] }
+    let .Some(p) = predicate_program(m, mut pool, n.args[1], frame, true) else { return }
+    if scan.row.is_empty() {
+        scan.row = Vec.filled(m.vars.len() + 1, 0u64)
+        for i in deps.slots { scan.row[i] = cur[i] }
+    }
+    scan.program.push(move p)
+    pool.retained = next_id(pool)
+}
+
+priv fn scan_value(m: Model, mut pool: Pool, mut scan: Scan, n: Node, source: u64, item: u64,
+                   cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> Option<u64> needs { Host } {
+    if value_at(pool, item).delayed || value_at(pool, item).symbolic { return .None }
+    // CHOOSE can succeed on its first trial. Delay compilation until
+    // we have seen a run of candidates from the same domain.
+    if scan.domain != source {
+        scan.domain = source
+        scan.program.clear()
+        scan.trials = 0
+    }
+    if scan.trials < 16 {
+        scan.trials += 1
+        if scan.trials < 16 { return .None }
+        plan_scan(m, mut pool, mut scan, n, source, item, cur)
+    }
+    if scan.program.is_empty() { return .None }
+    scan.row[m.vars.len()] = item
+    let ok = run_program(m, mut scan.program[0], mut pool, scan.row, 0) catch {
+        Problem { .. } => { scan.program.clear(); return .None }
+    }
+    if pool.audit { audit_value(m, mut pool, n.args[1], cur, nxt, frame, boolean(ok)) }
+    .Some(boolean(ok))
+}

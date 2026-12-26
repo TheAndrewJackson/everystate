@@ -1,8 +1,42 @@
 namespace engine
 
-priv fn property(m: Model, mut cfg: Config, mut pool: Pool, frame: Frame, root: str, name: str, id: u64, depth: u64) fails { Problem } {
+priv fn trivial_trigger(m: Model, mut pool: Pool, id: u64, frame: Frame) -> bool needs { Host } fails { Problem } {
+    let n = m.nodes[id]
+    let empty = Vec.filled<u64>(m.vars.len(), 0)
+    if n.op == "\\E" && !depends_on_state(m, n.args[0]) {
+        let source = eval(m, mut pool, n.args[0], empty, empty, frame)?
+        return value_at(pool, source).kind == .Set && value_at(pool, source).items.is_empty()
+    }
+    if n.op == "IF" && expression_level(m, n.args[0])? == .Constant {
+        let guard_value = truth(eval(m, mut pool, n.args[0], empty, empty, frame)?)?
+        let branch = m.nodes[n.args[if guard_value { 1u64 } else { 2u64 }]]
+        return branch.op == "literal" && branch.name == "FALSE"
+    }
+    if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
+        for arity in d.signature {
+            if arity > 0 && expression_level(m, id)? == .Constant && !depends_on_state(m, d.body) {
+                return eval(m, mut pool, id, empty, empty, frame)? == 1
+            }
+        }
+    }
+    false
+}
+
+priv fn property(m: Model, mut cfg: Config, mut pool: Pool, frame: Frame, root: str, name: str, id: u64, depth: u64) needs { Host } fails { Problem } {
     if depth > 100 { fail config_error("Recursive property $name") }
     let n = m.nodes[id]
+    if !cfg.temporal_assumptions.is_empty() && mentions(m, id, true) {
+        return tableau(m, mut cfg, mut pool, frame, root, id)?
+    }
+    if n.op == "local" && mentions(m, n.args[0], true) {
+        return property(m, mut cfg, mut pool, frame, root, name, n.args[0], depth + 1)?
+    }
+    if n.labelled {
+        if mentions(m, id, true) { return tableau(m, mut cfg, mut pool, frame, root, id)? }
+        let label = if depth == 0 || (m.defs.get_view(name) is .Some(d) && d.body == id) { name.clone() } else { n.location.clone() }
+        cfg.initially.push(Eventual { scope: frame.clone(), name: label, pred: id })
+        return
+    }
     if n.op == "\\A" && !depends_on_state(m, n.args[0]) {
         let empty = Vec.filled<u64>(m.vars.len(), 0)
         let domain = eval(m, mut pool, n.args[0], empty, empty, frame)?
@@ -11,12 +45,34 @@ priv fn property(m: Model, mut cfg: Config, mut pool: Pool, frame: Frame, root: 
             fail Problem { exit: 77, message: "Temporal formula is a tautology (its negation is unsatisfiable)." }
         }
         for v in xs {
-            property(m, mut cfg, mut pool, bind_pattern(pool, frame, n, v)?, root, name, n.args[1], depth + 1)?
+            property(m, mut cfg, mut pool, bind_pattern(m, pool, frame, n, v)?, root, name, n.args[1], depth + 1)?
         }
         return
     }
+    if n.op == "=>" && m.nodes[n.args[1]].op == "<>" && !mentions(m, n.args[0], true) {
+        let target = m.nodes[n.args[1]].args[0]
+        if !mentions(m, target, true) && expression_level(m, n.args[0])? == .State && !trivial_trigger(m, mut pool, n.args[0], frame)? {
+            cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), trigger: .Some(n.args[0]), initial_trigger: true, pred: target })
+            return
+        }
+    }
     if n.op == "~>" {
-        if mentions(m, n.args[0], true) || mentions(m, n.args[1], true) { fail config_error("Expected state predicates in leads-to") }
+        let trigger = m.nodes[n.args[0]]
+        if trigger.op == "ref" && expression_level(m, n.args[0])? == .Constant {
+            for arg in trigger.args {
+                let level = expression_level(m, arg)?
+                if level == .Action || level == .Temporal {
+                    cfg.invalid_action = true
+                    return
+                }
+            }
+        }
+        if trivial_trigger(m, mut pool, n.args[0], frame)? { return }
+        if m.tokens.contains("\"level\"") || mentions(m, n.args[0], true) || mentions(m, n.args[1], true) {
+            return tableau(m, mut cfg, mut pool, frame, root, id)?
+        }
+        prepare_atom(m, mut pool, n.args[0], frame)?
+        prepare_atom(m, mut pool, n.args[1], frame)?
         cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), trigger: .Some(n.args[0]), pred: n.args[1] })
     } else if n.op == "/\\" {
         for arg in n.args { property(m, mut cfg, mut pool, frame, root, name, arg, depth + 1)? }
@@ -24,24 +80,52 @@ priv fn property(m: Model, mut cfg: Config, mut pool: Pool, frame: Frame, root: 
         property(m, mut cfg, mut pool, frame, root, n.name, d.body, depth + 1)?
     } else if n.op == "<>" {
         let child = m.nodes[n.args[0]]
+        if (child.op == "[]" && mentions(m, child.args[0], true)) || (child.op != "[]" && mentions(m, n.args[0], true)) {
+            return tableau(m, mut cfg, mut pool, frame, root, id)?
+        }
+        if child.op == "[]" && m.nodes[child.args[0]].op == "box" {
+            return tableau(m, mut cfg, mut pool, frame, root, id)?
+        }
         if child.op == "[]" {
             cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), pred: child.args[0], stabilization: true })
         } else { cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), pred: n.args[0] }) }
     } else if n.op == "[]" {
         let child = m.nodes[n.args[0]]
+        // The implication form and ~> have the same acceptance condition.
+        // Under a projection both must inspect the incoming successor.
+        if child.op == "=>" && !m.tokens.contains("\"level\"") && (!cfg.view_name.is_empty() || m.tokens.contains("PrintT")) {
+            let response = m.nodes[child.args[1]]
+            if response.op == "<>" && !mentions(m, child.args[0], true) && !mentions(m, response.args[0], true) {
+                cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), trigger: .Some(child.args[0]), pred: response.args[0] })
+                return
+            }
+        }
+        if (child.op == "<>" && mentions(m, child.args[0], true)) || (child.op != "<>" && mentions(m, n.args[0], true)) {
+            return tableau(m, mut cfg, mut pool, frame, root, id)?
+        }
         if child.op == "<>" {
             cfg.temporal.push(Eventual { scope: frame.clone(), name: root.clone(), pred: child.args[0], recurring: true })
-        } else if child.op == "box" { cfg.steps.push(Eventual { scope: frame.clone(), name: name.clone(), pred: n.args[0] }) }
-        else { cfg.always.push(Eventual { scope: frame.clone(), name: name.clone(), pred: n.args[0] }) }
+        } else if child.op == "box" {
+            let label = if depth != 0 && (name == root || (m.defs.get_view(name) is .Some(d) && d.body != id)) { n.location.clone() } else { name.clone() }
+            cfg.steps.push(Eventual { scope: frame.clone(), name: label, pred: n.args[0] })
+        }
+        else {
+            let label = if child.op == "ref" && child.args.is_empty() && m.defs.contains(child.name) { child.name.clone() } else if depth != 0 && (name == root || (m.defs.get_view(name) is .Some(d) && d.body != id)) { n.location.clone() } else { name.clone() }
+            cfg.always.push(Eventual { scope: frame.clone(), name: label, pred: n.args[0] })
+        }
     } else {
-        if mentions(m, id, true) { fail config_error("Unsupported property $name") }
+        if mentions(m, id, true) { return tableau(m, mut cfg, mut pool, frame, root, id)? }
         if !depends_on_state(m, id) {
             let empty = Vec.filled<u64>(m.vars.len(), 0)
             let value = eval(m, mut pool, id, empty, empty, frame)?
-            if value != 2 { fail config_error("The property of $name is equal to ${render(pool, value)}") }
+            if depth == 0 && n.op != "literal" && value != 2 { fail config_error("The property of $name is equal to ${render(pool, value)}") }
+            let subject = if n.op == "ref" || (n.op == "literal" && name == root) { n.name.clone() } else { name.clone() }
+            if value == 1 { fail config_error("The spec is trivially false because $subject is false.") }
+            if value != 2 { fail config_error("The operator $subject, which equals ${render(pool, value)},\ncannot be used as a property") }
             return
         }
-        cfg.initially.push(Eventual { scope: frame.clone(), name: name.clone(), pred: id })
+        let label = if depth == 0 || (m.defs.get_view(name) is .Some(d) && d.body == id) { name.clone() } else { n.location.clone() }
+        cfg.initially.push(Eventual { scope: frame.clone(), name: label, pred: id })
     }
 }
 
@@ -55,7 +139,7 @@ priv fn mentions(m: Model, id: u64, temporal: bool) -> bool {
         let n = m.nodes[index]
         if temporal && (n.op == "[]" || n.op == "<>" || n.op == "~>" || n.op == "fair") { return true }
         if n.op == "ref" {
-            if !temporal && m.vars.contains(n.name) { return true }
+            if !temporal && (m.vars.contains(n.name) || n.name == "TLCGet" || n.name == "Trace" || n.name == "CounterExample") { return true }
             if m.defs.get_view(n.name) is .Some(d) { pending.push(d.body) }
         }
         for arg in n.args { pending.push(arg) }
@@ -65,7 +149,7 @@ priv fn mentions(m: Model, id: u64, temporal: bool) -> bool {
 
 priv fn depends_on_state(m: Model, id: u64) -> bool { mentions(m, id, false) }
 
-priv fn initial_failure(m: Model, mut pool: Pool, cfg: Config, row: Vec<u64>, empty: Vec<u64>) -> str fails { Problem } {
+priv fn initial_failure(m: Model, mut pool: Pool, cfg: Config, row: Vec<u64>, empty: Vec<u64>) -> str needs { Host } fails { Problem } {
     for prop in cfg.initially {
         if !truth(eval(m, mut pool, prop.pred, row, empty, prop.scope)?)? { return prop.name.clone() }
     }

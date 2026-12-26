@@ -14,6 +14,13 @@ priv fn vocabulary_order(mut pool: Pool, wanted: Map<str, str>, table: str) {
 
 priv fn order_strings(m: Model, mut pool: Pool, boundary: u64) fails { Problem } {
     let wanted: Map<str, str> = Map.new()
+    // A substring or a key from a file can equal a source identifier
+    // which never occurs between quotes. It already has a token rank.
+    for token in m.tokens {
+        if !token.is_empty() && letter(token.byte(0)) && !wanted.contains(token) {
+            wanted.insert(token.clone(), std.json.encode(token))
+        }
+    }
     for i in 0..m.nodes.len() {
         let n = m.nodes[i]
         if n.op == "literal" && n.name.starts_with("\"") {
@@ -21,12 +28,16 @@ priv fn order_strings(m: Model, mut pool: Pool, boundary: u64) fails { Problem }
             wanted.insert(text.clone(), std.json.encode(text))
             if i >= boundary { register(mut pool, wanted, text) }
         }
-        if n.op == "atom" { let _ = label(mut pool, n.name, .Atom) }
+        if n.op == "atom" {
+            let _ = label(mut pool, n.name, .Atom)
+            register(mut pool, wanted, n.name)
+        }
     }
-    if wanted.len() == 0 { return }
+    if wanted.len() == 0 { pool.late_names = true; return }
     vocabulary_order(mut pool, wanted, "STATIC")
+    register(mut pool, wanted, m.module_name)
     vocabulary_order(mut pool, wanted, "PARSER")
-    for token in m.tokens { register(mut pool, wanted, token) }
+    for token in m.tokens { if !token.is_empty() { register(mut pool, wanted, token) } }
     let modules = m.loaded.clone()
     modules.push("_TLCTrace")
     let i: u64 = 0
@@ -46,4 +57,6 @@ priv fn order_strings(m: Model, mut pool: Pool, boundary: u64) fails { Problem }
         let n = m.nodes[i]
         if n.op == "literal" && n.name.starts_with("\"") { let _ = literal(mut pool, n.name)? }
     }
+    vocabulary_order(mut pool, wanted, "JAVA_NAMES")
+    pool.late_names = true
 }

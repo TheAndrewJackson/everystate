@@ -1,0 +1,124 @@
+namespace engine
+
+priv fn saved_candidate(store: Transitions, state: State) -> Candidate {
+    let c = store.actions[state.action].clone()
+    c.row = state.row.clone()
+    c
+}
+
+// While expanding a state, graph[0] holds its ordered, mutable edges.
+// After labeling, append them to fixed-size pages. The low two bits of
+// each end offset describe that row: 0 for words, 1 for a consecutive
+// range, 2 for an index into the original wide edge representation,
+// 3 for two words per edge when more label or fairness bits are needed.
+priv struct PackedEdges {
+    targets: Vec<u8> = []
+    ends: Vec<u64> = []
+    pages: Vec<Vec<u32>> = []
+    size: u64 = 0
+}
+
+priv fn edge_word(p: PackedEdges, at: u64) -> u64 {
+    p.pages[at >> 12][at & 4095].to_u64()
+}
+
+priv fn append_word(mut p: PackedEdges, word: u64) {
+    if (p.size & 4095) == 0 { p.pages.push(Vec.with_capacity(4096)) }
+    p.pages[p.size >> 12].push(word.to_u32())
+    p.size += 1
+}
+
+// The common case uses 23 destination bits, 6 action bits, 2 fairness
+// bits and a mutable block bit. No identifier or mask may be truncated.
+priv fn packed_edge(e: Edge) -> u64 {
+    e.dest | (e.action << 23) | (e.satisfies << 29)
+}
+
+priv fn seal_edges(mut s: Search) {
+    let row = s.graph[0]
+    for e in row { s.edges.targets[e.dest] = 0 }
+    let consecutive = s.compact && row.len() >= 3 && row.len() <= 4294967295
+    let pairs = false
+    for i in 0..row.len() {
+        let e = row[i]
+        if e.actual != 0 || e.dest >= 2147483648 || e.action >= 65536 || e.satisfies >= 65536 || e.blocked {
+            let index = s.graph.len()
+            let wide = std.mem.replace(mut s.graph[0], [])
+            s.graph.push(move wide)
+            append_word(mut s.edges, index & 4294967295)
+            append_word(mut s.edges, index >> 32)
+            s.edges.ends.push((s.edges.size << 2) | 2)
+            return
+        }
+        if e.dest >= 8388608 || e.action >= 64 || e.satisfies >= 4 { pairs = true }
+        if consecutive && (e.dest != row[0].dest + i || e.action != row[0].action || e.satisfies != row[0].satisfies) {
+            consecutive = false
+        }
+    }
+    if pairs {
+        for e in row {
+            append_word(mut s.edges, e.dest)
+            append_word(mut s.edges, (e.action << 16) | e.satisfies)
+        }
+        s.edges.ends.push((s.edges.size << 2) | 3)
+    } else if consecutive {
+        append_word(mut s.edges, packed_edge(row[0]))
+        append_word(mut s.edges, row.len())
+        s.edges.ends.push((s.edges.size << 2) | 1)
+    } else {
+        for e in row { append_word(mut s.edges, packed_edge(e)) }
+        s.edges.ends.push(s.edges.size << 2)
+    }
+    s.graph[0].clear()
+}
+
+priv fn wide_index(p: PackedEdges, start: u64) -> u64 {
+    edge_word(p, start) | (edge_word(p, start + 1) << 32)
+}
+
+priv fn outdegree(s: Search, state: u64) -> u64 {
+    if s.edges.ends.is_empty() { return s.graph[state].len() }
+    if state + 1 >= s.edges.ends.len() {
+        return if state + 1 == s.edges.ends.len() { s.graph[0].len() } else { 0u64 }
+    }
+    let start = s.edges.ends[state] >> 2
+    let end = s.edges.ends[state + 1]
+    if (end & 3) == 0 { return (end >> 2) - start }
+    if (end & 3) == 1 { return edge_word(s.edges, start + 1) }
+    if (end & 3) == 3 { return ((end >> 2) - start) >> 1 }
+    s.graph[wide_index(s.edges, start)].len()
+}
+
+priv fn edge_at(s: Search, state: u64, k: u64) -> Edge {
+    if s.edges.ends.is_empty() { return s.graph[state][k] }
+    if state + 1 >= s.edges.ends.len() { return s.graph[0][k] }
+    let start = s.edges.ends[state] >> 2
+    let format = s.edges.ends[state + 1] & 3
+    if format == 2 { return s.graph[wide_index(s.edges, start)][k] }
+    if format == 3 {
+        let target = edge_word(s.edges, start + 2 * k)
+        let info = edge_word(s.edges, start + 2 * k + 1)
+        return Edge { dest: target & 2147483647, blocked: target >= 2147483648, action: info >> 16, satisfies: info & 65535 }
+    }
+    let word = edge_word(s.edges, if format == 1 { start } else { start + k })
+    Edge {
+        dest: (word & 8388607) + (if format == 1 { k } else { 0u64 })
+        action: (word >> 23) & 63, satisfies: (word >> 29) & 3
+        blocked: word >= 2147483648
+    }
+}
+
+// Ranges are only used for properties without per-edge filters.
+priv fn block_edge(mut s: Search, state: u64, k: u64, blocked: bool) {
+    if s.edges.ends.is_empty() { s.graph[state][k].blocked = blocked; return }
+    if state + 1 >= s.edges.ends.len() { s.graph[0][k].blocked = blocked; return }
+    let start = s.edges.ends[state] >> 2
+    if (s.edges.ends[state + 1] & 3) == 2 {
+        let i = wide_index(s.edges, start)
+        s.graph[i][k].blocked = blocked
+        return
+    }
+    let at = start + (if (s.edges.ends[state + 1] & 3) == 3 { 2 * k } else { k })
+    let word = edge_word(s.edges, at) & 2147483647
+    s.edges.pages[at >> 12][at & 4095] = (if blocked { word | 2147483648 } else { word }).to_u32()
+}

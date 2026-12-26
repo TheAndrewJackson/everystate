@@ -1,24 +1,103 @@
 namespace engine
 
 @derive(Copy, Eq, Ord)
-priv enum Kind { Unbound, Bool, Int, Text, Atom, Set, Tuple, Function, Space, RecordSpace, Naturals, Integers, Strings, Union, Power, Difference, Intersection, Sequence, Product }
+priv enum Kind { Unbound, Bool, Int, Text, Atom, Set, Tuple, Function, Space, RecordSpace, Naturals, Integers, Reals, Anything, Strings, Union, Power, Difference, Intersection, Sequence, Product, Interval, Combinations, Lazy, Unsorted }
+
+priv struct Symbol {
+    kind: Kind
+    text: str
+}
+
+// A compound has no string buffer. Symbols keep their spelling in
+// declaration order, and worker pools can copy just that table.
+@derive(Copy)
+priv enum Backing {
+    Plain
+    Label { index: u64 }
+    Closure { index: u64 }
+    Enumeration { set: u64 }
+}
 
 priv struct Value {
     kind: Kind
+    packed: bool = false
+    uniform: Kind = .Unbound
+    delayed: bool = false
     symbolic: bool = false
-    number: i64 = 0
-    text: str = ""
+    atom: u8 = 0
+    backing: Backing = .Plain
     keys: Vec<u64> = []
     items: Vec<u64> = []
 }
 
+// For long tuples with few distinct runs, each pair stores the value
+// and the exclusive end of its run. The public index is always positional.
+priv fn item_count(v: Value) -> u64 {
+    if v.packed { v.items[v.items.len() - 1] } else { v.items.len() }
+}
+
+priv fn item_at(v: Value, i: u64) -> u64 {
+    if !v.packed { return v.items[i] }
+    let lo = 0u64
+    let hi = v.items.len() / 2
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v.items[mid * 2 + 1] <= i { lo = mid + 1 }
+        else { hi = mid }
+    }
+    v.items[lo * 2]
+}
+
+priv fn contents(v: Value) -> Vec<u64> {
+    if !v.packed { return v.items.clone() }
+    let result: Vec<u64> = Vec.with_capacity(item_count(v))
+    for i in 0..(v.items.len() / 2) {
+        while result.len() < v.items[i * 2 + 1] { result.push(v.items[i * 2]) }
+    }
+    result
+}
+
+priv fn expanded_value(v: Value) -> Value {
+    let copy = v.clone()
+    if copy.backing is .Enumeration { .. } { copy.backing = .Plain }
+    if v.packed { copy.items = contents(v); copy.packed = false }
+    copy
+}
+
 // IDs belong to one check. Zero marks an unassigned slot.
-priv struct Pool {
-    values: Vec<Value> = [Value { kind: .Unbound }, Value { kind: .Bool }, Value { kind: .Bool, number: 1 }]
-    numbers: Map<i64, u64> = Map.new()
+pub struct Pool {
+    levels: Map<u64, Level> = Map.new()
+    stateful: Map<u64, bool> = Map.new()
+    membership: Vec<Membership> = []
+    locals: Locals = Locals {}
+    counts: Locals = Locals {}
+    count_budget: u64 = 0
+    tables: Tables = Tables {}
+    guards: GuardMemo = GuardMemo {}
+    observing: bool = false
+    readings: Vec<Reading> = []
+    predicates: Predicates = Predicates {}
+    fallback: u64 = 0
+    late_names: bool = false
+    assuming: bool = false
+    in_constant: bool = false
+    lazy: bool = false
+    scope: LazyScope = LazyScope {}
+    optimized: bool = false
+    audit: bool = false
+    mismatch: str = ""
+    closures: Vec<Closure> = []
+    runtime: Runtime = Runtime {}
+    heap: Vec<Value> = [Value { kind: .Unbound }, Value { kind: .Bool }, Value { kind: .Int }]
+    symbols: Vec<Symbol> = []
     strings: Map<str, u64> = Map.new()
-    compounds: Map<Vec<u8>, u64> = Map.new()
-    local_values: Map<Vec<u8>, u64> = Map.new()
+    compounds: Vec<u64> = []
+    compound_count: u64 = 0
+    literals: Vec<u64> = []
+    constants: Map<u64, Operand> = Map.new()
+    retained: u64 = 0
+    dynamic: Set<u64> = Set.new()
+    local_values: Contexts = Contexts {}
 }
 
 priv fn evaluation(message: str) -> Problem {
@@ -27,30 +106,66 @@ priv fn evaluation(message: str) -> Problem {
 
 priv fn boolean(b: bool) -> u64 { if b { 2 } else { 1 } }
 
+priv fn predicate_value(pool: Pool, id: u64, location: str) -> bool fails { Problem } {
+    if id != 1 && id != 2 {
+        fail Problem { exit: 75, location: location.clone(), message: "Attempted to evaluate an expression as a boolean, but it was the non-boolean value:\n${pretty(render(pool, id), 80)}" }
+    }
+    id == 2
+}
+
 priv fn truth(id: u64) -> bool fails { Problem } {
     if id != 1 && id != 2 { fail evaluation("Expected a Boolean") }
     id == 2
 }
 
-priv fn integer(mut pool: Pool, n: i64) -> u64 fails { Problem } {
-    if n < -2147483648 || n > 2147483647 { fail evaluation("Integer overflow") }
-    if pool.numbers.lookup(n) is .Some(id) { return id }
-    let id = pool.values.len()
-    pool.numbers.insert(n, id)
-    pool.values.push(Value { kind: .Int, number: n })
-    id
+// Zero is unbound. One and two denote FALSE and TRUE. Other even
+// IDs index the heap. Odd IDs carry an integer, with the sign below
+// the magnitude so that both small positives and negatives pack well.
+// The shared scalar descriptors carry only a kind. Decode the ID for
+// the actual value, including when transferring it between workers.
+priv fn heap_slot(id: u64) -> u64 {
+    if (id & 1) == 0 { id >> 1 } else if id == 1 { 1u64 } else { 2u64 }
 }
 
-priv fn number(pool: Pool, id: u64) -> i64 fails { Problem } {
-    if pool.values[id].kind != .Int { fail evaluation("Expected an integer") }
-    pool.values[id].number
+priv fn value_at(pool: Pool, id: u64) -> view Value {
+    pool.heap[heap_slot(id)]
+}
+
+priv fn next_id(pool: Pool) -> u64 {
+    pool.heap.len() << 1
+}
+
+priv fn is_integer(id: u64) -> bool { id > 2 && (id & 1) != 0 }
+
+priv fn integer(n: i64) -> u64 fails { Problem } {
+    if n < -2147483648 || n > 2147483647 { fail evaluation("Integer overflow") }
+    if n >= 0 { (n.to_u64() << 2) | 3 } else { ((-n).to_u64() << 2) | 1 }
+}
+
+priv fn int_value(id: u64) -> i64 {
+    let n = (id >> 2).to_i64()
+    if (id & 2) == 0 { -n } else { n }
+}
+
+priv fn number(id: u64) -> i64 fails { Problem } {
+    if !is_integer(id) { fail evaluation("Expected an integer") }
+    int_value(id)
 }
 
 priv fn label(mut pool: Pool, text: str, kind: Kind) -> u64 {
     if pool.strings.lookup(text) is .Some(id) { return id }
-    let id = pool.values.len()
+    if pool.late_names && !pool.in_constant {
+        pool.late_names = false
+        for name in vocabulary("LATE").split("\n") { let _ = string_id(mut pool, name) }
+        if pool.strings.lookup(text) is .Some(id) { return id }
+    }
+    let id = next_id(pool)
+    let index = pool.symbols.len()
+    let atom = if kind == .Atom && text.len() > 2 && text.byte(1) == '_' { text.byte(0) } else { 0u8 }
+    pool.symbols.push(Symbol { kind, text: text.clone() })
     pool.strings.insert(text.clone(), id)
-    pool.values.push(Value { kind, text: text.clone() })
+    pool.heap.push(Value { kind, atom, backing: .Label { index } })
+    pool.retained = next_id(pool)
     id
 }
 
@@ -61,68 +176,150 @@ priv fn literal(mut pool: Pool, text: str) -> u64 fails { Problem } {
         return label(mut pool, std.json.encode(decoded), .Text)
     }
     let n = std.num.parse_i64(text) catch { _ => fail evaluation("Invalid numeral $text") }
-    integer(mut pool, n)?
+    integer(n)?
 }
 
-priv fn atom_type(v: Value) -> u8 {
-    if v.kind == .Atom && v.text.len() > 2 && v.text.byte(1) == '_' { v.text.byte(0) } else { 0 }
+priv fn symbol_text(pool: Pool, v: Value) -> str {
+    let .Label { index } = v.backing else { return "" }
+    pool.symbols[index].text.clone()
 }
 
 // TLC compares lengths before fields, then stops at the first difference.
 // Records with distinct tags may therefore have unrelated payload types.
 priv fn comparable(pool: Pool, a: u64, b: u64) fails { Problem } {
-    if a == b { return }
-    let x = pool.values[a]
-    let y = pool.values[b]
-    if x.kind == .Atom || y.kind == .Atom {
-        let tx = atom_type(x)
-        let ty = atom_type(y)
-        if tx == ty || (x.kind == .Atom && y.kind == .Atom && (tx == 0 || ty == 0)) { return }
-        fail evaluation("Incompatible model values")
+    check_comparison(pool, a, b, false)?
+}
+
+priv fn kind_error(pool: Pool, a: u64, b: u64, equality: bool) -> Problem {
+    let x = pretty(render(pool, a), 80)
+    let y = pretty(render(pool, b), 80)
+    let op = if equality { "check equality of" } else { "compare" }
+    let kind = match value_at(pool, a).kind {
+        .Int => "integer"
+        .Text => "string"
+        .Bool => {
+            if equality { op = "compare equality of" }
+            "boolean"
+        }
+        .Set | .Interval => return evaluation("Attempted to $op the set $x with the value:\n$y")
+        .Function | .Tuple => {
+            if x.starts_with("[") { return evaluation("Attempted to $op record:\n$x\nwith non-record\n$y") }
+            return evaluation("Attempted to $op the function $x with the value:\n$y")
+        }
+        .Naturals | .Integers | .Reals | .Anything | .Strings | .Sequence => return evaluation("Attempted to compare overridden value $x with non-overridden value:\n$y")
+        _ => return evaluation("Attempted to $op $x with $y")
     }
-    if x.kind != y.kind {
-        if (x.kind == .Function && y.kind == .Tuple) || (x.kind == .Tuple && y.kind == .Function) {
-            if x.items.len() != y.items.len() { return }
-            let keys = if x.kind == .Tuple { y.keys } else { x.keys }
-            for i in 0..keys.len() {
-                let key = pool.values[keys[i]]
-                if key.kind != .Int { fail evaluation("Incomparable function keys") }
-                if key.number != i.to_i64() + 1 { return }
-            }
-        } else { fail evaluation("Incomparable values") }
+    evaluation("Attempted to $op $kind $x with non-$kind:\n$y")
+}
+
+// Both the order and the legality of a comparison depend on the
+// first difference. A later field can have an unrelated type.
+priv fn first_difference(pool: Pool, a: u64, b: u64) -> (u64, u64) {
+    if a == b { return (a, b) }
+    let x = value_at(pool, a)
+    let y = value_at(pool, b)
+    if x.kind != y.kind || item_count(x) != item_count(y) { return (a, b) }
+    for i in 0..x.keys.len() {
+        if x.keys[i] != y.keys[i] { return first_difference(pool, x.keys[i], y.keys[i]) }
     }
-    if x.items.len() != y.items.len() { return }
-    if x.keys.len() == y.keys.len() {
-        for i in 0..x.keys.len() {
-            if x.keys[i] != y.keys[i] { return comparable(pool, x.keys[i], y.keys[i])? }
+    // Walk equal runs in lockstep. A plain item spans one position.
+    if x.packed || y.packed {
+        let i = 0u64
+        let j = 0u64
+        while i < x.items.len() && j < y.items.len() {
+            if x.items[i] != y.items[j] { return first_difference(pool, x.items[i], y.items[j]) }
+            let end_x = if x.packed { x.items[i + 1] } else { i + 1 }
+            let end_y = if y.packed { y.items[j + 1] } else { j + 1 }
+            if end_x <= end_y { i += if x.packed { 2u64 } else { 1u64 } }
+            if end_y <= end_x { j += if y.packed { 2u64 } else { 1u64 } }
+        }
+    } else {
+        for i in 0..x.items.len() {
+            if x.items[i] != y.items[i] { return first_difference(pool, x.items[i], y.items[i]) }
         }
     }
-    for i in 0..x.items.len() {
-        if x.items[i] != y.items[i] { return comparable(pool, x.items[i], y.items[i])? }
+    (a, b)
+}
+
+priv fn check_comparison(pool: Pool, left: u64, right: u64, equality: bool) fails { Problem } {
+    let (a, b) = first_difference(pool, left, right)
+    check_difference(pool, a, b, equality) catch {
+        e => {
+            // A record and another function can be unequal by size.
+            // If their keys cannot be compared, report the record.
+            if equality && value_at(pool, left).kind == .Function &&
+                (value_at(pool, right).kind == .Tuple || value_at(pool, right).kind == .Function) &&
+                record_form(pool, left) && !record_form(pool, right) {
+                fail kind_error(pool, left, right, true)
+            }
+            fail e
+        }
     }
 }
 
-priv fn compare(pool: Pool, a: u64, b: u64) -> Ordering {
+priv fn check_difference(pool: Pool, a: u64, b: u64, equality: bool) fails { Problem } {
+    if a == b { return }
+    let x = value_at(pool, a)
+    let y = value_at(pool, b)
+    if (x.kind == .Naturals || x.kind == .Integers) && (y.kind == .Naturals || y.kind == .Integers) { return }
+    if x.kind == .Atom || y.kind == .Atom {
+        let tx = x.atom
+        let ty = y.atom
+        if tx == ty || (x.kind == .Atom && y.kind == .Atom && (tx == 0 || ty == 0)) { return }
+        let op = if equality { "check equality of" } else { "compare" }
+        if x.kind == .Atom && y.kind == .Atom {
+            fail evaluation("Attempted to $op the differently-typed model values ${symbol_text(pool, x)} and ${symbol_text(pool, y)}")
+        }
+        let model = if x.kind == .Atom { symbol_text(pool, x) } else { symbol_text(pool, y) }
+        let value = pretty(render(pool, if x.kind == .Atom { b } else { a }), 80)
+        let the = if x.kind == .Atom { "" } else { "the " }
+        let article = if equality { the.clone() } else { "the " }
+        fail evaluation("Attempted to $op ${article}typed model value $model and ${the}non-model value\n$value")
+    }
+    if x.kind != y.kind {
+        if x.kind == .Set && (y.kind == .Integers || y.kind == .Strings || y.kind == .Naturals) { fail kind_error(pool, b, a, equality) }
+        if (x.kind == .Function && y.kind == .Tuple) || (x.kind == .Tuple && y.kind == .Function) {
+            if item_count(x) != item_count(y) { return }
+            let keys = if x.kind == .Tuple { y.keys } else { x.keys }
+            for i in 0..keys.len() {
+                let key = value_at(pool, keys[i])
+                if key.kind == .Atom && key.atom == 0 { return }
+                if key.kind != .Int {
+                    let word = if equality { "an integer" } else { "integer" }
+                    fail evaluation("Attempted to compare $word with non-integer:\n${render(pool, keys[i])}.")
+                }
+                if int_value(keys[i]) != i.to_i64() + 1 { return }
+            }
+        } else { fail kind_error(pool, a, b, equality) }
+    }
+}
+
+priv fn checked_order(pool: Pool, left: u64, right: u64) -> Ordering fails { Problem } {
+    let (a, b) = first_difference(pool, left, right)
+    check_difference(pool, a, b, false)?
+    order_difference(pool, a, b)
+}
+
+priv fn compare(pool: Pool, left: u64, right: u64) -> Ordering {
+    let (a, b) = first_difference(pool, left, right)
+    order_difference(pool, a, b)
+}
+
+priv fn order_difference(pool: Pool, a: u64, b: u64) -> Ordering {
     if a == b { return .Equal }
-    let x = pool.values[a]
-    let y = pool.values[b]
+    let x = value_at(pool, a)
+    let y = value_at(pool, b)
     if x.kind != y.kind {
         if x.kind == .Atom { return .Less }
         if y.kind == .Atom { return .Greater }
         if (x.kind == .Tuple && y.kind == .Function) || (x.kind == .Function && y.kind == .Tuple) {
-            if x.items.len() != y.items.len() { return x.items.len().cmp(y.items.len()) }
+            if item_count(x) != item_count(y) { return item_count(x).cmp(item_count(y)) }
         }
         return x.kind.cmp(y.kind)
     }
-    if x.kind == .Int { return x.number.cmp(y.number) }
+    if x.kind == .Int { return int_value(a).cmp(int_value(b)) }
     if x.kind == .Atom { return a.cmp(b) }
-    if x.items.len() != y.items.len() { return x.items.len().cmp(y.items.len()) }
-    for i in 0..x.keys.len() {
-        if x.keys[i] != y.keys[i] { return compare(pool, x.keys[i], y.keys[i]) }
-    }
-    for i in 0..x.items.len() {
-        if x.items[i] != y.items[i] { return compare(pool, x.items[i], y.items[i]) }
-    }
+    if item_count(x) != item_count(y) { return item_count(x).cmp(item_count(y)) }
     a.cmp(b)
 }
 
@@ -132,28 +329,172 @@ priv fn row_bytes(ids: Vec<u64>) -> Vec<u8> {
     key
 }
 
-priv fn intern(mut pool: Pool, move v: Value) -> u64 {
-    let key = row_bytes(v.items)
-    for k in v.keys { key.push_u64_le(k) }
-    let tag: u8 = match v.kind {
-        .Set => 1, .Tuple => 2, .Function => 3, .Space => 4, .RecordSpace => 5
-        .Naturals => 6, .Integers => 7, .Strings => 8, .Union => 9, .Power => 10
-        .Difference => 11, .Intersection => 12, .Sequence => 13, .Product => 14, _ => 0
+// The value table already owns the canonical keys and elements. Probe
+// through IDs instead of storing a second serialized copy of each value.
+@overflow(wrap)
+priv fn value_hash(v: Value) -> u64 {
+    let hash = if v.packed { 17u64 } else { 31u64 }
+    for x in v.items { hash = (hash ^ x) * 1099511628211 }
+    for x in v.keys { hash = (hash ^ x) * 1099511628211 }
+    std.hash.mix64(hash)
+}
+
+// A heap slot takes more than 32 bytes. A slot number shifted left
+// five bits always fits within the byte size of the heap. Put five
+// hash bits there to reject most misses without touching another value.
+// Only a full comparison can establish equality.
+priv fn value_bucket(pool: Pool, v: Value, hash: u64) -> u64 {
+    let mask = pool.compounds.len() - 1
+    let i = hash & mask
+    let tag = hash >> 59
+    while pool.compounds[i] != 0 {
+        let entry = pool.compounds[i]
+        if (entry & 31) == tag {
+            let other = pool.heap[entry >> 5]
+            if v.kind == other.kind && v.packed == other.packed && v.items == other.items && v.keys == other.keys { break }
+        }
+        i = (i + 1) & mask
     }
-    key.push(tag)
-    if pool.compounds.lookup(key) is .Some(id) { return id }
-    v.symbolic = tag > 3
-    for child in v.items { if pool.values[child].symbolic { v.symbolic = true; break } }
-    for child in v.keys { if pool.values[child].symbolic { v.symbolic = true; break } }
-    let id = pool.values.len()
-    pool.compounds.insert(move key, id)
-    pool.values.push(move v)
+    i
+}
+
+priv fn grow_values(mut pool: Pool) {
+    let size = if pool.compounds.is_empty() { 64u64 } else { pool.compounds.len() * 2 }
+    let table = Vec.filled(size, 0u64)
+    for entry in pool.compounds {
+        if entry == 0 { continue }
+        let i = value_hash(pool.heap[entry >> 5]) & (size - 1)
+        while table[i] != 0 { i = (i + 1) & (size - 1) }
+        table[i] = entry
+    }
+    // Rehashing may move an older entry behind a newer one. A cursor
+    // may only erase a slot inserted after this rebuild.
+    pool.retained = next_id(pool)
+    pool.compounds = move table
+}
+
+priv fn intern(mut pool: Pool, move v: Value) -> u64 {
+    if v.kind == .Tuple && v.items.len() >= 128 && !v.packed {
+        let runs: Vec<u64> = []
+        let first: u64 = 0
+        while first < v.items.len() {
+            let item = v.items[first]
+            let end = first + 1
+            while end < v.items.len() && v.items[end] == item { end += 1 }
+            runs.push(item)
+            runs.push(end)
+            first = end
+        }
+        if runs.len() < v.items.len() { v.packed = true; v.items = move runs }
+    }
+    if (pool.compound_count + 1) * 4 > pool.compounds.len() * 3 { grow_values(mut pool) }
+    let hash = value_hash(v)
+    let at = value_bucket(pool, v, hash)
+    if pool.compounds[at] != 0 { return (pool.compounds[at] >> 5) << 1 }
+    // A short set of one scalar type can use a direct ID scan. All
+    // other sets keep TLC's comparison order and type diagnostics.
+    if v.kind == .Set && !v.items.is_empty() && v.items.len() <= 16 {
+        let k = value_at(pool, v.items[0]).kind
+        if (k == .Text || k == .Int || k == .Bool) && (v.items.all { x => value_at(pool, x).kind == k }) { v.uniform = k }
+    }
+    v.symbolic = v.kind != .Set && v.kind != .Tuple && v.kind != .Function
+    let i = 0u64
+    while i < v.items.len() {
+        let child = value_at(pool, v.items[i])
+        if child.delayed { v.delayed = true }
+        if child.symbolic { v.symbolic = true }
+        i += if v.packed { 2u64 } else { 1u64 }
+    }
+    for key in v.keys {
+        if value_at(pool, key).delayed { v.delayed = true }
+        if value_at(pool, key).symbolic { v.symbolic = true }
+    }
+    let id = next_id(pool)
+    if v.delayed { pool.scope.escaped = true }
+    pool.compounds[at] = (pool.heap.len() << 5) | (hash >> 59)
+    pool.compound_count += 1
+    pool.heap.push(move v)
     id
 }
 
+
+// The interpreter, compiled guards and relation joins all use the
+// same equality. IDs decide scalar equality. A difference inside a
+// compound value can still be a type error.
+priv fn equal_values(mut pool: Pool, a: u64, b: u64) -> bool fails { Problem } {
+    if is_integer(a) && is_integer(b) { return a == b }
+    let x = value_at(pool, a)
+    if a == b && x.kind != .Unsorted { return true }
+    let y = value_at(pool, b)
+    if x.kind == y.kind {
+        match x.kind {
+            .Bool | .Text | .Interval => return false
+            .Set | .Tuple => { if item_count(x) != item_count(y) { return false } }
+            .Power => {
+                let left = item_at(x, 0)
+                let right = item_at(y, 0)
+                return equal_values(mut pool, left, right)?
+            }
+            _ => {}
+        }
+    }
+    if !x.symbolic && !y.symbolic {
+        check_comparison(pool, a, b, true)?
+        return false
+    }
+    return symbolic_equal(mut pool, a, b)?
+}
+
+priv fn symbolic_equal(mut pool: Pool, a: u64, b: u64) -> bool fails { Problem } {
+    let x = value_at(pool, a).kind
+    let y = value_at(pool, b).kind
+    // A nonempty domain requires a key, even if the range is infinite.
+    if empty_function_mismatch(pool, a, b) || empty_function_mismatch(pool, b, a) { return false }
+    if (x == .Integers || x == .Naturals) && (y == .Integers || y == .Naturals) { return false }
+    if (x == .Interval && !set_kind(y)) || (y == .Interval && !set_kind(x)) {
+        check_comparison(pool, a, b, true)?
+        return false
+    }
+    let left = state_value(mut pool, a)?
+    let right = state_value(mut pool, b)?
+    check_comparison(pool, left, right, true)?
+    left == right
+}
+
+priv fn empty_function_mismatch(pool: Pool, set: u64, space: u64) -> bool {
+    if value_at(pool, space).kind != .Space || value_at(pool, set).kind != .Set || item_count(value_at(pool, set)) != 1 { return false }
+    let item = value_at(pool, item_at(value_at(pool, set), 0))
+    item.kind == .Tuple && item.items.is_empty() && nonempty_domain(pool, item_at(value_at(pool, space), 0))
+}
+
+priv fn nonempty_domain(pool: Pool, id: u64) -> bool {
+    let v = value_at(pool, id)
+    match v.kind {
+        .Set | .Unsorted => !v.items.is_empty()
+        .Strings | .Anything | .Reals | .Integers | .Naturals | .Power | .Sequence | .Interval => true
+        _ => false
+    }
+}
+
+priv fn singleton_range(pool: Pool, id: u64) -> bool {
+    let v = value_at(pool, id)
+    if v.kind != .Space { return false }
+    let range = value_at(pool, item_at(v, 1))
+    range.kind == .Set && item_count(range) == 1
+}
+
+priv fn unsorted(pool: Pool, id: u64) -> bool {
+    let v = value_at(pool, id)
+    if v.kind == .Unsorted { return true }
+    if !v.symbolic { return false }
+    for item in contents(v) { if unsorted(pool, item) { return true } }
+    false
+}
+
 priv fn state_value(mut pool: Pool, id: u64) -> u64 fails { Problem } {
-    if !pool.values[id].symbolic { return id }
-    let v = pool.values[id].clone()
+    if !value_at(pool, id).symbolic { return id }
+    if value_at(pool, id).kind == .Interval { return enumerable(mut pool, id)? }
+    let v = expanded_value(value_at(pool, id))
     if v.kind != .Set && v.kind != .Tuple && v.kind != .Function {
         let finite = enumerable(mut pool, id)?
         return state_value(mut pool, finite)?
@@ -163,6 +504,23 @@ priv fn state_value(mut pool: Pool, id: u64) -> u64 fails { Problem } {
     if v.kind == .Tuple { return tuple(mut pool, move v.items) }
     for key in mut v.keys { let old = key; key = state_value(mut pool, old)? }
     function_value(mut pool, move v.keys, move v.items)?
+}
+
+// A literal may contain both a domain and its explicit enumeration.
+// Preserve source order for membership. Wait until a consumer requests
+// sorted, distinct elements before materializing the domains.
+priv fn written_set(mut pool: Pool, move ids: Vec<u64>) -> u64 fails { Problem } {
+    if ids.len() > 1 && (ids.any { id => value_at(pool, id).symbolic }) {
+        return intern(mut pool, Value { kind: .Unsorted, items: ids })
+    }
+    if ids.len() > 1 {
+        for i in 1..ids.len() {
+            if (try comparable(pool, ids[i], ids[i - 1])).is_err() {
+                return intern(mut pool, Value { kind: .Unsorted, items: ids })
+            }
+        }
+    }
+    set_value(mut pool, move ids)?
 }
 
 priv fn set_value(mut pool: Pool, move ids: Vec<u64>) -> u64 fails { Problem } {
@@ -184,9 +542,34 @@ priv fn tuple(mut pool: Pool, move ids: Vec<u64>) -> u64 {
     intern(mut pool, Value { kind: .Tuple, items: ids })
 }
 
+// The key in a function and the argument used to select it must
+// agree up to set equality. Leave non-enumerable domains symbolic.
+priv fn canonical_key(mut pool: Pool, id: u64) -> u64 {
+    if value_at(pool, id).symbolic { state_value(mut pool, id) ?? id } else { id }
+}
+
+// Use for state and transition identity. Evaluator caches use row_bytes
+// instead because ToString can distinguish an interval from its elements.
+priv fn canonical_bytes(mut pool: Pool, row: Vec<u64>) -> Vec<u8> {
+    let key: Vec<u8> = Vec.with_capacity(row.len() * 8)
+    for id in row { key.push_u64_le(canonical_key(mut pool, id)) }
+    key
+}
+
+// A domain enumerated from a normalized set has already been sorted.
+priv fn ordered_function(mut pool: Pool, move keys: Vec<u64>, move items: Vec<u64>) -> u64 {
+    for i in 0..keys.len() {
+        if !is_integer(keys[i]) || int_value(keys[i]) != i.to_i64() + 1 {
+            for j in i..keys.len() { keys[j] = canonical_key(mut pool, keys[j]) }
+            return intern(mut pool, Value { kind: .Function, keys, items })
+        }
+    }
+    tuple(mut pool, move items)
+}
+
 priv fn function_value(mut pool: Pool, move keys: Vec<u64>, move items: Vec<u64>) -> u64 fails { Problem } {
     let order: Vec<u64> = []
-    for i in 0..keys.len() { order.push(i) }
+    for i in 0..keys.len() { keys[i] = canonical_key(mut pool, keys[i]); order.push(i) }
     order.sort_by { a, b => compare(pool, keys[a], keys[b]) }
     let f = Value { kind: .Function }
     let sequence_domain = true
@@ -194,10 +577,10 @@ priv fn function_value(mut pool: Pool, move keys: Vec<u64>, move items: Vec<u64>
         let key = keys[i]
         let j = f.keys.len()
         if j > 0 && f.keys[j - 1] == key { fail evaluation("Duplicate function key") }
-        if j > 0 { comparable(pool, f.keys[j - 1], key)? }
+        if j > 0 { comparable(pool, key, f.keys[j - 1])? }
         f.keys.push(key)
         f.items.push(items[i])
-        if pool.values[key].kind != .Int || pool.values[key].number != j.to_i64() + 1 { sequence_domain = false }
+        if value_at(pool, key).kind != .Int || int_value(key) != j.to_i64() + 1 { sequence_domain = false }
     }
     if sequence_domain { return tuple(mut pool, move f.items) }
     intern(mut pool, move f)
@@ -206,210 +589,541 @@ priv fn function_value(mut pool: Pool, move keys: Vec<u64>, move items: Vec<u64>
 // Materialize a finite space only for operations that enumerate it. Membership
 // can check the domain and each field directly, even for an infinite range.
 priv fn enumerable(mut pool: Pool, id: u64) -> u64 fails { Problem } {
-    let kind = pool.values[id].kind
+    let kind = value_at(pool, id).kind
     if kind == .Set { return id }
+    if kind == .Sequence && item_count(value_at(pool, id)) == 2 {
+        let set = item_at(value_at(pool, id), 0)
+        let limit = number(item_at(value_at(pool, id), 1))?
+        let values: Vec<u64> = []
+        if limit < 0 { return set_value(mut pool, [])? }
+        values.push(tuple(mut pool, []))
+        let at: i64 = 0
+        while at < limit {
+            at += 1
+            if at > 1414 { fail evaluation("Sequence space too large to enumerate") }
+            let space = intern(mut pool, Value { kind: .Product, items: Vec.filled(at.to_u64(), set) })
+            let group = elements(mut pool, space)?
+            if group.is_empty() { break }
+            for item in group { values.push(item) }
+        }
+        return set_value(mut pool, move values)?
+    }
+    if kind == .Unsorted {
+        let items = contents(value_at(pool, id))
+        let keys: Vec<u64> = []
+        let order: Vec<u64> = []
+        for i in 0..items.len() {
+            let key = canonical_key(mut pool, items[i])
+            if i > 0 { comparable(pool, key, keys[i - 1])? }
+            keys.push(key)
+            order.push(i)
+        }
+        // Deduplicate by mathematical value but preserve the first
+        // representative. CHOOSE and ToString can observe that choice.
+        order.sort_by { i, j => if keys[i] == keys[j] { i.cmp(j) } else { compare(pool, keys[i], keys[j]) } }
+        let result: Vec<u64> = []
+        let previous = 0u64
+        for i in order {
+            if keys[i] != previous {
+                if previous != 0 { comparable(pool, previous, keys[i])? }
+                result.push(items[i])
+                previous = keys[i]
+            }
+        }
+        return intern(mut pool, Value { kind: .Set, items: result })
+    }
+    if kind == .Combinations || kind == .Power {
+        let count = subset_count(mut pool, id)?
+        if count > 1000000 { fail evaluation("Too many subsets to materialize") }
+        let cursor = walk(mut pool, id)?
+        let items: Vec<u64> = []
+        while walk_next(mut pool, mut cursor)? is .Some(item) { items.push(item) }
+        return intern(mut pool, Value { kind: .Set, items })
+    }
+    if kind == .Interval {
+        if value_at(pool, id).backing is .Enumeration { set } { return set }
+        let cursor = walk(mut pool, id)?
+        if cursor.end > 2147483647 { fail evaluation("Size of interval value exceeds the maximum representable size (32bits): ${render(pool, id)}.") }
+        if cursor.end > 1000001 { fail evaluation("Attempted to construct a set with too many elements (>1000000).") }
+        let items: Vec<u64> = Vec.with_capacity(cursor.end)
+        while walk_next(mut pool, mut cursor)? is .Some(x) { items.push(x) }
+        let set = intern(mut pool, Value { kind: .Set, items })
+        // A pointer from an older interval to a new set would keep all
+        // preceding trial values live. Only cache on retained intervals.
+        if id < pool.retained {
+            pool.heap[heap_slot(id)].backing = .Enumeration { set }
+            pool.retained = next_id(pool)
+        }
+        return set
+    }
     if kind == .Union {
-        let sets = pool.values[id].items.clone()
+        let sets = contents(value_at(pool, id))
+        if sets.len() == 1 {
+            let family = family_members(mut pool, sets[0])?
+            let out = set_value(mut pool, [])?
+            for child in family { out = binary(mut pool, "\\cup", out, child)? }
+            return enumerable(mut pool, out)?
+        }
         let a = enumerable(mut pool, sets[0])?
         let b = enumerable(mut pool, sets[1])?
         return binary(mut pool, "\\cup", a, b)?
     }
     if kind == .Difference || kind == .Intersection {
-        let sets = pool.values[id].items.clone()
-        let xs = elements(mut pool, sets[0])?
-        let result: Vec<u64> = []
-        for x in xs {
-            if member(mut pool, x, sets[1])? == (kind == .Intersection) { result.push(x) }
+        let sets = contents(value_at(pool, id))
+        if kind == .Intersection && (reducible(value_at(pool, sets[1]).kind) || !finite_set(mut pool, sets[0])?) {
+            return keep_members(mut pool, sets[1], sets[0], true)?
         }
-        return set_value(mut pool, move result)?
+        return keep_members(mut pool, sets[0], sets[1], kind == .Intersection)?
     }
     if kind != .RecordSpace && kind != .Space && kind != .Product { fail evaluation("Expected an enumerable set") }
-    let space = pool.values[id].clone()
-    let keys = if kind == .Space { elements(mut pool, space.items[0])? } else { space.keys.clone() }
-    let ranges: Vec<u64> = []
-    let size: u64 = 1
-    let dimensions = if kind == .Product { space.items.len() } else { keys.len() }
-    for i in 0..dimensions {
-        let set = enumerable(mut pool, if kind == .Space { space.items[1] } else { space.items[i] })?
-        let count = pool.values[set].items.len()
-        if count == 0 { return set_value(mut pool, [])? }
-        if size > 1000000 / count { fail evaluation("Function space too large to enumerate") }
-        size *= count
-        ranges.push(set)
-    }
-    let result: Vec<u64> = []
-    for rank in 0..size {
-        let items: Vec<u64> = Vec.filled(dimensions, 0)
-        let i = dimensions
-        let rest = rank
-        while i > 0 {
-            i -= 1
-            let choices = pool.values[ranges[i]].items
-            items[i] = choices[rest % choices.len()]
-            rest /= choices.len()
-        }
-        if kind == .Product { result.push(tuple(mut pool, move items)) }
-        else { result.push(function_value(mut pool, keys.clone(), move items)?) }
-    }
-    set_value(mut pool, move result)?
+    let cursor = product_walk(mut pool, id)?
+    if cursor.end > 1000000 { fail evaluation("Attempted to construct a set with too many elements (>1000000).") }
+    let items: Vec<u64> = Vec.with_capacity(cursor.end)
+    while walk_next(mut pool, mut cursor)? is .Some(x) { items.push(x) }
+    intern(mut pool, Value { kind: .Set, items })
 }
 
 priv fn elements(mut pool: Pool, id: u64) -> Vec<u64> fails { Problem } {
     let set = enumerable(mut pool, id)?
-    pool.values[set].items.clone()
+    contents(value_at(pool, set))
 }
 
 priv fn domain(mut pool: Pool, id: u64) -> Vec<u64> fails { Problem } {
-    let kind = pool.values[id].kind
-    if kind == .Function { return pool.values[id].keys.clone() }
+    let kind = value_at(pool, id).kind
+    if kind == .Lazy { let set = item_at(value_at(pool, id), 0); return elements(mut pool, set)? }
+    if kind == .Function { return value_at(pool, id).keys.clone() }
     if kind != .Tuple { fail evaluation("Expected a function") }
     let out: Vec<u64> = []
-    let len = pool.values[id].items.len()
-    for i in 0..len { out.push(integer(mut pool, i.to_i64() + 1)?) }
+    let len = item_count(value_at(pool, id))
+    for i in 0..len { out.push(integer(i.to_i64() + 1)?) }
     out
 }
 
-priv fn position(pool: Pool, id: u64, key: u64) -> u64 fails { Problem } {
-    let f = pool.values[id]
-    if f.kind == .Tuple {
-        let index = number(pool, key)?
-        if index > 0 && index.to_u64() <= f.items.len() { return index.to_u64() - 1 }
-    } else if f.kind == .Function {
-        for i in 0..f.keys.len() { if f.keys[i] == key { return i } }
+// Function keys and finite domains are already ordered. Compare keys
+// directly, in the same order as set equality. A mismatch can be a type
+// error, so an unequal ID alone cannot decide it.
+priv fn same_domain(mut pool: Pool, value: u64, required: u64) -> bool fails { Problem } {
+    if infinite_builtin(pool, required) {
+        let keys = domain(mut pool, value)?
+        let actual = set_value(mut pool, move keys)?
+        if value_at(pool, value).kind == .Tuple { fail kind_error(pool, actual, required, true) }
+        fail kind_error(pool, required, actual, true)
     }
-    fail evaluation("Function argument outside the domain")
+    let size = item_count(value_at(pool, value))
+    let tupled = value_at(pool, value).kind == .Tuple
+    if tupled && value_at(pool, required).kind == .Interval {
+        let bounds = value_at(pool, required).items
+        return int_value(bounds[0]) == 1 && int_value(bounds[1]) == size.to_i64()
+    }
+    let domain_id = enumerable(mut pool, required)?
+    if size != item_count(value_at(pool, domain_id)) { return false }
+    for i in 0..size {
+        let key = item_at(value_at(pool, domain_id), i)
+        if tupled && value_at(pool, key).kind == .Int {
+            if int_value(key) != i.to_i64() + 1 { return false }
+        } else {
+            let actual = if tupled { integer(i.to_i64() + 1)? } else { value_at(pool, value).keys[i] }
+            if actual != key && binary(mut pool, "=", actual, key)? != 2 { return false }
+        }
+    }
+    true
+}
+
+// TLC compares the query to the middle element first. The direction
+// matters when the two kinds are incompatible. For a short function
+// domain it then retries by equality in domain order.
+priv fn search_sorted(pool: Pool, items: Vec<u64>, key: u64) -> Option<u64> fails { Problem } {
+    let low: u64 = 0
+    let high = items.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let item = items[mid]
+        if item == key { return .Some(mid) }
+        if value_at(pool, key).kind == .Function && value_at(pool, item).kind != .Function &&
+            (value_at(pool, key).keys.all { id => value_at(pool, id).kind == .Text }) && value_at(pool, item).kind != .Atom {
+            fail kind_error(pool, key, item, false)
+        }
+        if checked_order(pool, key, item)? is .Greater { low = mid + 1 }
+        else { high = mid }
+    }
+    .None
+}
+
+priv fn update_position(pool: Pool, id: u64, key: u64) -> Option<u64> fails { Problem } {
+    let f = value_at(pool, id)
+    if f.kind == .Tuple {
+        let n = value_at(pool, key)
+        if n.kind != .Int || int_value(key) < 1 || int_value(key).to_u64() > item_count(f) { return .None }
+        return .Some(int_value(key).to_u64() - 1)
+    }
+    if value_at(pool, key).kind != .Text && (f.keys.all { k => value_at(pool, k).kind == .Text }) { return .None }
+    search_sorted(pool, f.keys, key)?
+}
+
+priv fn find_position(pool: Pool, id: u64, key: u64) -> Option<u64> fails { Problem } {
+    let f = value_at(pool, id)
+    if f.kind != .Function && f.kind != .Tuple { return .None }
+    update_position(pool, id, key) catch {
+        e => {
+            if f.keys.len() >= 32 { fail e }
+            for i in 0..f.keys.len() {
+                if f.keys[i] == key { return .Some(i) }
+                check_comparison(pool, f.keys[i], key, true)?
+            }
+            .None
+        }
+    }
+}
+
+// A speculative read can miss or encounter an incomparable key. Reserve
+// formatting the whole function for a failed TLA+ application.
+priv fn probe_position(pool: Pool, id: u64, key: u64) -> Option<u64> {
+    find_position(pool, id, key) ?? .None
+}
+
+priv fn position(pool: Pool, id: u64, key: u64) -> u64 fails { Problem } {
+    if find_position(pool, id, key)? is .Some(i) { return i }
+    if value_at(pool, id).kind == .Tuple && value_at(pool, key).kind != .Int {
+        fail evaluation("Attempted to apply tuple\n${pretty(render(pool, id), 80)}\nto non-integer argument ${render(pool, key)}")
+    }
+    fail application_error(pool, id, key)
+}
+
+// Both inputs are already sorted and unique. Merging once also checks
+// incompatible pairs in the same direction as a left-to-right union.
+priv fn merge_sets(mut pool: Pool, left: u64, right: u64) -> u64 fails { Problem } {
+    if value_at(pool, left).symbolic || value_at(pool, right).symbolic {
+        let items = contents(value_at(pool, left))
+        items.append_copy(value_at(pool, right).items)
+        let union = intern(mut pool, Value { kind: .Unsorted, items })
+        return enumerable(mut pool, union)?
+    }
+    let a = value_at(pool, left).items
+    let b = value_at(pool, right).items
+    if a.is_empty() { return right }
+    if b.is_empty() || left == right { return left }
+    let items: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if value_at(pool, a[i]).kind == .Function && value_at(pool, b[j]).kind == .Tuple &&
+            item_count(value_at(pool, a[i])) == item_count(value_at(pool, b[j])) &&
+            (value_at(pool, a[i]).keys.all { key => value_at(pool, key).kind == .Text }) {
+            fail kind_error(pool, a[i], b[j], false)
+        }
+        match checked_order(pool, a[i], b[j])? {
+            .Equal => { items.push(a[i]); i += 1; j += 1 }
+            .Less => { items.push(a[i]); i += 1 }
+            .Greater => { items.push(b[j]); j += 1 }
+        }
+    }
+    while i < a.len() { items.push(a[i]); i += 1 }
+    while j < b.len() { items.push(b[j]); j += 1 }
+    intern(mut pool, Value { kind: .Set, items })
+}
+
+priv fn set_kind(kind: Kind) -> bool {
+    match kind {
+        .Unbound | .Int | .Bool | .Text | .Atom | .Tuple | .Function | .Lazy => false
+        _ => true
+    }
+}
+
+// Validate each operand before touching the next. An empty factor
+// can suppress enumeration but cannot hide a bad set constructor.
+priv fn require_set(pool: Pool, value: u64, location: str) fails { Problem } {
+    if !set_kind(value_at(pool, value).kind) {
+        fail Problem { exit: 75, location: location.clone(), message: "Attempted to use the non-set value:\n${render(pool, value)}\nas a set." }
+    }
+}
+
+// Membership in an immutable set depends on both value IDs. Share a
+// bounded table across compiled and interpreted tests. Only completed
+// comparisons on retained values can outlive the current trial.
+@derive(Copy)
+priv struct Membership {
+    set: u64 = 0
+    key: u64 = 0
+    answer: bool = false
+}
+
+priv fn non_function(pool: Pool, value: u64, description: str) -> Problem {
+    evaluation("Attempted to check if \n${render(pool, value)}\nwhich is not a TLC function value, is in the set of functions:\n$description")
 }
 
 priv fn member(mut pool: Pool, value: u64, set: u64) -> bool fails { Problem } {
-    let kind = pool.values[set].kind
+    let domain = value_at(pool, set)
+    let kind = domain.kind
+    let candidate = value_at(pool, value)
+    let input = candidate.kind
+    if domain.uniform != .Unbound && input == domain.uniform { return domain.items.contains(value) }
+    if kind == .Unsorted || (kind == .Set && domain.symbolic) {
+        for i in 0..item_count(value_at(pool, set)) {
+            let item = item_at(value_at(pool, set), i)
+            if equal_values(mut pool, item, value)? { return true }
+        }
+        return false
+    }
+    let special = kind == .Naturals || kind == .Integers || kind == .Reals || kind == .Strings || kind == .Sequence
+    let space = kind == .Product || kind == .RecordSpace || kind == .Space
+    if (space || special) && input == .Atom {
+        if value_at(pool, value).atom == 0 { return false }
+        let shown = if special { set } else { enumerable(mut pool, set) ?? set }
+        fail evaluation("Attempted to check if the typed model value ${render(pool, value)} is an element of\n${render(pool, shown)}")
+    }
+    if special {
+        let expected = if kind == .Strings { Kind.Text } else if kind == .Sequence { Kind.Tuple } else { Kind.Int }
+        if input != expected {
+            fail evaluation("Attempted to check if the value:\n${render(pool, value)}\nis an element of ${render(pool, set)}.")
+        }
+    }
+    if (kind == .Product && input != .Tuple) || (kind == .RecordSpace && input != .Function) ||
+        (kind == .Space && input != .Tuple && input != .Function) {
+        let shown = enumerable(mut pool, set) ?? set
+        let y = render(pool, shown)
+        if kind == .Space { fail non_function(pool, value, y) }
+        let x = render(pool, value)
+        let class = if kind == .Product { "tuple" } else { "record" }
+        fail evaluation("Attempted to check if non-$class\n$x\nis in the set of ${class}s:\n$y")
+    }
     match kind {
-        .Naturals => return pool.values[value].kind == .Int && pool.values[value].number >= 0
-        .Integers => return pool.values[value].kind == .Int
-        .Strings => return pool.values[value].kind == .Text
+        .Interval => {
+            if value_at(pool, value).kind == .Atom && value_at(pool, value).atom == 0 { return false }
+            if !is_integer(value) {
+                fail evaluation("Attempted to check if the value:\n${render(pool, value)}\nis in the integer interval ${render(pool, set)}")
+            }
+            let x = int_value(value)
+            let bounds = value_at(pool, set).items
+            return x >= int_value(bounds[0]) && x <= int_value(bounds[1])
+        }
+        .Naturals => return value_at(pool, value).kind == .Int && int_value(value) >= 0
+        .Integers | .Reals => return value_at(pool, value).kind == .Int
+        .Anything => return true
+        .Strings => return value_at(pool, value).kind == .Text
         .Product | .Sequence => {
-            if pool.values[value].kind != .Tuple { return false }
-            let count = pool.values[value].items.len()
-            if kind == .Product && count != pool.values[set].items.len() { return false }
+            if value_at(pool, value).kind != .Tuple { return false }
+            let count = item_count(value_at(pool, value))
+            if kind == .Sequence && item_count(value_at(pool, set)) == 2 && count.to_i64() > number(item_at(value_at(pool, set), 1))? { return false }
+            if kind == .Product && count != item_count(value_at(pool, set)) { return false }
             for i in 0..count {
-                let element = pool.values[value].items[i]
-                let range = pool.values[set].items[if kind == .Sequence { 0u64 } else { i }]
+                let element = item_at(value_at(pool, value), i)
+                let range = item_at(value_at(pool, set), if kind == .Sequence { 0u64 } else { i })
                 if !member(mut pool, element, range)? { return false }
             }
             return true
         }
         .Union | .Difference | .Intersection => {
-            let a = pool.values[set].items[0]
-            let b = pool.values[set].items[1]
+            let a = item_at(value_at(pool, set), 0)
+            if kind == .Union && item_count(value_at(pool, set)) == 1 {
+                let sets = family_members(mut pool, a)?
+                for child in sets { if member(mut pool, value, child)? { return true } }
+                return false
+            }
+            let b = item_at(value_at(pool, set), 1)
             let left = member(mut pool, value, a)?
             if kind == .Union { return left || member(mut pool, value, b)? }
             return left && member(mut pool, value, b)? == (kind == .Intersection)
         }
-        .Power => {
-            let base = pool.values[set].items[0]
-            let items = elements(mut pool, value)?
-            for x in items { if !member(mut pool, x, base)? { return false } }
+        .Power | .Combinations => {
+            let base = item_at(value_at(pool, set), 0)
+            if !set_kind(input) {
+                let shown = display_value(mut pool, set)
+                fail evaluation("Attempted to check if the non-set value:\n${render(pool, value)}\nis in ${render(pool, shown)}")
+            }
+            if infinite_builtin(pool, value) {
+                fail evaluation("Attempted to check if a non-enumerable set is an element of SUBSET")
+            }
+            let items = enumerable(mut pool, value)?
+            let size = item_count(value_at(pool, items))
+            if kind == .Combinations && number(item_at(value_at(pool, set), 1))? != size.to_i64() { return false }
+            for i in 0..size {
+                let x = item_at(value_at(pool, items), i)
+                if !member(mut pool, x, base)? { return false }
+            }
             return true
         }
         .RecordSpace => {
-            if pool.values[value].kind != .Function || pool.values[value].keys != pool.values[set].keys { return false }
-            for i in 0..pool.values[set].items.len() {
-                let item = pool.values[value].items[i]
-                let field = pool.values[set].items[i]
+            if value_at(pool, value).kind != .Function || value_at(pool, value).keys != value_at(pool, set).keys { return false }
+            for i in 0..item_count(value_at(pool, set)) {
+                let item = item_at(value_at(pool, value), i)
+                let field = item_at(value_at(pool, set), i)
                 if !member(mut pool, item, field)? { return false }
             }
             return true
         }
         _ => {}
     }
-    if pool.values[set].kind == .Space {
-        let src = pool.values[set].items[0]
-        let dst = pool.values[set].items[1]
-        if pool.values[value].kind != .Function && pool.values[value].kind != .Tuple { return false }
-        let keys = domain(mut pool, value)?
-        if set_value(mut pool, move keys)? != src { return false }
-        let items = pool.values[value].items.clone()
-        for x in items { if !member(mut pool, x, dst)? { return false } }
+    if value_at(pool, set).kind == .Space {
+        let src = item_at(value_at(pool, set), 0)
+        let dst = item_at(value_at(pool, set), 1)
+        if value_at(pool, value).kind != .Function && value_at(pool, value).kind != .Tuple { return false }
+        if !same_domain(mut pool, value, src)? { return false }
+        for i in 0..item_count(value_at(pool, value)) {
+            let x = item_at(value_at(pool, value), i)
+            if !member(mut pool, x, dst)? { return false }
+        }
         return true
     }
-    if pool.values[set].kind != .Set { fail evaluation("Expected a set") }
-    let items = pool.values[set].items
-    let low: u64 = 0
-    let high = items.len()
-    while low < high {
-        let mid = low + (high - low) / 2
-        if items[mid] == value { return true }
-        comparable(pool, items[mid], value)?
-        if compare(pool, items[mid], value) is .Less { low = mid + 1 }
-        else { high = mid }
+    if value_at(pool, set).kind != .Set { fail evaluation("Attempted to use the non-set value:\n${pretty(render(pool, set), 80)}\nas a set.") }
+    let query = value
+    if value_at(pool, value).symbolic {
+        let xs = value_at(pool, set).items
+        if xs.is_empty() { return false }
+        if xs.len() == 1 {
+            let item = xs[0]
+            return equal_values(mut pool, item, value)?
+        }
+        // Only a compound element can match a symbolic value. On a
+        // scalar domain preserve the query as written for the diagnostic.
+        // Untyped model values sort before the other elements.
+        let last = value_at(pool, xs[xs.len() - 1]).kind
+        if last == .Set || last == .Tuple || last == .Function { query = canonical_key(mut pool, value) }
     }
-    false
+    let cache = pool.optimized && set < pool.retained && (value < pool.retained || is_integer(value)) &&
+        !value_at(pool, set).items.is_empty() && !value_at(pool, set).delayed && !value_at(pool, value).delayed
+    let at = 0u64
+    if cache {
+        if pool.membership.is_empty() { pool.membership = Vec.filled(4096, Membership {}) }
+        at = std.hash.mix64(append_hash(set, value)) & 4095
+        let hit = pool.membership[at]
+        if hit.set == set && hit.key == value { return hit.answer }
+    }
+    let items = value_at(pool, set).items
+    let found = search_sorted(pool, items, query) catch {
+        e => {
+            if items.len() != 1 { fail e }
+            check_comparison(pool, items[0], value, true)?
+            return false
+        }
+    }
+    let answer = found.is_some()
+    if cache { pool.membership[at] = Membership { set, key: value, answer } }
+    answer
+}
+
+priv fn record_key(pool: Pool, key: u64) -> bool {
+    if value_at(pool, key).kind != .Text { return false }
+    let name = raw_text(pool, key)
+    if name.len() > 3 && (name.starts_with("WF_") || name.starts_with("SF_")) { return false }
+    let alphabetic = false
+    for c in name.chars() {
+        if std.text.is_alphabetic(c) { alphabetic = true }
+        else if c != '_' && !std.text.is_alphanumeric(c) { return false }
+    }
+    alphabetic
+}
+
+priv fn record_form(pool: Pool, id: u64) -> bool {
+    let v = value_at(pool, id)
+    (v.kind == .Function || v.kind == .RecordSpace) && (v.keys.all { key => record_key(pool, key) })
 }
 
 priv fn render(pool: Pool, id: u64) -> str {
-    let v = pool.values[id]
+    let v = value_at(pool, id)
     match v.kind {
         .Bool => if id == 2 { "TRUE" } else { "FALSE" }
-        .Int => std.text.show(v.number)
+        .Int => std.text.show(int_value(id))
+        .Interval => "${render(pool, item_at(v, 0))}..${render(pool, item_at(v, 1))}"
         .Naturals => "Nat"
         .Integers => "Int"
+        .Reals => "Real"
+        .Anything => "Any"
         .Strings => "STRING"
-        .Sequence => "Seq(${render(pool, v.items[0])})"
+        .Sequence => "Seq(${render(pool, item_at(v, 0))})"
         .Product => {
             let parts: Vec<str> = []
-            for x in v.items { parts.push(render(pool, x)) }
+            for x in contents(v) { parts.push(render(pool, x)) }
             std.text.join(parts, " \\X ")
         }
+        .Combinations => "kSubset(${render(pool, item_at(v, 1))}, ${render(pool, item_at(v, 0))})"
         .Power => {
             let out = "SUBSET "
-            out.push(render(pool, v.items[0]))
+            if value_at(pool, item_at(v, 0)).kind == .Interval { out.push("(${render(pool, item_at(v, 0))})") }
+            else { out.push(render(pool, item_at(v, 0))) }
             out
         }
         .Union | .Intersection | .Difference => {
-            let out = render(pool, v.items[0])
+            if item_count(v) == 1 { return "UNION ${render(pool, item_at(v, 0))}" }
+            let out = render(pool, item_at(v, 0))
             out.push(if v.kind == .Union { " \\cup " } else if v.kind == .Difference { " \\ " } else { " \\cap " })
-            out.push(render(pool, v.items[1]))
+            out.push(render(pool, item_at(v, 1)))
             out
         }
-        .Text | .Atom => v.text.clone()
-        .Set | .Tuple => {
+        .Text | .Atom => symbol_text(pool, v)
+        .Set | .Unsorted | .Tuple => {
             let parts: Vec<str> = []
-            for x in v.items { parts.push(render(pool, x)) }
+            for x in contents(v) { parts.push(render(pool, x)) }
             let out = if v.kind == .Tuple { "<<" } else { "{" }
             out.push(std.text.join(parts, ", "))
             out.push(if v.kind == .Tuple { ">>" } else { "}" })
             out
         }
         .Function | .RecordSpace => {
-            let record = true
-            for key in v.keys { if pool.values[key].kind != .Text { record = false } }
+            let record = record_form(pool, id)
             let out = if record { "[" } else { "(" }
             for i in 0..v.keys.len() {
                 if i > 0 { out.push(if record { ", " } else { " @@ " }) }
                 let key = render(pool, v.keys[i])
                 if record { out.push(key[1..key.len() - 1]); out.push(if v.kind == .RecordSpace { ": " } else { " |-> " }) }
                 else { out.push(key); out.push(" :> ") }
-                out.push(render(pool, v.items[i]))
+                out.push(render(pool, item_at(v, i)))
             }
             out.push(if record { "]" } else { ")" })
             out
         }
         .Space => {
             let out = "["
-            out.push(render(pool, v.items[0]))
+            out.push(render(pool, item_at(v, 0)))
             out.push(" -> ")
-            out.push(render(pool, v.items[1]))
+            out.push(render(pool, item_at(v, 1)))
             out.push("]")
             out
         }
+        .Lazy => "[function over ${render(pool, item_at(v, 0))}]"
         .Unbound => "null"
     }
 }
 
 test "functions with consecutive integer keys are tuples even when entered backwards" {
     let pool = Pool {}
-    let two = integer(mut pool, 2)?
-    let one = integer(mut pool, 1)?
+    let two = integer(2)?
+    let one = integer(1)?
     let f = function_value(mut pool, [two, one], [one, two])?
     assert render(pool, f) == "<<2, 1>>"
     assert f == tuple(mut pool, [two, one])
+}
+
+// A family such as {[1..n -> S] : n \in 0..N} mixes the explicit
+// singleton {<<>>} with symbolic function spaces. UNION consumes its
+// members without requiring an order between the spaces themselves.
+priv fn contains_space(pool: Pool, family: u64) -> bool {
+    let v = value_at(pool, family)
+    (v.kind == .Set || v.kind == .Unsorted) && (v.items.any { item => value_at(pool, item).kind == .Space })
+}
+
+priv fn family_members(mut pool: Pool, family: u64) -> Vec<u64> fails { Problem } {
+    if contains_space(pool, family) { return contents(value_at(pool, family)) }
+    elements(mut pool, family)?
+}
+
+// TLC flattens explicit enumerations immediately. Other families stay
+// symbolic until a consumer needs a canonical order or membership.
+priv fn union_family(mut pool: Pool, family: u64) -> u64 fails { Problem } {
+    let raw = value_at(pool, family).kind == .Unsorted
+    let sets = if raw { contents(value_at(pool, family)) } else { elements(mut pool, family)? }
+    if !(sets.all { id => value_at(pool, id).kind == .Set || value_at(pool, id).kind == .Unsorted }) {
+        return intern(mut pool, Value { kind: .Union, items: [family] })
+    }
+    for set in sets {
+        if value_at(pool, set).kind == .Unsorted {
+            let items = value_at(pool, set).items
+            for i in 1..items.len() { check_comparison(pool, items[i - 1], items[i], true)? }
+        }
+    }
+    if raw {
+        for i in 1..sets.len() { check_comparison(pool, sets[i - 1], sets[i], true)? }
+    }
+    let values: Vec<u64> = []
+    for set in sets { for id in value_at(pool, set).items { values.push(id) } }
+    set_value(mut pool, move values)?
 }

@@ -1,0 +1,258 @@
+namespace engine
+
+priv fn obligation_mask(count: u64) -> u64 {
+    if count == 64 { ~0u64 } else { (1u64 << count) - 1 }
+}
+
+// Visit successors last first, as TLC does. A state disallowed on a
+// recurring loop can still be on the prefix. Defer its successors to a
+// new traversal. For an eventuality those paths are absent altogether.
+priv fn fair_components(s: Search, paths: Vec<Visit>, offset: u64, allowed: Vec<bool>, required: Vec<bool>, count: u64, recurring: bool, mut ids: Vec<u64>, deferred: bool, forward: bool, mut inspected: Vec<u64>) -> Vec<u64> {
+    let n = s.disabled.len()
+    let link = Vec.filled(n, 0u64)
+    let low = Vec.filled(n, 0u64)
+    let index = Vec.filled(n, paths.len())
+    let roots: Vec<u64> = []
+    for i in offset..paths.len() {
+        let v = paths[i]
+        index[v.state] = i
+        if v.parent <= offset { roots.push(v.state) }
+    }
+    if offset != 0 {
+        // In a leads-to tableau a prefix may defer the trigger on each
+        // step. Visit the first suffixes reached by the same reverse DFS
+        // as the component search. Keep the BFS parents for short traces.
+        let priority = Vec.filled(n, n)
+        let stack: Vec<u64> = []
+        let number: u64 = 0
+        for i in 0..offset {
+            if paths[i].parent != 0 { break }
+            stack.push(paths[i].state)
+            while !stack.is_empty() {
+                let at = stack.pop() ?? n
+                if priority[at] != n { continue }
+                priority[at] = number
+                number += 1
+                for j in 0..outdegree(s, at) {
+                    let edge = edge_at(s, at, j)
+                    if edge.dest < n && priority[edge.dest] == n { stack.push(edge.dest) }
+                }
+            }
+        }
+        roots.sort_by { a, b => priority[a].cmp(priority[b]) }
+    }
+    let all = obligation_mask(count)
+    let done = n + 1
+    let active: Vec<u64> = []
+    let frames: Vec<Dfs> = []
+    let order: Vec<u64> = []
+    let clock: u64 = 0
+    let cursor: u64 = 0
+    while cursor < roots.len() {
+        let root = roots[cursor]
+        cursor += 1
+        if link[root] != 0 { continue }
+        frames.push(Dfs { node: root })
+        while !frames.is_empty() {
+            let top = frames.len() - 1
+            let src = frames[top].node
+            if link[src] == 0 {
+                clock += 1
+                link[src] = clock
+                low[src] = clock
+                if recurring {
+                    for j in 0..outdegree(s, src) {
+                        let edge = edge_at(s, src, j)
+                        if (!allowed[src] || edge.blocked) && edge.dest < n && link[edge.dest] == 0 { roots.push(edge.dest) }
+                    }
+                }
+                if !allowed[src] {
+                    link[src] = done
+                    let _ = frames.pop() ?? Dfs { node: 0 }
+                    continue
+                }
+                active.push(src)
+                frames[top].at = outdegree(s, src)
+            }
+            if frames[top].at != 0 {
+                frames[top].at -= 1
+                let pos = if forward { outdegree(s, src) - 1 - frames[top].at } else { frames[top].at }
+                let edge = edge_at(s, src, pos)
+                let dest = edge.dest
+                if edge.blocked || dest >= n || link[dest] == done || index[dest] == paths.len() { continue }
+                if link[dest] == 0 { frames.push(Dfs { node: dest }) }
+                else if link[dest] < low[src] { low[src] = link[dest] }
+                continue
+            }
+            let _ = frames.pop() ?? Dfs { node: 0 }
+            if top > 0 {
+                let parent = frames[top - 1].node
+                if low[src] < low[parent] { low[parent] = low[src] }
+            }
+            if link[src] != low[src] { continue }
+
+            // Active nodes numbered at least as high as this root
+            // belong to this component. No reverse edge list is needed.
+            let start = active.len() - 1
+            while active[start] != src { start -= 1 }
+            let possible: u64 = 0
+            let target = false
+            for i in start..active.len() {
+                let v = active[i]
+                if deferred { inspected.push(v) }
+                possible = possible | s.disabled[v]
+                target = target || required[v]
+                for j in 0..outdegree(s, v) {
+                    let edge = edge_at(s, v, j)
+                    if edge.blocked || edge.dest >= n { continue }
+                    let label = link[edge.dest]
+                    if label >= link[src] && label != done { possible = possible | edge.satisfies }
+                }
+            }
+            if target && possible == all {
+                for i in start..active.len() { ids[active[i]] = src + 1; order.push(index[active[i]]) }
+            }
+            while active.len() > start {
+                let v = active.pop() ?? src
+                link[v] = done
+            }
+        }
+    }
+    order
+}
+
+// A loop through an accepting component can visit each outstanding
+// obligation in turn. After collecting one, vertices become eligible
+// again. End with a shortest path to the entry, so repeated states are
+// needed only when the loop really visits several parts of the graph.
+@derive(Copy)
+priv struct Arc {
+    src: u64
+    edge: u64
+}
+
+priv fn close_walk(s: Search, ids: Vec<u64>, cur: u64, root: u64, mut route: Vec<Arc>) -> bool {
+    if cur == root { return true }
+    let n = ids.len()
+    let back = Vec.filled(n, Arc { src: n, edge: 0 })
+    let search: Vec<u64> = [cur]
+    let head: u64 = 0
+    while head < search.len() {
+        let v = search[head]
+        head += 1
+        for k in 0..outdegree(s, v) {
+            let e = edge_at(s, v, k)
+            if e.blocked || e.dest >= n || ids[e.dest] != ids[root] || e.dest == cur || back[e.dest].src != n { continue }
+            back[e.dest] = Arc { src: v, edge: k }
+            if e.dest == root {
+                let tail: Vec<Arc> = []
+                let step = root
+                while step != cur {
+                    tail.push(back[step])
+                    step = back[step].src
+                }
+                tail.reverse()
+                route.append_copy(tail)
+                return true
+            }
+            search.push(e.dest)
+        }
+    }
+    false
+}
+
+// Seek a walk that witnesses each obligation and closes at the entry.
+// WF(A) is an edge obligation. The first edge out of a disabling state
+// suffices, including the implicit stuttering edge after the real ones.
+// SF clauses left after suffix selection require a changing step.
+priv fn fair_walk(s: Search, ids: Vec<u64>, root: u64, disabled: Vec<u64>, count: u64,
+                  fair: u64, strong: u64, take: u64) -> Option<Vec<Arc>> {
+    let n = ids.len()
+    let missing = obligation_mask(count) & ~(strong & ~take)
+    let weak = fair & ~strong
+    if strong != 0 && s.projected && (strong & ~disabled[root]) == 0 {
+        for j in 0..outdegree(s, root) {
+            let edge = edge_at(s, root, j)
+            if !edge.blocked && edge.dest == root && (edge.satisfies | disabled[root]) == missing {
+                return .Some([])
+            }
+        }
+    }
+    let route: Vec<Arc> = []
+    let seen = Vec.filled(n, 0u64)
+    let round = 1u64
+    let cur = root
+    let floor: u64 = 0
+    seen[root] = round
+    let returning = false
+    while missing != 0 {
+        let before = missing
+        missing = missing & ~(disabled[cur] & ~fair)
+        if missing == 0 { break }
+        let off = disabled[cur] & weak
+        let end = outdegree(s, cur)
+        let next = end + 1
+        let implicit = true
+        // The last edge is a stutter unless a real self loop already
+        // represents it. Take the first edge that discharges a condition.
+        // Otherwise prefer the last unseen neighbor, or the first unseen
+        // one when backtracking, in TLC's trace order.
+        for k in 0..(end + 1) {
+            if k == end && !implicit { break }
+            let edge = if k == end { Edge { dest: cur, action: 0 } } else { edge_at(s, cur, k) }
+            if edge.blocked || edge.dest >= n || ids[edge.dest] != ids[root] { continue }
+            if edge.dest == cur { implicit = false }
+            if ((edge.satisfies | off) & missing) != 0 {
+                missing = missing & ~(edge.satisfies | off)
+                next = k
+                break
+            }
+            if missing != before || seen[edge.dest] != round {
+                next = k
+                if returning { break }
+            }
+        }
+        if next > end {
+            if route.len() <= floor { return .None }
+            let arc = route.pop() ?? Arc { src: root, edge: 0 }
+            cur = arc.src
+            returning = true
+            continue
+        }
+        if next < end {
+            route.push(Arc { src: cur, edge: next })
+            cur = edge_at(s, cur, next).dest
+        }
+        returning = false
+        if missing != before { round += 1; floor = route.len() }
+        else { seen[cur] = round }
+    }
+    if !close_walk(s, ids, cur, root, mut route) { return .None }
+    .Some(move route)
+}
+
+priv fn show_walk(m: Model, mut s: Search, route: Vec<Arc>) needs { Host } {
+    let back = s.result.trace.len().to_i64() - 1
+    let steps = route.filter { arc => edge_at(s, arc.src, arc.edge).dest != arc.src }
+    for i in 0..steps.len() {
+        let arc = steps[i]
+        let edge = edge_at(s, arc.src, arc.edge)
+        // Several actions may lead to the same row. TLC prints the first
+        // one, even if the component walk used a later parallel edge.
+        if !s.projected && s.edges.ends.is_empty() {
+            for k in 0..arc.edge {
+                let first = edge_at(s, arc.src, k)
+                if first.dest == edge.dest && first.actual == edge.actual { edge = first; break }
+            }
+        }
+        let c = edge_candidate(s.transitions, s.states, edge)
+        let display = step(m, mut s.pool, c, arc.src + 1, s.states)
+        if i + 1 == steps.len() {
+            s.result.loop_to = back
+            s.result.loop_action = c.action.clone()
+            s.result.loop_group = c.group
+            s.result.loop_parent = arc.src + 1
+            s.result.loop_location = display.location
+        } else { s.result.trace.push(move display) }
+    }
+}

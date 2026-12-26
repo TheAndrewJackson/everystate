@@ -1,0 +1,181 @@
+namespace engine
+
+// A conjunction of <>[]P has a common suffix on which every P holds.
+// A further []<>Q requires a visit to Q on the loop. Both negated WF
+// and negated SF have this form. Keep the tableau for other formulas.
+priv struct Suffix {
+    states: Vec<u64> = []
+    actions: Vec<u64> = []
+    visit: Option<u64> = .None
+}
+
+priv fn suffix_level(m: Model, f: Formula, id: u64, depth: u64) -> Option<bool> {
+    if depth > 128 { return .None }
+    let t = f.terms[id]
+    if t.rule == .Yes || t.rule == .No { return .Some(false) }
+    if t.rule == .Both || t.rule == .Either {
+        let .Some(a) = suffix_level(m, f, t.left, depth + 1) else { return .None }
+        let .Some(b) = suffix_level(m, f, t.right, depth + 1) else { return .None }
+        return .Some(a || b)
+    }
+    if t.scope.primed { return .None }
+    let deps = Dependencies { action: true, recursive: true }
+    if t.rule == .Repeated {
+        for arg in t.choices {
+            if !dependencies(m, arg, mut deps, 0) { return .None }
+            let level = expression_level(m, arg) catch { Problem { .. } => return .None }
+            if level == .Action { return .None }
+        }
+        if !concrete_scope(m, deps, t.scope) { return .None }
+        return .Some(false)
+    }
+    if t.rule == .Enabled || t.rule == .Taken {
+        for arg in m.nodes[t.left].args { if !dependencies(m, arg, mut deps, 0) { return .None } }
+        if !concrete_scope(m, deps, t.scope) { return .None }
+        return .Some(t.rule == .Taken)
+    }
+    if t.rule != .Atom { return .None }
+    if !dependencies(m, t.left, mut deps, 0) || !concrete_scope(m, deps, t.scope) { return .None }
+    let level = expression_level(m, t.left) catch { Problem { .. } => return .None }
+    .Some(level == .Action)
+}
+
+priv fn collect_suffix(m: Model, f: Formula, id: u64, mut plan: Suffix, depth: u64) -> bool {
+    if depth > 128 { return false }
+    let t = f.terms[id]
+    if t.rule == .Both {
+        return collect_suffix(m, f, t.left, mut plan, depth + 1) && collect_suffix(m, f, t.right, mut plan, depth + 1)
+    }
+    if (t.rule == .Repeated || (t.rule == .Always && f.terms[t.left].rule == .Eventually)) && plan.visit.is_none() {
+        let body = if t.rule == .Repeated { id } else { f.terms[t.left].left }
+        if suffix_level(m, f, body, 0) != .Some(false) { return false }
+        plan.visit = .Some(body)
+        return true
+    }
+    if t.rule != .Eventually || f.terms[t.left].rule != .Always { return false }
+    let body = f.terms[t.left].left
+    let .Some(action) = suffix_level(m, f, body, 0) else { return false }
+    if action { plan.actions.push(body) } else { plan.states.push(body) }
+    true
+}
+
+priv fn suffix_truth(m: Model, mut pool: Pool, f: Formula, id: u64, row: Vec<u64>, dest: Vec<u64>) -> bool needs { Host } fails { Problem } {
+    let t = f.terms[id]
+    if t.rule == .Repeated {
+        for arg in t.choices {
+            if temporal_truth(m, mut pool, arg, row, dest, t.scope)? != t.neg { return true }
+        }
+        return false
+    }
+    if t.rule == .Enabled || t.rule == .Taken { return fair_atom(m, mut pool, t, row, dest)? != t.neg }
+    if t.rule == .Atom { return temporal_truth(m, mut pool, t.left, row, dest, t.scope)? != t.neg }
+    if t.rule == .Yes || t.rule == .No { return t.rule == .Yes }
+    let a = suffix_truth(m, mut pool, f, t.left, row, dest)?
+    let b = suffix_truth(m, mut pool, f, t.right, row, dest)?
+    if t.rule == .Both { a && b } else { a || b }
+}
+
+priv fn suffix_loop(m: Model, cfg: Config, mut s: Search, prop: Eventual, f: Formula, strong: u64) -> Option<bool> needs { Host } {
+    if s.projected || s.compact || s.pool.runtime.limited ||
+        (cfg.temporal.any { item => item.formula.is_none() }) ||
+        s.result.sim.is_some() || !cfg.symmetry.is_empty() || !s.transitions.hidden.is_empty() { return .None }
+    let plan = Suffix {}
+    if !collect_suffix(m, f, f.first, mut plan, 0) { return .None }
+    let level = s.pool.runtime.level
+    let result = search_suffix(m, cfg, mut s, prop, f, plan, strong) ?? .None
+    if !plan.actions.is_empty() {
+        for i in 0..s.disabled.len() {
+            for k in 0..outdegree(s, i) {
+                if edge_at(s, i, k).blocked { block_edge(mut s, i, k, false) }
+            }
+        }
+    }
+    s.pool.runtime.level = level
+    result
+}
+
+// A subscript in <<A>>_v is a state function. Evaluate it once per
+// state, then compare its value IDs on each edge before evaluating A.
+priv struct ChangingStep {
+    atom: u64
+    subscripts: Vec<u64> = []
+}
+
+priv fn search_suffix(m: Model, cfg: Config, mut s: Search, prop: Eventual, f: Formula, plan: Suffix, strong: u64) -> Option<bool> needs { Host } fails { Problem } {
+    let n = s.disabled.len()
+    let allowed = Vec.filled(n, true)
+    let required: Vec<bool> = []
+    let stutters = true
+    let changes: Vec<ChangingStep> = []
+    let fallback: Vec<u64> = []
+    let relations: Vec<Relation> = []
+    for id in plan.actions {
+        let term = f.terms[id]
+        if s.pool.optimized && term.rule == .Taken {
+            let vars = m.nodes[term.left].args[0]
+            let step = ChangingStep { atom: id, subscripts: Vec.with_capacity(n) }
+            for i in 0..n {
+                let row = state_row(s.states, i)
+                s.pool.runtime.level = state_depth(s.states, i)
+                step.subscripts.push(eval(m, mut s.pool, vars, row, row, term.scope)?)
+            }
+            changes.push(move step)
+        } else if s.pool.optimized && relation(m, mut s.pool, term, id) is .Some(r) { relations.push(move r) }
+        else { fallback.push(id) }
+    }
+    for i in 0..n {
+        s.pool.runtime.level = state_depth(s.states, i)
+        let row = state_row(s.states, i)
+        for pred in plan.states {
+            if !suffix_truth(m, mut s.pool, f, pred, row, row)? { allowed[i] = false }
+        }
+        if plan.visit is .Some(id) { required.push(suffix_truth(m, mut s.pool, f, id, row, row)?) }
+        if plan.actions.is_empty() { continue }
+        for r in mut relations { relation_rows(m, mut s.pool, mut s.changes, mut r, row)? }
+        // Include implicit stuttering. Evaluate even outside the allowed
+        // suffix so an undefined predicate still reaches the tableau.
+        let count = outdegree(s, i)
+        for k in 0..(count + 1) {
+            let dest = if k == count { i } else { edge_at(s, i, k).dest }
+            if dest >= n { continue }
+            let next = state_row(s.states, dest)
+            let blocked = false
+            for step in changes {
+                let term = f.terms[step.atom]
+                let action = m.nodes[term.left].args[1]
+                let taken = step.subscripts[i] != step.subscripts[dest] &&
+                    truth(eval(m, mut s.pool, action, row, next, term.scope)?)?
+                if taken == term.neg { blocked = true }
+            }
+            for r in relations {
+                if !relates(mut s.pool, r, row, next)? { blocked = true }
+            }
+            for pred in fallback {
+                if !suffix_truth(m, mut s.pool, f, pred, row, next)? { blocked = true }
+            }
+            if s.options.audit && (!relations.is_empty() || !changes.is_empty()) {
+                let expected = false
+                for pred in plan.actions {
+                    if !suffix_truth(m, mut s.pool, f, pred, row, next)? { expected = true }
+                }
+                if expected != blocked {
+                    s.result.status = "error"
+                    s.result.exit = 255
+                    s.result.message = "Compiled temporal action disagrees with its definition"
+                    return .None
+                }
+            }
+            if blocked {
+                if k == count { stutters = false }
+                else { block_edge(mut s, i, k, true) }
+            }
+        }
+    }
+    // A proof of absence needs no path back to the initial states.
+    // If the formula forbids stuttering, our graph is an overestimate.
+    // Only an absence proof is sound in that case.
+    if suffix_acceptance(s, allowed.clone(), required, cfg.fair.len(), strong) == .Absent { return .Some(false) }
+    if !stutters { return .None }
+    let paths = reachable(s, allowed, true)
+    .Some(find_loop(m, cfg, mut s, prop, LoopQuery { paths, allowed, required }, strong))
+}

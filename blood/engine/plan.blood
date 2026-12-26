@@ -1,0 +1,295 @@
+namespace engine
+
+// Expand finite, state-independent choices once. Drafts use the same
+// goal order and lexical scopes as advance. Splitting a disjunction before
+// all variables are assigned preserves duplicate successors and their order.
+priv struct Draft {
+    program: Program
+    todo: Vec<Goal>
+}
+
+priv fn plan_keep(m: Model, mut p: Program, id: u64, frame: Frame, depth: u64) -> bool {
+    if depth > 64 { return false }
+    let n = m.nodes[id]
+    if n.op == "<<" {
+        for arg in n.args { if !plan_keep(m, mut p, arg, frame, depth + 1) { return false } }
+        return true
+    }
+    if direct_slot(m, id, frame) is .Some(i) {
+        if p.assigned.contains(i) { return false }
+        p.assigned.push(i)
+        return true
+    }
+    if n.op == "ref" && n.args.is_empty() && m.defs.get_view(n.name) is .Some(d) &&
+        d.body < id && !d.instance && d.params.is_empty() && lookup_binding(frame, frame.locals.len(), n.binding).is_none() {
+        return plan_keep(m, mut p, d.body, frame, depth + 1)
+    }
+    false
+}
+
+priv fn plan_write(m: Model, mut pool: Pool, mut p: Program, i: u64, id: u64, frame: Frame) -> bool needs { Host } {
+    if p.assigned.contains(i) { return false }
+    if direct_slot(m, id, frame) == .Some(i) { p.assigned.push(i); return true }
+    let n = m.nodes[id]
+    let write = Output { slot: i }
+    if n.op == "update" {
+        let paths = update_paths(m, mut pool, i, id, frame)
+        if !paths.is_empty() {
+            if !plan_updates(m, mut pool, mut p, id, frame, paths) { return false }
+            p.assigned.push(i)
+            return true
+        }
+    }
+    if n.op == "\\cup" && direct_slot(m, n.args[0], frame) == .Some(i) {
+        if !plan_value(m, mut pool, mut p, n.args[1], frame, .None, 0) { return false }
+        write = Output { slot: i, kind: .Union }
+    } else {
+        if n.op == "space" || n.op == "SUBSET" || n.op == ".." { return false }
+        if !plan_value(m, mut pool, mut p, id, frame, .None, 0) { return false }
+    }
+    p.assigned.push(i)
+    p.writes.push(write)
+    p.code.push(.Store)
+    true
+}
+
+// Before the last assignment even a state predicate can introduce
+// choices. An existential or a disjunction contributes one successor
+// per witness, including when it occurs inside a universal quantifier.
+priv fn single_test(m: Model, id: u64, depth: u64) -> bool {
+    if depth > 16 { return false }
+    let n = m.nodes[id]
+    match n.op {
+        "\\E" | "\\/" | "box" | "angle" | "invoke" | "UNCHANGED" | "\\cdot" | "[" => false
+        "=>" | "\\A" => single_test(m, n.args[1], depth + 1)
+        "/\\" | "IF" | "local" => n.args.all { arg => single_test(m, arg, depth + 1) }
+        "ref" => false
+        _ => true
+    }
+}
+
+priv fn plan_choice(m: Model, pool: Pool, mut pending: Vec<Draft>, d: Draft, g: Goal, xs: Vec<u64>, assigned: Option<u64>) -> bool {
+    let n = m.nodes[g.id]
+    let domain_id = if assigned.is_some() { n.args[1] } else { n.args[0] }
+    if xs.len() + pending.len() > 256 { return false }
+    if n.op == "\\A" {
+        let other = d.clone()
+        let j = xs.len()
+        while j > 0 {
+            j -= 1
+            let frame = bind_pattern(m, pool, g.frame, n, xs[j]) catch { Problem { .. } => return false }
+            other.todo.push(Goal { id: n.args[1], frame })
+        }
+        pending.push(move other)
+        return true
+    }
+    let named = g.named && !depends_on_state(m, domain_id)
+    let j = xs.len()
+    while j > 0 {
+        j -= 1
+        let value = xs[j]
+        let other = d.clone()
+        if assigned is .Some(i) {
+            if other.program.assigned.contains(i) { return false }
+            other.program.assigned.push(i)
+            other.program.code.push(.Constant { value })
+            other.program.code.push(.Store)
+            other.program.writes.push(Output { slot: i })
+        } else {
+            let frame = bind_pattern(m, pool, g.frame, n, value) catch { Problem { .. } => return false }
+            if named { other.program.template.variant = value }
+            other.todo.push(Goal { id: n.args[1], frame, named })
+        }
+        pending.push(move other)
+    }
+    true
+}
+
+priv fn finish_program(mut p: Program, opts: CheckOptions, width: u64) {
+    // A disabled branch need not read its operands. In particular,
+    // a queue may be empty precisely when its head would be undefined.
+    if p.code.len() >= 4 && p.code[0] is .Load(index) && index == 0 && p.code[1] is .Constant(value) &&
+        p.code[2] is .Binary(op) && (op == "=" || op == "/=") && p.code[3] is .Guard(want) {
+        p.start = 4
+        p.first = value
+        p.equal = (op == "=") == want
+    } else if p.code.len() >= 2 && p.code[0] is .Load(index) && index == 0 && p.code[1] is .Guard(want) {
+        p.start = 2
+        p.equal = want
+    }
+    p.inputs = Vec.filled(p.reads.len(), 0u64)
+    p.outputs = p.writes.len()
+    if !p.resume.is_empty() { p.outputs += 1 }
+    p.changes = Vec.with_capacity(p.outputs)
+    // With a single guard and literal assignments the patch is final.
+    // Keep its operands next to the program, even with caching disabled.
+    if p.resume.is_empty() && p.code.len() == p.start + p.outputs * 2 {
+        p.fixed = for i in 0..p.outputs {
+            let at = p.start + i * 2
+            if !(p.code[at + 1] is .Store) { break false }
+            if p.code[at] is .Constant(value) { p.changes.push(value); continue }
+            // EXCEPT ![key] = @ still validates the path. Zero marks
+            // this identity replacement, never a value in the model.
+            let .Load { index } = p.code[at] else { break false }
+            let r = p.reads[index]
+            let w = p.writes[i]
+            if w.kind != .Replace || r.access != .Select || r.slot != w.slot || r.key != w.key ||
+                r.inner != w.inner { break false }
+            p.changes.push(0)
+        } else { true }
+        if p.fixed { return }
+        p.changes.clear()
+    }
+    p.stack = Vec.with_capacity(8)
+    let written = 0u64
+    let deferred = false
+    for op in p.code {
+        if op is .Store && written < p.writes.len() {
+            if p.writes[written].kind != .Assign { deferred = true }
+            written += 1
+        }
+        if deferred && (op is .Guard { .. } || op is .Witness { .. }) { p.validate = true }
+    }
+    if deferred && !p.resume.is_empty() { p.validate = true }
+    if p.validate || p.counted || !opts.cache || p.reads.len() > 16 { return }
+    if !opts.force_cache && p.reads.len() == width && (p.reads.all { r => r.access == .Whole }) { return }
+    let size = if p.reads.is_empty() { 1u64 } else if p.reads.len() == 1 { 128u64 } else { 64u64 }
+    p.mask = size - 1
+    p.memo = Vec.filled(size * (1 + p.reads.len() + p.outputs), 0u64)
+}
+
+priv fn compile_steps(m: Model, mut pool: Pool, name: str, opts: CheckOptions, mut steps: Vec<Program>, mut tails: Vec<Continuation>) -> bool needs { Host } {
+    if m.vars.is_empty() || pool.runtime.limited { return false }
+    let .Some(root) = m.defs.get_view(name) else { return false }
+    let first = Program { template: Candidate { row: [], action: name.clone() } }
+    let pending: Vec<Draft> = [Draft { program: first, todo: [Goal { id: root.body, named: !root.instance }] }]
+    lower_steps(m, mut pool, opts, mut steps, mut pending, mut tails) && !steps.is_empty()
+}
+
+priv fn lower_steps(m: Model, mut pool: Pool, opts: CheckOptions, mut steps: Vec<Program>, mut pending: Vec<Draft>, mut tails: Vec<Continuation>) -> bool needs { Host } {
+    let count = 0u64
+    while (try pending.pop()) is .Ok(d) {
+        if steps.len() >= 1024 || pending.len() > 1024 { return false }
+        let split = false
+        while (try d.todo.pop()) is .Ok(g) {
+            count += 1
+            if count > 16384 || d.program.code.len() > 1024 { return false }
+            let n = m.nodes[g.id]
+            if n.op == "\\cdot" {
+                let .Some(program) = compose(m, mut pool, opts, mut tails, d.clone(), move g) else { return false }
+                steps.push(move program)
+                split = true
+                break
+            }
+            if d.program.assigned.len() == m.vars.len() {
+                if !plan_value(m, mut pool, mut d.program, g.id, g.frame, .None, 0) { return false }
+                d.program.code.push(.Guard { want: true })
+                continue
+            }
+            if g.named && !n.location.is_empty() && n.op != "ref" { d.program.template.part = .Some(g.id) }
+            if n.op == "local" {
+                if g.named { d.program.template.action = n.name.clone() }
+                d.todo.push(Goal { id: n.args[0], frame: g.frame, named: g.named })
+                continue
+            }
+            if n.op == "invoke" || n.op == "ref" {
+                let next = expand_call(m, g, mut d.program.template) catch { Problem { .. } => return false }
+                if next is .Some(goal) { d.todo.push(move goal); continue }
+            }
+            if n.op == "ref" && lookup_binding(g.frame, g.frame.locals.len(), n.binding).is_none() &&
+                m.defs.get_view(n.name) is .Some(def) {
+                if (def.signature.any { arity => arity > 0 }) { return false }
+                let nested = call(g.frame, def, n.args) catch { Problem { .. } => return false }
+                // A folded record or scalar has no remaining state reads.
+                // Other arguments stay suspended in their lexical caller.
+                for j in 0..n.args.len() {
+                    let v = folded(m, mut pool, n.args[j], g.frame, 0)
+                    if v != 0 && !value_at(pool, v).symbolic { nested.locals[g.frame.locals.len() + j].source = .Strict { value: v } }
+                }
+                if g.named {
+                    if (n.args.any { arg => depends_on_state(m, arg) }) { return false }
+                    d.program.template.action = n.name.clone()
+                    d.program.template.part = .None
+                    d.program.template.callsite = g.id + 1
+                    d.program.template.args = n.args.clone()
+                    d.program.template.scope = g.frame.clone()
+                }
+                d.todo.push(Goal { id: def.body, named: g.named && !def.instance, frame: nested })
+                continue
+            }
+            if n.op == "/\\" || n.op == "\\/" {
+                let j = n.args.len()
+                while j > 0 {
+                    j -= 1
+                    if n.op == "/\\" { d.todo.push(Goal { id: n.args[j], frame: g.frame.clone() }) }
+                    else {
+                        let other = d.clone()
+                        other.todo.push(Goal { id: n.args[j], frame: g.frame.clone(), named: g.named })
+                        pending.push(move other)
+                    }
+                }
+                if n.op == "\\/" { split = true; break }
+                continue
+            }
+            if n.op == "IF" || n.op == "=>" {
+                // Specializing a binder can settle a guard. The other arm
+                // may be partial, as in CASE without an OTHER clause.
+                let condition = folded(m, mut pool, n.args[0], g.frame, 0)
+                if condition == 1 || condition == 2 {
+                    if condition == 2 { d.todo.push(Goal { id: n.args[1], frame: g.frame }) }
+                    else if n.op == "IF" { d.todo.push(Goal { id: n.args[2], frame: g.frame }) }
+                    continue
+                }
+                if !plan_value(m, mut pool, mut d.program, n.args[0], g.frame, .None, 0) { return false }
+                let other = d.clone()
+                other.program.code.push(.Guard { want: false })
+                if n.op == "IF" { other.todo.push(Goal { id: n.args[2], frame: g.frame.clone() }) }
+                pending.push(move other)
+                d.program.code.push(.Guard { want: true })
+                d.todo.push(Goal { id: n.args[1], frame: g.frame.clone() })
+                continue
+            }
+            if n.op == "[" && !n.field && !g.named && !d.program.counted && countable(m, g, d.todo) {
+                d.program.code.push(.Witness { at: d.program.expressions.len() })
+                d.program.expressions.push(move g)
+                d.program.counted = true
+                continue
+            }
+            if n.op == "UNCHANGED" {
+                if !plan_keep(m, mut d.program, n.args[0], g.frame, 0) { return false }
+                continue
+            }
+            let assigned: Option<u64> = if n.op == "=" || n.op == "\\in" { target(m, n.args[0], false, g.frame, 0) } else { .None }
+            if n.op == "=" && assigned is .Some(i) {
+                if !plan_write(m, mut pool, mut d.program, i, n.args[1], g.frame) { return false }
+                continue
+            }
+            if n.op == "\\E" || (n.op == "\\A" && !single_test(m, n.args[1], 0)) || assigned.is_some() {
+                let domain_id = if assigned.is_some() { n.args[1] } else { n.args[0] }
+                // A power set needs the branch plan's resumable cursor.
+                // Avoid building one action program per subset.
+                if m.nodes[domain_id].op == "SUBSET" { return false }
+                let domain = choice_domain(m, mut pool, domain_id, g.frame)
+                if domain != 0 {
+                    if value_at(pool, domain).kind != .Set || !plan_choice(m, pool, mut pending, d, g, value_at(pool, domain).items, assigned) { return false }
+                    split = true
+                } else {
+                    if !plan_value(m, mut pool, mut d.program, domain_id, g.frame, .None, 0) { return false }
+                    d.program.code.push(.Store)
+                    d.program.universal = n.op == "\\A"
+                    d.todo.push(move g)
+                    d.program.resume = move d.todo
+                    d.program.bind_slot = assigned
+                }
+                break
+            }
+            if !plan_value(m, mut pool, mut d.program, g.id, g.frame, .None, 0) { return false }
+            d.program.code.push(.Guard { want: true })
+        }
+        if split { continue }
+        if d.program.resume.is_empty() && d.program.assigned.len() != m.vars.len() { return false }
+        finish_program(mut d.program, opts, m.vars.len())
+        steps.push(move d.program)
+    }
+    true
+}

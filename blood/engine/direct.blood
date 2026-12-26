@@ -1,0 +1,102 @@
+namespace engine
+
+// A pure safety search needs just an ordered stream of rows and the
+// label of each first arrival. The general path still owns diagnostics,
+// observable effects, projections, coverage and temporal labeling.
+priv struct DirectSearch {
+    enabled: bool = false
+    parts: Vec<u64> = []
+    filters: u64 = 0
+    scratch: Vec<u64> = []
+}
+
+priv fn direct_search(m: Model, cfg: Config, s: Search) -> DirectSearch {
+    if s.programs.is_empty() || !s.tails.is_empty() || s.record || s.index.is_empty() || s.options.continuing || s.options.audit ||
+        s.options.workers > 1 || s.pool.runtime.tracing || s.pool.runtime.contextual || s.pool.runtime.limited ||
+        !s.result.coverage.is_empty() || !cfg.steps.is_empty() || !cfg.always.is_empty() ||
+        !cfg.action_constraints.is_empty() { return DirectSearch {} }
+    let parts: Vec<u64> = []
+    let names = cfg.constraints.clone()
+    for inv in cfg.invariants { names.push(inv.clone()) }
+    let filters = 0u64
+    for k in 0..names.len() {
+        let name = names[k]
+        let id = definition(m, name) catch { Problem { .. } => return DirectSearch {} }
+        let .Some(ids) = s.pool.predicates.index.get_view(id) else { return DirectSearch {} }
+        for at in 0..ids.len() {
+            let part = ids[at]
+            let deps = Dependencies {}
+            if !dependencies(m, s.pool.predicates.parts[part].body, mut deps, 0) || !deps.free.is_empty() {
+                return DirectSearch {}
+            }
+            parts.push(part)
+        }
+        if k < cfg.constraints.len() { filters = parts.len() }
+    }
+    DirectSearch { enabled: true, parts, filters, scratch: Vec.with_capacity(m.vars.len()) }
+}
+
+// Leave the cursor on the first candidate needing normal processing.
+// In particular, no counter or visited bit has changed for a failing
+// invariant, so the ordinary reporting path sees the original transition.
+priv fn direct_rows(m: Model, mut s: Search, mut predicates: Predicates, cur: Vec<u64>, parent: u64, depth: u64, mut cursor: PlanCursor) -> bool needs { Host } {
+    let row = std.mem.replace(mut s.direct.scratch, [])
+    row.clear()
+    row.append_copy(cur)
+    let done = false
+    while true {
+        let enabled = seek_program(m, mut s, cur, mut cursor) catch { Problem { .. } => { cursor.restart = true; break } }
+        if !enabled { done = true; break }
+        let i = cursor.pc
+        let replay = if s.programs[i].indexed && cursor.enclosing.is_empty() {
+            replay_patch(mut s.changes, s.programs[i], mut row)
+        } else { PatchResult.Miss }
+        if replay == .Unchanged {
+            s.result.generated += s.programs[i].copies
+            cursor.produced += s.programs[i].copies
+            cursor.pc += 1
+            continue
+        }
+        if replay == .Miss {
+            write_program(mut s, cursor, mut row) catch { Problem { .. } => break }
+            let strict = for w in s.programs[i].writes {
+                let value = value_at(s.pool, row[w.slot])
+                if value.delayed || value.symbolic { break false }
+            } else { true }
+            if !strict { break }
+            if !cursor.enclosing.is_empty() && (row.any { id => value_at(s.pool, id).delayed || value_at(s.pool, id).symbolic }) { break }
+        }
+        let filter = for j in 0..s.direct.filters {
+            let part = s.direct.parts[j]
+            let v = test_part(m, mut s.pool, mut predicates.parts[part], row, []) ?? 0
+            if v != 2 { break v }
+        } else { 2u64 }
+        if filter != 1 && filter != 2 { break }
+        let probe = if filter == 2 { row_slot(mut s.index, mut s.encoding, s.states, row) } else { Probe {} }
+        // A constrained-out successor still has to satisfy the invariants.
+        if filter == 1 || probe.found == 0 {
+            let holds = for j in s.direct.filters..s.direct.parts.len() {
+                let part = s.direct.parts[j]
+                let v = test_part(m, mut s.pool, mut predicates.parts[part], row, []) ?? 0
+                if v != 2 { break false }
+            } else { true }
+            if !holds { break }
+            if filter == 2 {
+                let action = s.programs[i].template.known - 1
+                insert_row(mut s, row, probe, action, parent, depth)
+                s.result.distinct += 1
+                s.result.queue += 1
+                if depth > s.result.depth { s.result.depth = depth }
+            }
+        }
+        s.result.generated += s.programs[i].copies
+        cursor.produced += s.programs[i].copies
+        cursor.pc += 1
+        for outer in cursor.enclosing {
+            for w in s.programs[outer.pc].writes { row[w.slot] = cur[w.slot] }
+        }
+        for w in s.programs[i].writes { row[w.slot] = cur[w.slot] }
+    }
+    s.direct.scratch = move row
+    done
+}

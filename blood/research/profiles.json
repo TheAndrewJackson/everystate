@@ -1,0 +1,410 @@
+{
+  "baseline.ACP_SB_TLC": {
+    "samples": 2079,
+    "self_samples": {
+      "advance": 331,
+      "std.seek": 139,
+      "std.rt.buf_copy_val_aligned": 109,
+      "std.rt.buf_free_bytes": 93,
+      "std.slice.hash": 72,
+      "libc.__memmove_avx512_unaligned_erms": 68,
+      "eval_reference": 56,
+      "force_local": 48,
+      "std.rt.buf_resize_aligned": 48,
+      "eval": 42,
+      "std.rt.buf_regrow_u8_val": 41,
+      "std.hash_bytes": 36
+    }
+  },
+  "baseline.Barriers": {
+    "samples": 11121,
+    "self_samples": {
+      "std.seek": 1199,
+      "eval": 627,
+      "std.slice.hash": 553,
+      "std.json.decode_bytes": 534,
+      "eval_reference": 478,
+      "std.str_eq": 414,
+      "force_local": 379,
+      "std.json_utf8_str": 356,
+      "advance": 325,
+      "binary": 300,
+      "std.hash_bytes": 274,
+      "std.rt.buf_copy_val_aligned": 253
+    }
+  },
+  "baseline.LetMemo": {
+    "samples": 1650,
+    "self_samples": {
+      "std.seek": 109,
+      "eval": 101,
+      "std.slice.hash": 74,
+      "item_at": 68,
+      "force_local": 68,
+      "check_comparison": 60,
+      "compare": 55,
+      "eval_reference": 53,
+      "integer": 53,
+      "std.rt.buf_resize_aligned": 45,
+      "eval_other": 42,
+      "eval_bound": 41
+    }
+  },
+  "baseline.Paxos": {
+    "samples": 6625,
+    "self_samples": {
+      "image": 891,
+      "compare": 706,
+      "item_at": 464,
+      "check_comparison": 455,
+      "std.seek": 447,
+      "std.slice.hash": 388,
+      "function_value": 307,
+      "intern": 291,
+      "std.sort_by_stack": 221,
+      "std.rt.buf_free_bytes": 220,
+      "std.sort_runs_u8_small": 199,
+      "std.slice_eq_nonempty": 187
+    }
+  },
+  "baseline.SimpleRegular": {
+    "samples": 14300,
+    "self_samples": {
+      "advance": 1344,
+      "std.seek": 1105,
+      "std.slice.hash": 714,
+      "std.rt.buf_copy_val_aligned": 613,
+      "std.rt.buf_free_bytes": 542,
+      "eval": 491,
+      "force_local": 403,
+      "std.rt.buf_regrow_u8_val": 359,
+      "eval_reference": 355,
+      "libc.__memmove_avx512_unaligned_erms": 302,
+      "std.rt.buf_resize_aligned": 284,
+      "libc._int_malloc": 275
+    }
+  },
+  "baseline.StaleShrinkV6Wait2x": {
+    "samples": 1148,
+    "self_samples": {
+      "advance": 93,
+      "std.slice.hash": 89,
+      "std.seek": 69,
+      "eval_reference": 66,
+      "force_local": 56,
+      "eval": 56,
+      "std.rt.buf_copy_val_aligned": 48,
+      "std.grow_spare": 40,
+      "std.rt.buf_free_bytes": 37,
+      "libc.__memmove_avx512_unaligned_erms": 31,
+      "std.Map.put": 22,
+      "std.rt.buf_regrow_u8_val": 21
+    }
+  },
+  "baseline.f6": {
+    "samples": 10125,
+    "self_samples": {
+      "std.seek": 878,
+      "std.slice.hash": 789,
+      "eval": 650,
+      "eval_reference": 650,
+      "std.rt.buf_copy_val_aligned": 359,
+      "force_local": 358,
+      "eval_other": 322,
+      "advance": 274,
+      "std.rt.buf_free_bytes": 268,
+      "std.rt.buf_resize_aligned": 248,
+      "std.grow_spare": 244,
+      "std.rt.buf_regrow_u8_val": 210
+    }
+  },
+  "baseline.g50": {
+    "samples": 133,
+    "self_samples": {
+      "row_slot": 19,
+      "expand": 12,
+      "std.seek": 10,
+      "integer": 9,
+      "eval": 8,
+      "patch": 8,
+      "std.slice_eq_nonempty": 7,
+      "remember_state": 7,
+      "admissible_state": 6,
+      "planned_step": 4,
+      "eval_reference": 4,
+      "std.rt.buf_free_sized": 3
+    }
+  },
+  "baseline.game3": {
+    "samples": 182,
+    "self_samples": {
+      "force_local": 23,
+      "std.slice.hash": 21,
+      "std.grow_spare": 14,
+      "eval": 11,
+      "libc._int_malloc": 8,
+      "std.seek": 8,
+      "check_comparison": 5,
+      "libc.__memmove_avx512_unaligned_erms": 4,
+      "std.rt.buf_free_bytes": 4,
+      "std.rt.buf_copy_val_aligned": 4,
+      "eval_reference": 4,
+      "libc._int_free_merge_chunk": 4
+    }
+  },
+  "baseline.i7": {
+    "samples": 9664,
+    "self_samples": {
+      "advance": 1577,
+      "std.seek": 526,
+      "std.rt.buf_copy_val_aligned": 511,
+      "std.slice.hash": 491,
+      "eval": 339,
+      "std.rt.buf_free_bytes": 330,
+      "row_slot": 323,
+      "std.slice_eq_nonempty": 317,
+      "force_local": 283,
+      "eval_reference": 273,
+      "eval_other": 202,
+      "libc.__memmove_avx512_unaligned_erms": 193
+    }
+  },
+  "baseline.w6": {
+    "samples": 2197,
+    "self_samples": {
+      "advance": 237,
+      "std.seek": 165,
+      "std.slice.hash": 102,
+      "eval_reference": 97,
+      "std.rt.buf_copy_val_aligned": 95,
+      "eval": 83,
+      "std.rt.buf_free_bytes": 67,
+      "std.slice_eq_nonempty": 58,
+      "eval_other": 58,
+      "row_slot": 53,
+      "force_local": 53,
+      "libc.__memmove_avx512_unaligned_erms": 52
+    }
+  },
+  "rust.ACP_SB_TLC": {
+    "samples": 102,
+    "self_samples": {
+      "<eval::Evaluator>::except_with": 11,
+      "value::bsearch": 7,
+      "<value::Value as core::clone::Clone>::clone": 7,
+      "<eval::Evaluator>::eval_slow": 7,
+      "<checker::Checker>::successors_with": 7,
+      "<checker::Checker>::search": 6,
+      "<compile::Comp>::expr0::{closure#41}": 5,
+      "<compile::Comp>::act::{closure#1}": 3,
+      "compile::cached_rows": 3,
+      "<compile::Comp>::expr0::{closure#8}": 3,
+      "value::composite_word": 3,
+      "<compile::Comp>::act_inner1::{closure#10}": 3
+    }
+  },
+  "rust.Barriers": {
+    "samples": 431,
+    "self_samples": {
+      "<compile::Comp>::expr0::{closure#38}": 49,
+      "<compile::Comp>::expr0::{closure#3}": 38,
+      "<compile::Comp>::expr0::{closure#8}": 31,
+      "<value::Value as core::clone::Clone>::clone": 23,
+      "<compile::Comp>::subst_value::{closure#3}": 17,
+      "<compile::Bnds>::each::rec": 13,
+      "core::ptr::drop_glue::<value::Value>": 13,
+      "<compile::Comp>::expr0::{closure#19}": 13,
+      "value::in_as_made": 12,
+      "<compile::Comp>::op::{closure#1}": 12,
+      "<compile::Comp>::op::{closure#9}": 12,
+      "<compile::Comp>::expr0::{closure#14}": 12
+    }
+  },
+  "rust.LetMemo": {
+    "samples": 177,
+    "self_samples": {
+      "<compile::Comp>::expr0::{closure#36}": 19,
+      "<compile::Comp>::expr0::{closure#16}": 16,
+      "<compile::Comp>::expr0::{closure#3}": 16,
+      "<hashcons::Table>::intern": 15,
+      "<value::Value as core::clone::Clone>::clone": 12,
+      "<value::SetV>::contains": 10,
+      "<compile::Comp>::op::{closure#1}": 9,
+      "<compile::Comp>::op::{closure#19}": 6,
+      "hashcons::id": 6,
+      "core::ptr::drop_glue::<value::Value>": 5,
+      "hashcons::all_ident": 5,
+      "<compile::Comp>::op::{closure#9}": 5
+    }
+  },
+  "rust.Paxos": {
+    "samples": 53,
+    "self_samples": {
+      "<checker::Checker>::fingerprint": 15,
+      "<compile::Comp>::expr0::{closure#3}": 6,
+      "<symmetry::Symmetry>::composite_image_word::{closure#0}": 5,
+      "<compile::Comp>::expr0::{closure#16}": 4,
+      "<compile::Comp>::expr0::{closure#40}": 3,
+      "<compile::Bnds>::each::rec": 3,
+      "<compile::Comp>::op::{closure#1}": 2,
+      "core::ptr::drop_glue::<value::Value>": 2,
+      "<symmetry::Symmetry>::composite_image_word": 2,
+      "mi_malloc": 1,
+      "<compile::Comp>::act_inner1::{closure#12}": 1,
+      "<compile::Pre>::fails": 1
+    }
+  },
+  "rust.SimpleRegular": {
+    "samples": 673,
+    "self_samples": {
+      "compile::cached_rows": 80,
+      "<checker::Checker>::successors_with": 47,
+      "<compile::Comp>::expr0::{closure#38}": 47,
+      "<checker::Checker>::search": 43,
+      "<compile::Comp>::expr0::{closure#8}": 35,
+      "value::bsearch": 31,
+      "<eval::Evaluator>::apply_fcn": 31,
+      "<value::Value as core::clone::Clone>::clone": 29,
+      "<stepmemo::Keys>::find": 28,
+      "<compile::Comp>::expr0::{closure#14}": 25,
+      "compile::skel_run": 16,
+      "<compile::Comp>::expr0::{closure#3}": 16
+    }
+  },
+  "rust.StaleShrinkV6Wait2x": {
+    "samples": 130,
+    "self_samples": {
+      "<value::Value as core::clone::Clone>::clone": 10,
+      "<hashcons::Table>::intern": 6,
+      "<compile::Comp>::op::{closure#9}": 6,
+      "<compile::Comp>::expr0::{closure#3}": 5,
+      "core::ptr::drop_glue::<value::Value>": 5,
+      "mi_malloc": 5,
+      "<compile::Comp>::expr0::{closure#16}": 4,
+      "<compile::Comp>::expr0::{closure#36}": 4,
+      "<compile::Comp>::guard::{closure#0}": 4,
+      "<eval::Evaluator>::eval_app_forced": 4,
+      "<compile::Comp>::act_inner1::{closure#10}": 3,
+      "<checker::Checker>::id_fingerprints": 3
+    }
+  },
+  "rust.f7": {
+    "samples": 10404,
+    "self_samples": {
+      "<eval::Evaluator>::except_with": 1800,
+      "<compile::Comp>::expr0::{closure#38}": 1177,
+      "<compile::Comp>::expr0::{closure#8}": 705,
+      "<value::Value as core::clone::Clone>::clone": 655,
+      "<eval::Evaluator>::apply_fcn": 560,
+      "<compile::Bnds>::each::rec": 548,
+      "<compile::Comp>::expr0::{closure#26}": 525,
+      "<compile::Comp>::expr0::{closure#3}": 508,
+      "<compile::Comp>::op::{closure#1}": 447,
+      "<compile::Comp>::op::{closure#9}": 351,
+      "core::ptr::drop_glue::<value::Value>": 328,
+      "<compile::Comp>::expr0::{closure#13}::{closure#0}": 271
+    }
+  },
+  "rust.i7": {
+    "samples": 201,
+    "self_samples": {
+      "compile::cached_rows": 94,
+      "<checker::Checker>::search": 23,
+      "<checker::Checker>::successors_with": 10,
+      "<eval::Evaluator>::except_with": 7,
+      "compile::skel_run": 7,
+      "<checker::IdStore>::refill": 6,
+      "<eval::StateData>::snapshot": 5,
+      "<checker::Checker>::successors_ids": 4,
+      "<value::Value as core::clone::Clone>::clone": 3,
+      "checker::canon_state": 3,
+      "hashcons::id": 3,
+      "core::ptr::drop_glue::<value::Value>": 3
+    }
+  },
+  "candidate.MCNano": {
+    "samples": 1697,
+    "self_samples": {
+      "append_key": 216,
+      "local_answer": 125,
+      "execute_code": 121,
+      "member": 77,
+      "value_bucket": 76,
+      "memoized_local": 62,
+      "eval_operand": 56,
+      "eval": 53,
+      "probe_row": 52,
+      "run_program": 48,
+      "local_plan": 47,
+      "eval_reference": 43
+    }
+  },
+  "candidate.Paxos": {
+    "samples": 61,
+    "self_samples": {
+      "eval_operand": 6,
+      "canonical_identity": 5,
+      "image": 4,
+      "seek_program": 4,
+      "eval": 4,
+      "eval_other": 3,
+      "run_program": 3,
+      "memoized_local": 3,
+      "record_shape": 2,
+      "first_difference": 2,
+      "test_part": 2,
+      "find_position": 1
+    }
+  },
+  "candidate.TLCSailfish1": {
+    "samples": 26357,
+    "self_samples": {
+      "first_difference": 2397,
+      "append_key": 2044,
+      "eval_operand": 1958,
+      "eval": 1809,
+      "eval_reference": 1591,
+      "eval_other": 1201,
+      "value_bucket": 1163,
+      "std.rt.buf_copy_val_aligned": 944,
+      "eval_bound": 850,
+      "local_answer": 827,
+      "argument_source": 789,
+      "memoized_local": 656
+    }
+  },
+  "candidate.f7": {
+    "samples": 2824,
+    "self_samples": {
+      "eval_operand": 271,
+      "eval_reference": 234,
+      "eval": 215,
+      "advance": 191,
+      "expand": 161,
+      "eval_other": 83,
+      "std.rt.buf_copy_val_aligned": 83,
+      "probe_row": 68,
+      "std.rt.buf_free_bytes": 65,
+      "next_choice": 55,
+      "libc.__memmove_avx512_unaligned_erms": 52,
+      "std.seek": 52
+    }
+  },
+  "candidate.i7": {
+    "samples": 165,
+    "self_samples": {
+      "expand": 46,
+      "seek_program": 26,
+      "row_slot": 24,
+      "run_program": 10,
+      "read_input": 6,
+      "advance": 5,
+      "std.rt.buf_copy_val_aligned": 5,
+      "apply_changes": 4,
+      "selected_input": 4,
+      "guard_input": 4,
+      "__blood_retain_t_Candidate": 3,
+      "save_row": 3
+    }
+  }
+}

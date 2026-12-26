@@ -1,0 +1,149 @@
+namespace engine
+
+priv fn process_actions(a: Algorithm, ctx: PcalProcess, names: Vec<str>, suffix: str) -> str {
+    let out = ""
+    if !names.contains("pc") {
+        let stmt = ctx.blocks[0].statements[0]
+        let body = a.nested[stmt.branches[0]]
+        let written: Vec<str> = []
+        let head = "${ctx.name}$suffix == "
+        let pad = std.text.repeat(" ", head.len())
+        let simple = body.len() == 1 && body[0].writes.len() == names.len()
+        let indent = if simple { std.text.repeat(" ", head.len() - 3) } else { pad.clone() }
+        let lines = block_lines(a, ctx, body, mut written, "", "", indent)
+        preserve(mut lines, names, written, head.len(), a.width)
+        return "$head${conjunction(lines, pad, false)}\n\n"
+    }
+    let flat: Vec<Block> = []
+    collect_actions(a, ctx.blocks, "Done", mut flat)
+    let head = "${ctx.name}$suffix == "
+    let disjunction = ""
+    let width = head.len()
+    for block in flat {
+        let name = "${block.label}$suffix"
+        if !disjunction.is_empty() {
+            if width + name.len() + 7 > a.width {
+                width = head.len() + 3
+                disjunction.push("\n${std.text.repeat(" ", width)}\\/ ")
+                width += 3
+            } else { disjunction.push(" \\/ "); width += 4 }
+        }
+        disjunction.push(name)
+        width += name.len()
+        let indent = std.text.repeat(" ", name.len() + 4)
+        let written: Vec<str> = []
+        let lines = block_lines(a, ctx, block.statements, mut written, block.label, block.to, indent)
+        if !written.contains("pc") { lines.push(pc_assignment(ctx, block.to)); written.push("pc") }
+        preserve(mut lines, names, written, indent.len(), a.width)
+        let slot = if ctx.member.is_empty() { "" } else { "[${ctx.member}]" }
+        out.push("$name == /\\ pc$slot = \"${block.label}\"\n$indent${conjunction(lines, indent, true)}\n\n")
+    }
+    out.push("$head$disjunction\n\n")
+    out
+}
+
+priv fn generate_processes(a: Algorithm, opts: TranslationOptions) -> str {
+    let omit = a.procedures.is_empty() && !opts.old && a.targets.is_empty() && a.modifiers.is_empty() &&
+        (a.processes.all { ctx => endless(ctx.blocks) && !ctx.blocks[0].statements[0].transfer })
+    let names: Vec<str> = []
+    if !omit { names.push("pc") }
+    let globals = names.len() + a.variables.len()
+    let sets: Vec<str> = []
+    let branches: Vec<str> = []
+    let init = ""
+    if !a.variables.is_empty() { init.push("(* Global variables *)\n        ") }
+    for v in a.variables {
+        names.push(v.start.text.clone())
+        init.push("/\\ ${v.start.text} ${v.kind} ${assignment_value(v.expression, [], PcalProcess {}, 13 + v.start.text.len() + v.kind.len())}\n        ")
+    }
+    procedure_init(a, mut names, mut init)
+    for ctx in a.processes {
+        let domain = expression_text(ctx.domain, [])
+        let single = ctx.binding == "="
+        sets.push(if single { "{$domain}" } else { "($domain)" })
+        branches.push("self ${ctx.binding} $domain -> \"${ctx.blocks[0].label}\"")
+        if !ctx.variables.is_empty() { init.push("(* Process ${ctx.name} *)\n        ") }
+        let env = PcalProcess { member: ctx.member.clone(), indexed: ctx.indexed.clone() }
+        for v in ctx.variables {
+            names.push(v.start.text.clone())
+            init.push("/\\ ${v.start.text} ${v.kind} ")
+            if single { init.push(assignment_value(v.expression, [], env, 0)) }
+            else if v.kind == "=" {
+                let head = "[self \\in $domain |-> "
+                let parts = domain.split("\n")
+                let col = 14 + v.start.text.len() + head.len() - domain.len() + parts[parts.len() - 1].len()
+                init.push("$head${process_expr(v.expression, [], env, col)}]")
+            }
+            else {
+                env.member = "CHOOSE self \\in  $domain : TRUE"
+                init.push("[$domain -> ${process_expr(v.expression, [], env, 0)}]")
+                env.member = "self"
+            }
+            init.push("\n        ")
+        }
+    }
+    if !a.procedures.is_empty() { init.push("/\\ stack = [self \\in ProcSet |-> << >>]\n        ") }
+    let out = if a.defaults { "CONSTANT defaultInitValue\n" } else { "" }
+    out.push("${declaration_text(a, names, names.len() - globals)}\n\nProcSet == ${std.text.join(sets, " \\cup ")}\n\n")
+    if omit { out.push("Init == ${init.trim_end()}\n\n") }
+    else {
+        out.push("Init == $init/\\ pc = [self \\in ProcSet |-> ")
+        if branches.len() == 1 { out.push("\"${a.processes[0].blocks[0].label}\"") }
+        else { out.push("CASE ${std.text.join(branches, "\n                                        [] ")}") }
+        out.push("]\n\n")
+    }
+    let routines: Vec<str> = []
+    for proc in a.procedures {
+        out.push(process_actions(a, proc, names, "(self)"))
+        routines.push("${proc.name}(self)")
+    }
+    let singles: Vec<str> = []
+    let groups: Vec<str> = []
+    let fairness: Vec<str> = []
+    if (a.fair && opts.fairness != "-nof") || opts.fairness == "-wfNext" { fairness.push("WF_vars(Next)") }
+    for ctx in a.processes {
+        let single = ctx.binding == "="
+        let suffix = if single { "" } else { "(self)" }
+        let domain = expression_text(ctx.domain, [])
+        out.push(process_actions(a, ctx, names, suffix))
+        if single { singles.push(ctx.name.clone()) }
+        else { groups.push("(\\E self \\in $domain: ${ctx.name}(self))") }
+        if !ctx.fair.is_empty() && opts.fairness != "-nof" {
+            fairness.push(process_fairness(a, ctx, domain, suffix))
+        }
+    }
+    let next: Vec<str> = []
+    if !singles.is_empty() { next.push(next_lines(singles, a.width)) }
+    if !routines.is_empty() {
+        let groups_of_calls: Vec<str> = []
+        let current = ""
+        for call in routines {
+            if current.len() + call.len() + 4 + 36 > a.width {
+                groups_of_calls.push(std.mem.replace(mut current, ""))
+            }
+            if !current.is_empty() { current.push(" \\/ ") }
+            current.push(call)
+        }
+        groups_of_calls.push(move current)
+        let lead = if groups_of_calls.len() > 1 { " \\/ " } else { "" }
+        let pad = if singles.is_empty() { 31u64 } else { 37u64 }
+        let joiner = "\n${std.text.repeat(" ", pad)}\\/ "
+        next.push("(\\E self \\in ProcSet: $lead${std.text.join(groups_of_calls, joiner)})")
+    }
+    for group in move groups { next.push(move group) }
+    let loops = (a.processes.any { proc => endless(proc.blocks) }) && !(a.targets.any { t => t.text == "Done" })
+    if opts.terminating && !loops {
+        out.push("(* Allow infinite stuttering to prevent deadlock on termination. *)\nTerminating == /\\ \\A self \\in ProcSet: pc[self] = \"Done\"\n               /\\ UNCHANGED vars\n\n")
+        next.push("Terminating")
+    }
+    out.push("Next == ${std.text.join(next, "\n           \\/ ")}\n\n")
+    if fairness.is_empty() { out.push("Spec == Init /\\ [][Next]_vars\n") }
+    else { out.push("Spec == /\\ Init /\\ [][Next]_vars\n        /\\ ${std.text.join(fairness, "\n        /\\ ")}\n") }
+    out.push("\n")
+    if !loops { out.push("Termination == <>(\\A self \\in ProcSet: pc[self] = \"Done\")\n\n") }
+    for ctx in a.processes {
+        let domain = expression_text(ctx.domain, [])
+        if domain.contains("\n") { out = align_domain(out, domain) }
+    }
+    out
+}

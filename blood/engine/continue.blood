@@ -1,0 +1,57 @@
+namespace engine
+
+// JSON needs the first violation and the counts at termination. A text
+// report needs each behavior at the moment of failure, with that step's
+// counters and the prints that led to it.
+priv struct Violation {
+    name: str
+    status: str
+    exit: u8
+    trace: Vec<Step>
+}
+
+priv fn remember(mut s: Search) {
+    if s.first.is_none() {
+        let trace = std.mem.replace(mut s.result.trace, [])
+        s.first = .Some(Violation { name: s.result.name.clone(), status: s.result.status.clone(), exit: s.result.exit, trace })
+    }
+    s.result.trace.clear()
+    s.result.exit = 0
+    s.result.status = "ok"
+    s.result.name = ""
+}
+
+priv fn restore_first(mut s: Search) {
+    if s.result.exit != 0 && s.result.exit != 11 { return }
+    let prior = std.mem.replace(mut s.first, .None)
+    if prior is .Some(v) {
+        s.result.status = v.status
+        s.result.name = v.name
+        s.result.exit = v.exit
+        s.result.trace = v.trace
+    }
+}
+
+priv fn report_safety(m: Model, cfg: Config, mut s: Search, parent: u64, c: Candidate, name: str, action: bool) needs { Host } fails { Problem } {
+    if !s.options.capture && !s.options.coverage && s.first.is_some() { return }
+    let initial = parent == 0
+    s.result.exit = if action { 13u8 } else { 12u8 }
+    s.result.name = name.clone()
+    s.result.status = if action { "action-property" } else if initial { "invariant-init" } else { "invariant" }
+    witness(m, mut s, parent, c)
+    cover_path(mut s, true)
+    if s.options.capture {
+        show_alias(m, cfg, mut s.pool, mut s.result)?
+        let tool = s.options.tool
+        if initial {
+            let text = step_text(m.vars, s.result.trace[0])
+            s.pool.runtime.output.push(message(tool, 2107, 1, "Invariant $name is violated by the initial state:\n$text"))
+        } else {
+            let heading = if action { message(tool, 2112, 1, "Action property $name is violated.") }
+                else { message(tool, 2110, 1, "Invariant $name is violated.") }
+            s.pool.runtime.output.push(heading)
+            s.pool.runtime.output.push(trace_text(tool, m.vars, s.result.trace, ""))
+        }
+    }
+    remember(mut s)
+}

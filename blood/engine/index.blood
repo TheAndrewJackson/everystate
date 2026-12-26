@@ -1,0 +1,218 @@
+namespace engine
+
+// A safety search only asks whether a row has been seen. Give the values
+// in each column consecutive codes, then concatenate the codes. Each bit
+// denotes one exact combination. Grow the column widths on demand. If the
+// product becomes sparse, switch once to hashing the stored rows.
+priv struct ColumnCodes {
+    origin: u64 = 0
+    codes: Vec<u32> = []
+    count: u64 = 0
+    width: u64 = 0
+}
+
+priv struct Encoding {
+    columns: Vec<ColumnCodes> = []
+    bits: u64 = 0
+}
+
+@derive(Copy)
+priv struct Probe {
+    at: u64 = 0
+    hash: u64 = 0
+    found: u64 = 0
+}
+
+priv fn key_cell(states: StateTable, i: u64, k: u64) -> u64 {
+    let id = state_cell(states, i, k)
+    if states.aliases.is_empty() { id } else { states.aliases.lookup(id) ?? id }
+}
+
+// Store distance and direction. A narrow range uses the same number
+// of bits whether it starts near zero or near either integer limit.
+// Value IDs are immediate signed integers or indices into the heap.
+priv fn relative_code(id: u64, origin: u64) -> u64 {
+    if id >= origin { (id - origin) << 1 } else { ((origin - id) << 1) - 1 }
+}
+
+priv fn widen(mut table: Vec<u64>, mut encoding: Encoding, states: StateTable, column: u64) -> bool {
+    let size = 1u64 << (encoding.bits + 1)
+    if size > 67108864 || (size > 4096 && size > 64 * states.count) { return false }
+    encoding.columns[column].width += 1
+    encoding.bits += 1
+    table = Vec.filled((size + 63) >> 6, 0u64)
+    for i in 0..states.count {
+        let key = 0u64
+        for j in 0..encoding.columns.len() {
+            let c = encoding.columns[j]
+            let id = relative_code(key_cell(states, i, j), c.origin)
+            key = (key << c.width) | (c.codes[id].to_u64() - 1)
+        }
+        table[key >> 6] |= 1u64 << (key & 63)
+    }
+    true
+}
+
+priv fn encode_row(mut table: Vec<u64>, mut encoding: Encoding, states: StateTable, row: Vec<u64>) -> Option<Probe> {
+    // A single value ID already is an exact code. Keep the same
+    // space budget, but skip the translation table and all rebuilds.
+    if row.len() == 1 {
+        if states.count == 0 { encoding.columns[0].origin = row[0] }
+        let key = relative_code(row[0], encoding.columns[0].origin)
+        let at = key >> 6
+        if at >= table.len() {
+            if at >= 1048576 || (at >= 64 && at >= states.count) { return .None }
+            let size = table.len()
+            while size <= at { size *= 2 }
+            table.reserve(size - table.len())
+            while table.len() < size { table.push(0) }
+        }
+        return .Some(bitmap_probe(table, key))
+    }
+    let key = 0u64
+    for i in 0..row.len() {
+        if encoding.columns[i].count == 0 { encoding.columns[i].origin = row[i] }
+        let v = relative_code(row[i], encoding.columns[i].origin)
+        if v >= encoding.columns[i].codes.len() || encoding.columns[i].codes[v] == 0 {
+            if v > 65535 { return .None }
+            if encoding.columns[i].count == (1u64 << encoding.columns[i].width) {
+                if !widen(mut table, mut encoding, states, i) { return .None }
+            }
+            if encoding.columns[i].codes.len() <= v {
+                encoding.columns[i].codes.reserve(v + 1 - encoding.columns[i].codes.len())
+                while encoding.columns[i].codes.len() <= v { encoding.columns[i].codes.push(0) }
+            }
+            encoding.columns[i].count += 1
+            encoding.columns[i].codes[v] = encoding.columns[i].count.to_u32()
+        }
+        let c = encoding.columns[i]
+        key = (key << c.width) | (c.codes[v].to_u64() - 1)
+    }
+    .Some(bitmap_probe(table, key))
+}
+
+priv fn bitmap_probe(table: Vec<u64>, key: u64) -> Probe {
+    let at = key >> 6
+    let hash = 1u64 << (key & 63)
+    let found = if (table[at] & hash) != 0 { 1u64 } else { 0u64 }
+    Probe { at, hash, found }
+}
+
+// The low bits of a bucket hold the row number plus one. The rest can
+// reject a hash mismatch without fetching a page. A matching hash is
+// never enough to identify a state.
+@overflow(wrap)
+priv fn row_hash(states: StateTable, row: Vec<u64>) -> u64 {
+    let hash = 0u64
+    if states.columns.is_empty() {
+        for value in row { hash = (hash ^ value) * 1099511628211 }
+    } else {
+        for k in states.columns { hash = (hash ^ row[k]) * 1099511628211 }
+    }
+    std.hash.mix64(hash)
+}
+
+priv fn tag(hash: u64, mask: u64) -> u64 { hash ^ (hash & mask) }
+
+@overflow(wrap)
+priv fn rebuild(states: StateTable, width: u64, size: u64) -> Vec<u64> {
+    let table = Vec.filled(size, 0u64)
+    let mask = size - 1
+    for i in 0..states.count {
+        let hash = 0u64
+        if states.columns.is_empty() {
+            for k in 0..width { hash = (hash ^ key_cell(states, i, k)) * 1099511628211 }
+        } else {
+            for k in states.columns { hash = (hash ^ key_cell(states, i, k)) * 1099511628211 }
+        }
+        hash = std.hash.mix64(hash)
+        let at = hash & mask
+        while table[at] != 0 { at = (at + 1) & mask }
+        table[at] = tag(hash, mask) | (i + 1)
+    }
+    table
+}
+
+priv fn row_slot(mut table: Vec<u64>, mut encoding: Encoding, states: StateTable, row: Vec<u64>) -> Probe {
+    if !encoding.columns.is_empty() {
+        if encode_row(mut table, mut encoding, states, row) is .Some(probe) { return probe }
+        encoding = Encoding {}
+        let size = 64u64
+        while (states.count + 1) * 4 > size * 3 { size *= 2 }
+        table = rebuild(states, row.len(), size)
+    }
+    probe_row(table, states, row)
+}
+
+priv fn probe_row(table: Vec<u64>, states: StateTable, row: Vec<u64>) -> Probe {
+    let hash = row_hash(states, row)
+    let mask = table.len() - 1
+    let at = hash & mask
+    while table[at] != 0 {
+        let bucket = table[at]
+        if tag(bucket, mask) == tag(hash, mask) {
+            let i = (bucket & mask) - 1
+            let matches = if !states.columns.is_empty() { states.columns.all { k => key_cell(states, i, k) == row[k] } }
+                else if states.aliases.is_empty() { same_row(states, i, row) }
+                else { for k in 0..row.len() { if key_cell(states, i, k) != row[k] { break false } } else { true } }
+            if matches { return Probe { at, hash, found: i + 1 } }
+        }
+        at = (at + 1) & mask
+    }
+    Probe { at, hash }
+}
+
+// Projections and symmetry give us a second row of the same width for
+// every state in a check. Keep its ID aligned with the concrete state.
+// Graph reconstruction must still be able to look up that ID later.
+priv struct Identities {
+    rows: StateTable = StateTable { keys_only: true }
+    buckets: Vec<u64> = []
+}
+
+priv fn lookup_key(keys: Identities, key: Vec<u64>) -> Option<u64> {
+    if keys.buckets.is_empty() { return .None }
+    let probe = probe_row(keys.buckets, keys.rows, key)
+    if probe.found == 0 { .None } else { .Some(probe.found - 1) }
+}
+
+priv fn find_state(mut s: Search, key: Vec<u64>, row: Vec<u64>) -> Probe {
+    if !s.index.is_empty() {
+        if s.states.aliases.is_empty() { return row_slot(mut s.index, mut s.encoding, s.states, row) }
+        let canonical = row.clone()
+        for i in 0..row.len() { canonical[i] = s.states.aliases.lookup(row[i]) ?? row[i] }
+        return row_slot(mut s.index, mut s.encoding, s.states, canonical)
+    }
+    if s.seen.buckets.is_empty() {
+        s.seen.rows.width = key.len()
+        s.seen.buckets = Vec.filled(64, 0u64)
+    }
+    probe_row(s.seen.buckets, s.seen.rows, key)
+}
+
+priv fn index_row(mut table: Vec<u64>, states: StateTable, width: u64, probe: Probe) {
+    let at = probe.at
+    if (states.count + 1) * 4 > table.len() * 3 {
+        table = rebuild(states, width, table.len() * 2)
+        at = probe.hash & (table.len() - 1)
+        while table[at] != 0 { at = (at + 1) & (table.len() - 1) }
+    }
+    table[at] = tag(probe.hash, table.len() - 1) | (states.count + 1)
+}
+
+priv fn insert_row(mut s: Search, row: Vec<u64>, probe: Probe, action: u64, parent: u64, depth: u64) {
+    if !s.encoding.columns.is_empty() { s.index[probe.at] |= probe.hash }
+    else if !s.index.is_empty() { index_row(mut s.index, s.states, row.len(), probe) }
+    save_row(mut s.states, row, action, parent, depth)
+}
+
+priv fn remember_state(mut s: Search, c: Candidate, parent: u64, depth: u64, key: Vec<u64>, probe: Probe) {
+    // Projected keys and concrete rows share a discovery number.
+    if s.index.is_empty() {
+        index_row(mut s.seen.buckets, s.seen.rows, key.len(), probe)
+        save_row(mut s.seen.rows, key, 0, 0, 0)
+    }
+    let action = action_index(mut s.transitions, c)
+    if !s.result.coverage.is_empty() { s.counts.push([]) }
+    insert_row(mut s, c.row, probe, action, parent, depth)
+}

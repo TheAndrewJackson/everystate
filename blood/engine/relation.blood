@@ -1,0 +1,79 @@
+namespace engine
+
+// For a boxed action made of pure guards followed by complete equalities,
+// compute the possible destinations once per source. Comparing in assignment
+// order preserves the first incompatible value. A hidden error or an
+// unsupported relation leaves the original temporal evaluator in charge.
+priv struct Relation {
+    atom: u64
+    programs: Vec<Program> = []
+    rows: Vec<Vec<u64>> = []
+    enabled: Vec<bool> = []
+}
+
+priv fn relation_shape(m: Model, id: u64, depth: u64, mut writes: u64) -> bool {
+    if depth > 64 { return false }
+    let n = m.nodes[id]
+    if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
+        return relation_shape(m, d.body, depth + 1, mut writes)
+    }
+    if n.op == "\\E" && writes == 0 { return relation_shape(m, n.args[1], depth + 1, mut writes) }
+    if n.op == "/\\" {
+        for arg in n.args { if !relation_shape(m, arg, depth + 1, mut writes) { return false } }
+        return true
+    }
+    if n.op == "=" && m.nodes[n.args[0]].op == "'" {
+        writes += 1
+        return true
+    }
+    let deps = Dependencies {}
+    writes == 0 && dependencies(m, id, mut deps, 0)
+}
+
+priv fn relation(m: Model, mut pool: Pool, t: Term, id: u64) -> Option<Relation> needs { Host } {
+    if t.rule != .Atom || t.neg || m.vars.is_empty() { return .None }
+    let n = m.nodes[t.left]
+    if n.op != "box" { return .None }
+    let slots: Vec<u64> = []
+    if !variable_tuple(m, n.args[1], mut slots, 0) { return .None }
+    for i in 0..m.vars.len() { if !slots.contains(i) { return .None } }
+    let writes = 0u64
+    if !relation_shape(m, n.args[0], 0, mut writes) || writes != m.vars.len() { return .None }
+    let p = Program { template: Candidate { row: [] } }
+    let pending: Vec<Draft> = [Draft { program: p, todo: [Goal { id: n.args[0], frame: t.scope.clone() }] }]
+    let extra: Vec<Continuation> = []
+    let r = Relation { atom: id }
+    if !lower_steps(m, mut pool, CheckOptions {}, mut r.programs, mut pending, mut extra) || r.programs.len() > 64 { return .None }
+    for program in r.programs {
+        if program.counted || program.forward || !program.resume.is_empty() ||
+            program.assigned.len() != writes { return .None }
+        r.rows.push(Vec.with_capacity(writes))
+        r.enabled.push(false)
+    }
+    .Some(move r)
+}
+
+priv fn relation_rows(m: Model, mut pool: Pool, mut changes: Transformations, mut r: Relation, row: Vec<u64>) needs { Host } fails { Problem } {
+    for i in 0..r.programs.len() {
+        let enabled = run_program(m, mut r.programs[i], mut pool, row, 0)?
+        r.enabled[i] = enabled
+        if !enabled { continue }
+        r.rows[i].clear()
+        r.rows[i].append_copy(row)
+        apply_changes(mut pool, mut changes, r.programs[i], mut r.rows[i])?
+        for v in r.rows[i] {
+            if value_at(pool, v).delayed || value_at(pool, v).symbolic { fail evaluation("Use the original relation") }
+        }
+    }
+}
+
+priv fn relates(mut pool: Pool, r: Relation, row: Vec<u64>, dest: Vec<u64>) -> bool fails { Problem } {
+    for i in 0..r.programs.len() {
+        if !r.enabled[i] { continue }
+        let matches = for slot_id in r.programs[i].assigned {
+            if !equal_values(mut pool, dest[slot_id], r.rows[i][slot_id])? { break false }
+        } else { true }
+        if matches { return true }
+    }
+    row == dest
+}

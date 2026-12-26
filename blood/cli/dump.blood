@@ -1,0 +1,36 @@
+namespace cli
+
+priv fn reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .Exists => "File exists"
+        .IsDir => "Is a directory"
+        .NotDir => "Not a directory"
+        .Denied => "Permission denied"
+        .NotFound => "No such file or directory"
+        .Other { code } => if code == 28 { "No space left on device" } else { "I/O error $code" }
+        _ => "I/O error"
+    }
+}
+
+priv layer DumpFile(fd: std.os.Fd): engine.Writer needs { std.sys.Fs } {
+    fn write(text: str) fails { engine.Problem } {
+        std.sys.Fs.write_all(fd, text) catch { e => fail engine.Problem { message: reason(e) } }
+    }
+}
+
+// Open before renaming so that links, file permissions and errors still
+// refer to the file requested by the caller. Leave a .part on interruption.
+priv fn stream_dump(path: str, mut data: engine.GraphData) -> str needs { engine.Host, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch { e => return "$path (${reason(e)})" }
+    let part = "$path.part"
+    let regular = (try std.sys.Fs.lstat(path)).ok() is .Some(info) && info.kind == .File
+    let renamed = regular && (try std.sys.Fs.rename(path, part)).is_ok()
+    let written = provide { DumpFile(fd) } { try engine.write_graph(mut data) }
+    let closed = try std.sys.Fs.close(move fd)
+    if renamed {
+        std.sys.Fs.rename(part, path) catch { e => return "$part (${reason(e)})" }
+    }
+    if written is .Err(e) { return "$path (${e.message})" }
+    if closed is .Err(e) { return "$path (${reason(e)})" }
+    ""
+}

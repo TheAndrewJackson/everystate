@@ -1,0 +1,61 @@
+namespace engine
+
+// A recursive predicate in an action can have many satisfying paths.
+// Count them only when each path leads to the same deterministic tail.
+// The normal stream still emits each occurrence for traces and graphs.
+priv fn countable(m: Model, g: Goal, todo: Vec<Goal>) -> bool {
+    let base = m.nodes[m.nodes[g.id].args[0]]
+    if base.op != "local" || m.nodes[base.args[0]].recursive.is_empty() { return false }
+    for rest in todo {
+        let n = m.nodes[rest.id]
+        if n.op == "UNCHANGED" { continue }
+        if n.op != "=" || target(m, n.args[0], false, rest.frame, 0).is_none() { return false }
+    }
+    let deps = Dependencies { recursive: true }
+    dependencies(m, g.id, mut deps, 0) && concrete_scope(m, deps, g.frame)
+}
+
+// The interpreter already knows when a disjunction enumerates choices
+// and when it is a Boolean test. Reuse it on a partial row. A positive
+// weight counts paths merged at recursive calls to this pure guard.
+priv fn witness_count(m: Model, mut pool: Pool, g: Goal, cur: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    pool.count_budget = 16384
+    count_solutions(m, mut pool, g.clone(), cur)?
+}
+
+priv fn count_solutions(m: Model, mut pool: Pool, move g: Goal, cur: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let pending: Vec<Branch> = [Branch {
+        candidate: Candidate { row: Vec.filled(cur.len(), 0u64), weight: 1 }
+        todo: [move g]
+    }]
+    let count = 0u64
+    while advance(m, mut pool, cur, false, mut pending, false)? is .Some(answer) {
+        count += answer.weight
+        if count >= 4096 { fail evaluation("Enumerate a large disjunction") }
+    }
+    count
+}
+
+priv fn recursive_count(m: Model, mut pool: Pool, site: u64, arg: u64, owner: Frame, cur: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let plan = if pool.optimized { local_plan(m, mut pool.counts, site, true, owner, owner.locals.len()) } else { 0u64 }
+    let key = LocalKey {}
+    if plan > 1 {
+        key = local_key(m, mut pool.counts, pool.heap, false, false, plan - 2, cur, cur, owner, owner.locals.len()) ?? fail evaluation("Unavailable guard binding")
+        if key.size == 8 || arg == 0 || value_at(pool, arg).delayed { fail evaluation("Enumerate the function call") }
+        key_word(mut key, arg)
+        key.hash = std.hash.mix64(key.hash)
+        let saved = local_answer(pool.counts.plans[plan - 2], key)
+        if saved != 0 { return saved - 1 }
+    }
+    let n = m.nodes[site]
+    let domain = eval(m, mut pool, n.args[0], cur, cur, owner)?
+    if !member(mut pool, arg, domain)? { fail evaluation("Function argument outside the domain") }
+    let scope = recursive_scope(m, n, site, owner)?
+    let nested = bind_pattern(m, pool, scope, n, arg)?
+    let count = count_solutions(m, mut pool, Goal { id: n.args[1], frame: nested }, cur)?
+    if plan > 1 {
+        store_local(mut pool.counts, plan - 2, move key, count + 1)
+        pool.retained = next_id(pool)
+    }
+    count
+}

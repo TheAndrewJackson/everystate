@@ -1,0 +1,56 @@
+namespace engine
+
+// Degrees of freedom are integral. Start at Q(1/2,x) or Q(1,x)
+// and use the incomplete gamma recurrence. Keeping the terms in log
+// space avoids underflow before the largest term in a long sum.
+priv fn chi_tail(df: u64, x: f64) -> f64 requires df > 0 {
+    if x <= 0.0 { return 1.0 }
+    let odd = df % 2 == 1
+    let q = if odd { std.f64.erfc(std.f64.sqrt(x)) } else { std.f64.exp(-x) }
+    let a = if odd { 0.5 } else { 1.0 }
+    let log_x = std.f64.ln(x)
+    let term = a * log_x - x
+    if odd { term -= std.f64.ln(std.f64.sqrt(3.141592653589793) / 2.0) }
+    while a < df.to_f64() / 2.0 {
+        q += std.f64.exp(term)
+        a += 1.0
+        term += log_x - std.f64.ln(a)
+    }
+    q
+}
+
+priv fn chi_square(pool: Pool, args: Vec<u64>) -> u64 fails { Problem } {
+    for i in 0..2 {
+        let v = value_at(pool, args[i])
+        if v.kind != .Tuple && v.kind != .Function {
+            fail seq_error(pool, "ChiSquare", args[i], if i == 0 { "first " } else { "second " }, "function")
+        }
+    }
+    let expected = contents(value_at(pool, args[0]))
+    let actual = contents(value_at(pool, args[1]))
+    let text = raw_text(pool, args[2])
+    let alpha = std.num.parse_f64(text.trim()) ?? 0.0
+    if !(alpha > 0.0 && alpha <= 0.5) { fail evaluation("out of bounds significance level ($text), must be between 0 and 0.5") }
+    if expected.len() < 2 { fail evaluation("${expected.len()} is smaller than the minimum (2)") }
+    if expected.len() != actual.len() { fail evaluation("${expected.len()} != ${actual.len()}") }
+    let sum: f64 = 0.0
+    let total: f64 = 0.0
+    for id in expected {
+        let count = number(id)?
+        if count <= 0 { fail evaluation("element is not strictly positive: $count") }
+        sum += count.to_f64()
+    }
+    for id in actual {
+        let count = number(id)?
+        if count < 0 { fail evaluation("element is negative: $count") }
+        total += count.to_f64()
+    }
+    if total == 0.0 { return 2 }
+    let statistic: f64 = 0.0
+    for i in 0..expected.len() {
+        let mean = total / sum * int_value(expected[i]).to_f64()
+        let delta = int_value(actual[i]).to_f64() - mean
+        statistic += delta * delta / mean
+    }
+    boolean(chi_tail(expected.len() - 1, statistic / 2.0) >= alpha)
+}

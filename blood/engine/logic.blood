@@ -1,0 +1,44 @@
+namespace engine
+
+// In a predicate, a finite quantifier is a short-circuit Boolean chain.
+// The action compiler handles generators separately, where every witness
+// is observable and stopping at the first one would change the count.
+priv fn boolean_chain(m: Model, mut pool: Pool, mut p: Program, n: Node, frame: Frame, depth: u64) -> bool needs { Host } {
+    let quantified = n.op == "\\A" || n.op == "\\E"
+    let any = n.op == "\\E" || n.op == "\\/" || n.op == "=>"
+    let size = n.args.len()
+    let domain = 0u64
+    if quantified {
+        domain = folded_domain(m, mut pool, n.args[0], frame)
+        if domain == 0 || value_at(pool, domain).kind != .Set { return false }
+        size = value_at(pool, domain).items.len()
+        if size > 32 { return false }
+    }
+    let tests: Vec<u64> = []
+    let result = boolean(!any)
+    for i in 0..size {
+        let start = p.code.len()
+        if quantified {
+            let scope = bind_pattern(m, pool, frame, n, value_at(pool, domain).items[i]) catch { Problem { .. } => return false }
+            if !plan_value(m, mut pool, mut p, n.args[1], scope, .None, depth + 1) { return false }
+        } else {
+            if !plan_value(m, mut pool, mut p, n.args[i], frame, .None, depth + 1) { return false }
+        }
+        let negate = n.op == "=>" && i == 0
+        if p.code.len() == start + 1 && p.code[start] is .Constant { value } {
+            if value != 1 && value != 2 { return false }
+            p.code.truncate(start)
+            if ((value == 2) != negate) == any { result = boolean(any); break }
+            continue
+        }
+        // The final operand must also be Boolean. Its consumer can be
+        // equality or arithmetic, neither of which enforces this here.
+        if negate { p.code.push(.Not) }
+        tests.push(p.code.len())
+        p.code.push(.Test { to: 0, when: any, keep: true })
+    }
+    p.code.push(.Constant { value: result })
+    let end = p.code.len()
+    for i in tests { p.code[i] = .Test { to: end, when: any, keep: true } }
+    true
+}

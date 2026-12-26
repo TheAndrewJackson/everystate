@@ -1,0 +1,438 @@
+namespace engine
+
+// The translator's pcal checksum covers the Java AST printer's whitespace
+// and quoting. The TLA checksum covers generated lines without separators.
+priv fn token_list(tokens: Vec<Token>) -> str {
+    let out = "<< "
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if i > 0 {
+            if t.line > tokens[i - 1].line { out.push(std.text.repeat("\n", t.line - tokens[i - 1].line)) }
+            else if t.line < tokens[i - 1].line { out.push("\n") }
+            out.push(", ")
+        }
+        if t.text.starts_with("\"") { out.push("\"\\\"\", ${t.text}, \"\\\"\"") }
+        else if t.text == "/\\" || t.text == "\\/" {
+            let col = if t.col >= tokens[0].col { t.col - tokens[0].col } else { 0u64 }
+            out.push(std.json.encode("(col$col) ${t.text}"))
+        } else { out.push(std.json.encode(t.text)) }
+    }
+    out.push(" >>")
+    out
+}
+
+priv fn statement_records(a: Algorithm, ops: Vec<Instruction>, indent: str) -> str {
+    let statements: Vec<str> = []
+    let sub = std.text.repeat(" ", indent.len() + " ass  |-> <<".len())
+    for op in ops {
+        let expr = token_list(op.expression)
+        let node = match op.kind {
+            "assignment" => {
+                let terms: Vec<str> = []
+                let updates = op.updates.clone()
+                if a.translated { updates.sort_by { x, y => std.text.cmp(x.name, y.name) } }
+                for u in updates {
+                    terms.push("[lhs |-> [var |-> \"${u.name}\", sub |-> ${token_list(u.subscript)}],\n$sub rhs |-> ${token_list(u.expression)}]")
+                }
+                "[type |-> \"assignment\",\n$indent ass  |-> <<${std.text.join(terms, ", \n$sub")}>>]"
+            }
+            "if" => {
+                let yes_id = op.branches[0]
+                let no_id = op.branches[1]
+                if op.labelled_branch {
+                    let pad = "$sub     "
+                    let yes = statement_records(a, a.nested[yes_id], pad)
+                    let no = statement_records(a, a.nested[no_id], pad)
+                    let t = block_records(a, a.parts[yes_id], pad)
+                    let f = block_records(a, a.parts[no_id], pad)
+                    statements.push("[type      |-> \"labelIf\",\n$indent test      |-> $expr,\n$indent unlabThen |-> <<$yes>>,\n$indent labThen   |-> <<$t>>,\n$indent unlabElse |-> <<$no>>,\n$indent labElse   |-> <<$f>>]\n$indent")
+                    continue
+                }
+                let yes = statement_records(a, a.nested[op.branches[0]], sub)
+                let no = statement_records(a, a.nested[op.branches[1]], sub)
+                "[type    |-> \"if\", \n$indent test    |-> $expr,\n$indent then |-> <<$yes>>,\n$indent else |-> <<$no>>]"
+            }
+            "while" => {
+                let body = statement_records(a, a.nested[op.branches[0]], "$sub   ")
+                let lab = block_records(a, a.parts[op.branches[0]], "$sub   ")
+                "[type    |-> \"while\", \n$indent test    |-> $expr,\n$indent labDo   |-> <<$lab>>,\n$indent unlabDo |-> <<$body>>]"
+            }
+            "either" => {
+                let branches: Vec<str> = []
+                if op.labelled_branch {
+                    let pad = "$sub   "
+                    let inner = "$pad               "
+                    for id in op.branches {
+                        let head = statement_records(a, a.nested[id], inner)
+                        let tail = block_records(a, a.parts[id], inner)
+                        branches.push("[unlabOr |-> <<$head>>,\n$pad labOr   |-> <<$tail>>]\n$pad")
+                    }
+                    statements.push("[type    |-> \"labelEither\",\n$indent clauses |-> <<${std.text.join(branches, ", \n$pad")}>>]\n$indent")
+                    continue
+                }
+                for branch in op.branches {
+                    branches.push("<<${statement_records(a, a.nested[branch], "$sub   ")}>>")
+                }
+                "[type |-> \"either\", \n$indent ors  |-> << ${std.text.join(branches, ", \n$sub ")} >>]"
+            }
+            "with" => {
+                let body = statement_records(a, a.nested[op.branches[0]], "$sub  ")
+                "[type   |-> \"with\", \n$indent var    |-> \"${op.variable}\",\n$indent eqOrIn |-> ${std.json.encode(op.binding)},\n$indent exp    |-> $expr,\n$indent do     |-> <<$body>>]"
+            }
+            "goto" => "[type |-> \"goto\",  to |-> \"${op.expression[0].text}\"]"
+            "return" => "[type |-> \"return\", from |-> \"${op.caller}\"]"
+            "call" => {
+                let args: Vec<str> = []
+                for arg in op.arguments { args.push(token_list(arg)) }
+                let tail = op.tail_call || !op.after.is_empty()
+                let name = if op.tail_call { "callReturn" } else if tail { "callGoto" } else { "call" }
+                let field = if op.tail_call { " from     |-> \"${op.caller}\"" }
+                    else if tail { " after    |-> \"${op.after}\"" } else { " returnTo |-> \"\"" }
+                let space = if tail { "" } else { " " }
+                let pad = "$indent${space}               "
+                let suffix = if tail { "\n$indent             " } else { "" }
+                "[type     |-> \"$name\",\n$indent$field,\n$indent to       |-> \"${op.variable}\",\n$indent${space}args     |-> <<${std.text.join(args, ", \n$pad")}>>]$suffix"
+            }
+            "skip" => "[type |-> \"skip\"]"
+            _ => "[type |-> \"${op.kind}\", \n$indent exp |-> $expr]"
+        }
+        statements.push(move node)
+    }
+    std.text.join(statements, ", \n$indent")
+}
+
+priv fn block_records(a: Algorithm, blocks: Vec<Block>, pad: str) -> str {
+    let body: Vec<str> = []
+    let indent = std.text.repeat(" ", pad.len() + " stmts |-> <<".len())
+    for block in blocks {
+        let seq = statement_records(a, block.statements, indent)
+        body.push("[label |-> \"${block.label}\",\n$pad stmts |-> <<$seq>>]")
+    }
+    std.text.join(body, ", \n$pad")
+}
+
+priv fn variable_records(vars: Vec<Instruction>, pad: str) -> str {
+    let decls: Vec<str> = []
+    for v in vars {
+        decls.push("[var |-> \"${v.start.text}\", eqOrIn |-> ${std.json.encode(v.kind)}, val |-> ${token_list(v.expression)}]")
+    }
+    std.text.join(decls, ", \n$pad")
+}
+
+priv fn routine_attributes(a: Algorithm, ctx: PcalProcess) -> str {
+    let minus: Vec<str> = []
+    let plus: Vec<str> = []
+    let calls: Vec<str> = []
+    let flat: Vec<Block> = []
+    collect_actions(a, ctx.blocks, "Done", mut flat)
+    for block in flat {
+        let mode = a.modifiers.lookup(block.label) ?? ""
+        if mode == "-" { minus.push(std.json.encode(block.label)) }
+        if mode == "+" { plus.push(std.json.encode(block.label)) }
+    }
+    for op in a.calls {
+        if op.caller == ctx.name || (op.caller.is_empty() && a.processes.is_empty() && !a.procedures.is_empty() && a.procedures[a.procedures.len() - 1].name == ctx.name) {
+            let name = std.json.encode(op.variable)
+            if !calls.contains(name) { calls.push(move name) }
+        }
+    }
+    if a.translated && !a.processes.is_empty() {
+        let closure: Vec<str> = []
+        let i: u64 = 0
+        while i < calls.len() {
+            for op in a.calls {
+                if std.json.encode(op.caller) == calls[i] {
+                    let callee = std.json.encode(op.variable)
+                    if !calls.contains(callee) { calls.push(move callee) }
+                }
+            }
+            i += 1
+        }
+        for proc in a.procedures {
+            let name = std.json.encode(proc.name)
+            if calls.contains(name) { closure.push(move name) }
+        }
+        if ctx.binding.is_empty() { calls = move closure }
+    }
+    "minusLabels |-> <<${std.text.join(minus, ", ")}>>, plusLabels |-><<${std.text.join(plus, ", ")}>>, proceduresCalled |-><<${std.text.join(calls, ", ")}>>,"
+}
+
+priv fn procedure_records(a: Algorithm, pad: str) -> str {
+    let records: Vec<str> = []
+    let inner = "$pad              "
+    for ctx in a.procedures {
+        let args: Vec<Instruction> = []
+        for i in 0..ctx.params.len() {
+            let val = ctx.initial[i].clone()
+            if val.is_empty() { val.push(keyword_at(ctx.params[i], "defaultInitValue")) }
+            args.push(Instruction { kind: "=", start: ctx.params[i].clone(), expression: val })
+        }
+        let params = variable_records(args, inner)
+        let decls = variable_records(ctx.variables, inner)
+        let body = block_records(a, ctx.blocks, inner)
+        records.push("[name   |-> \"${ctx.name}\", \n$pad${routine_attributes(a, ctx)}\n$pad params |-> <<$params>>,\n$pad decls  |-> <<$decls>>,\n$pad body   |-> <<$body>>]")
+    }
+    std.text.join(records, ", \n$pad")
+}
+
+priv fn algorithm_record(a: Algorithm) -> str {
+    let defs = token_list(a.definitions)
+    if a.processes.is_empty() {
+        let vars = variable_records(a.variables, "              ")
+        let blocks = block_records(a, a.blocks, "             ")
+        return "[type     |-> \"uniprocess\", \n name  |-> \"${a.name}\", \n decls  |-> <<$vars>>,\n defs   |-> $defs,\n prcds  |-> <<${procedure_records(a, "              ")}>>,\n body  |-> <<$blocks>>]"
+    }
+    let pad = "             "
+    let variables = variable_records(a.variables, pad)
+    let procs: Vec<str> = []
+    for ctx in a.processes {
+        let fair = if ctx.fair.is_empty() { "unfair" } else { ctx.fair.lower() }
+        let decls = variable_records(ctx.variables, "$pad              ")
+        let body = block_records(a, ctx.blocks, "$pad              ")
+        let record = "[name   |-> \"${ctx.name}\",\n$pad fairness |-> \"$fair\", ${routine_attributes(a, ctx)}"
+        record.push("\n$pad eqOrIn |-> ${std.json.encode(ctx.binding)},\n$pad id     |-> ${token_list(ctx.domain)},")
+        record.push("\n$pad decls  |-> <<$decls>>,\n$pad body   |-> <<$body>>]")
+        procs.push(move record)
+    }
+    "[type    |-> \"multiprocess\", \n name  |-> \"${a.name}\", \n decls |-> <<$variables>>,\n defs  |-> $defs,\n prcds |-> <<${procedure_records(a, pad)}>>,\n procs |-> <<${std.text.join(procs, ", \n$pad")}>>]"
+}
+
+priv fn checksum(text: str) -> str { std.text.fmt_hex_u64(std.hash.crc32(text).to_u64(), 1) }
+
+priv fn pcal_flags(source: str, args: Vec<str>) -> Vec<str> fails { Problem } {
+    let .Ok(pos) = try std.text.find(source, "PlusCal options") else { return args.clone() }
+    let flags: Vec<str> = []
+    for flag in args {
+        if flag != "-wf" && flag != "-wfNext" && flag != "-sf" && flag != "-nof" { flags.push(flag.clone()) }
+    }
+    let rest = source[pos + 15..source.len()].clone().trim_start().clone()
+    if !rest.starts_with("(") { fail Problem { message: "`PlusCal options' not followed by '('" } }
+    let end = std.text.find(rest, ")") catch { _ => fail Problem { message: "No closing ')' found in options statement" } }
+    let value = false
+    for word in rest[1..end].clone().replace(",", " ").replace("\n", " ").split(" ") {
+        if word.is_empty() { continue }
+        if value { flags.push(word.clone()); value = false; continue }
+        let flag = if word.starts_with("-") { word.clone() } else { "-$word" }
+        value = flag == "-version" || flag == "-lineWidth" || flag == "-labelRoot" || flag == "-spec" || flag == "-myspec"
+        flags.push(move flag)
+    }
+    flags
+}
+
+// Preserve the user's marker spelling and any deliberately disabled
+// checksums. An invalid marker is not an invitation to replace it.
+priv fn update_checksums(header: str, pcal: str, tla: str) -> str {
+    let fields = header.split("\"")
+    let out = ""
+    let is_tla = false
+    for i in 0..fields.len() {
+        if i != 0 { out.push("\"") }
+        if i % 2 == 0 {
+            is_tla = fields[i].lower().contains("(tla")
+            if !is_tla && !fields[i].lower().contains("(p") && i + 1 < fields.len() { return header.clone() }
+            out.push(fields[i])
+        } else {
+            if !std.enc.is_lower_hex(fields[i].lower()) { return header.clone() }
+            if is_tla { out.push(tla) } else { out.push(pcal) }
+        }
+    }
+    out
+}
+
+priv fn translation_marker(text: str, word: str, start: u64) -> u64 {
+    let pos = start
+    while (try std.text.find_from(text, word, pos)) is .Ok(index) {
+        pos = index + word.len()
+        while pos < text.len() && (text.byte(pos) == ' ' || text.byte(pos) == '\t') { pos += 1 }
+        if std.text.matches_at(text, pos, "TRANSLATION") {
+            let line = index
+            while line > start && text.byte(line - 1) != '\n' { line -= 1 }
+            return line
+        }
+    }
+    text.len()
+}
+
+priv fn untab(move text: str) -> str {
+    if !text.contains("\t") { return text }
+    let out = ""
+    let col: u64 = 0
+    for c in text.chars() {
+        if c == '\t' {
+            let width = 8 - col % 8
+            out.push(std.text.repeat(" ", width))
+            col += width
+        } else {
+            out.push_char(c)
+            col = if c == '\n' { 0u64 } else { col + 1 }
+        }
+    }
+    out
+}
+
+priv fn translation(source: str, args: Vec<str>) -> Translation fails { Problem } {
+    let opts = translation_options(args)?
+    let text = source.replace("\r\n", "\n")
+    let fair = text.contains("--fair algorithm")
+    if !fair && (try std.text.find(text, "--fair")) is .Ok(index) {
+        let prefix = text[0..index].clone().split("\n")
+        let line = prefix.len()
+        let col = prefix[line - 1].len() + 8
+        fail Problem { message: "`--fair' not followed by `algorithm'\n    line $line, column $col" }
+    }
+    let keyword = if fair { "--fair algorithm" } else { "--algorithm" }
+    let marker = std.text.find(text, keyword) catch { _ => fail Problem { message: "Beginning of algorithm string --algorithm not found." } }
+    let start = marker + keyword.len()
+    let end = start
+    let nesting: u64 = 1
+    let quoted = false
+    while end + 1 < text.len() {
+        if nesting == 1 {
+            if quoted && text.byte(end) == '\\' { end += 2; continue }
+            if text.byte(end) == '"' { quoted = !quoted; end += 1; continue }
+            if quoted && text.byte(end) == '\n' {
+                let line = text[0..end].clone().split("\n").len()
+                fail Problem { message: "Unterminated string in line $line" }
+            }
+            if quoted { end += 1; continue }
+            if text.byte(end) == '\\' && text.byte(end + 1) == '*' {
+                end = std.text.find_from(text, "\n", end) ?? text.len()
+                continue
+            }
+        }
+        if text.byte(end) == '(' && text.byte(end + 1) == '*' { nesting += 1; end += 2; continue }
+        if text.byte(end) == '*' && text.byte(end + 1) == ')' {
+            nesting -= 1
+            if nesting == 0 { break }
+            end += 2
+            continue
+        }
+        end += 1
+    }
+    // The translator can replace an existing translation even when the
+    // algorithm precedes the module, outside a comment.
+    let prior = translation_marker(text, "BEGIN", start)
+    if prior < text.len() && (nesting != 0 || end > prior) && !text[0..marker].clone().contains("(*") { end = prior }
+    else if nesting != 0 {
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            if lines[i].starts_with("====") {
+                fail pcal_expected(Token { text: "====", col: 1, line: i + 1 }, ":=")
+            }
+        }
+        fail Problem { message: "Missing end of algorithm comment" }
+    }
+    let stop = std.text.find_from(text, "\n", end) ?? text.len()
+    let suffix = if end == prior { "" } else { text[end + 2..stop].clone().trim().clone() }
+    if !suffix.is_empty() && !suffix.starts_with("\\*") {
+        fail Problem { message: "Text on same line following `*)' that ends the \n   comment containing the algorithm." }
+    }
+    let masked = ""
+    for i in 0..start { masked.push(if text.byte(i) == '\n' { "\n" } else { " " }) }
+    masked.push(text[start..end].clone())
+    let p = Parser { tokens: tokenize(untab(masked), true)? }
+    for token in mut p.tokens {
+        if token.text == "≔" { token.text = ":=" }
+        if token.text == "‖" { token.text = "||" }
+    }
+    if p.tokens.len() > 2 && p.tokens[1].text == "{" { c_algorithm(mut p)? }
+    let algorithm = parse_algorithm(mut p, opts, fair)?
+    let messages: Vec<str> = []
+    if fair && algorithm.processes.is_empty() && opts.fairness == "-sf" { messages.push("Warning: Option `sf' specified for --fair algorithm.") }
+    if !algorithm.added.is_empty() {
+        messages.push("The following labels were added:")
+        for line in algorithm.added { messages.push(line.clone()) }
+    } else if algorithm.labelled { messages.push("Labels added.") }
+    messages.push("Parsing completed.")
+    if opts.translation_method == "-writeAST" {
+        let ast = "------ MODULE AST -------\nEXTENDS TLC\nfairness == \"${opts.fairness}\"\n \nast == \n${algorithm_record(algorithm)}\n==========================\n"
+        return Translation { ast, messages }
+    }
+    if !algorithm.renames.is_empty() && !algorithm.error.starts_with("\nParameter ") { messages.push("Warning: symbols were renamed.") }
+    if algorithm.error.is_empty() && !opts.translation_method.is_empty() {
+        algorithm.error = "The -spec and -myspec options (translation by running TLC on the PlusCal specification) are not supported by everystate"
+    }
+    if !algorithm.error.is_empty() {
+        messages.push("\nUnrecoverable error:\n -- ${algorithm.error}.\n")
+        return Translation { messages }
+    }
+    let tla = ""
+    for rename in algorithm.renames { tla.push("$rename\n") }
+    tla.push(generate_algorithm(algorithm, opts))
+    let pcal_crc = checksum(if fair { "fair" } else { translated_record(algorithm.clone()) })
+    let tla_crc = checksum(tla.replace("\n", ""))
+    let header = "\\* BEGIN TRANSLATION (chksum(pcal) = \"$pcal_crc\" /\\ chksum(tla) = \"$tla_crc\")"
+    let last = "\\* END TRANSLATION "
+    let before = if end == prior { prior } else { (std.text.find_from(text, "\n", end) ?? (text.len() - 1)) + 1 }
+    let after = before
+    if prior < text.len() {
+        before = prior
+        let close = translation_marker(text, "END", before)
+        if close == text.len() { fail Problem { message: "No line containing `END TRANSLATION" } }
+        let newline = std.text.find_from(text, "\n", before) ?? close
+        header = update_checksums(text[before..newline].clone(), pcal_crc, tla_crc)
+        let finish = std.text.find_from(text, "\n", close) ?? text.len()
+        last = text[close..finish].clone()
+        after = if finish < text.len() { finish + 1 } else { finish }
+    }
+    let output = "${text[0..before]}$header\n$tla$last\n${text[after..text.len()]}"
+    messages.push("Translation completed.")
+    Translation { output: .Some(output), messages, defaults: algorithm.defaults }
+}
+
+priv fn translate_flags(source: str, args: Vec<str>) -> Translation {
+    translation(source, args) catch { e => Translation { messages: ["\nUnrecoverable error:\n -- ${e.message}.\n"] } }
+}
+
+pub fn translate(source: str, args: Vec<str>) -> Translation {
+    if args.contains("-help") { return Translation { messages: translation_help().split("\n") } }
+    let notes: Vec<str> = []
+    let flags = pcal_flags(source, args) catch {
+        e => {
+            notes.push("\nUnrecoverable error:\n -- ${e.message}.\n")
+            args.clone()
+        }
+    }
+    let job = translate_flags(source, flags)
+    if job.messages.len() == 1 && job.output.is_none() {
+        let error = job.messages[0].clone()
+        if error.contains("Illegal version") || error.contains("later than current version") {
+            job.messages.push("\nUnrecoverable error:\n -- Command-line error: Bad version number..\n")
+        } else if source.contains("PlusCal options") && error.contains("Unknown command-line option:") {
+            notes.push(error.replace("Unknown command-line option:", "Unknown or illegal option in options statement:"))
+            job = translate_flags(source, args)
+        }
+    }
+    if !notes.is_empty() {
+        for message in job.messages { notes.push(message.clone()) }
+        job.messages = move notes
+    }
+    job
+}
+
+pub fn translation_warning(source: str, name: str) -> str {
+    let text = source.replace("\r\n", "\n")
+    let start = std.text.find(text, "\\* BEGIN TRANSLATION") ?? text.len()
+    let body = std.text.find_from(text, "\n", start) ?? text.len()
+    let end = std.text.find_from(text, "\\* END TRANSLATION", body) ?? text.len()
+    if end == text.len() || !text.contains("algorithm") { return "" }
+    let fields = text[start..body].clone().split("\"")
+    if fields.len() < 5 { return "" }
+    let tla = checksum(text[body..end].clone().replace("\n", "")) != fields[3]
+    let translated = translate(text, [])
+    let pcal = if translated.output is .Some(fresh) {
+        let header = std.text.find(fresh, "\\* BEGIN TRANSLATION") ?? fresh.len()
+        !fresh[header..fresh.len()].contains("chksum(pcal) = \"${fields[1]}\"")
+    } else { true }
+    let description = if tla && pcal {
+        "Both the PlusCal algorithm and its TLA+ translation in module $name have changed since the last translation."
+    } else if tla { "The TLA+ translation in module $name has changed since its last translation." }
+    else if pcal { "The PlusCal algorithm in module $name has changed since its last translation." }
+    else { return "" }
+    "Warnings (1) during syntax parsing of $name:\n\n\nIn module $name\n\n$description\n\n\n\n"
+}
+
+pub fn termination_requested(source: str) -> bool {
+    let flags = pcal_flags(source, []) catch { Problem { .. } => return false }
+    flags.contains("-termination")
+}

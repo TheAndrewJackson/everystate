@@ -1,11 +1,19 @@
 namespace engine
 
 priv struct Config {
+    temporal_assumptions: Vec<Eventual> = []
+    tautology: bool = false
+    invalid_action: bool = false
     init: str = ""
+    initial_parts: Vec<u64> = []
+    inline_next: Option<u64> = .None
+    alias: str = ""
     view_name: str = ""
     symmetry: str = ""
     next: str = ""
     spec: str = ""
+    possible: Vec<str> = []
+    post: Vec<str> = []
     invariants: Vec<str> = []
     constraints: Vec<str> = []
     action_constraints: Vec<str> = []
@@ -30,38 +38,118 @@ priv fn variable_bucket(name: str, capacity: u64) -> u64 {
 }
 
 pub service Sources {
+    fn install() -> str
     fn load(name: str) -> Option<str>
 }
 
 pub layer Sources.Empty: Sources {
+    fn install() -> str { "" }
     fn load(_name: str) -> Option<str> { .None }
 }
 
+priv fn module_text(name: str) -> Option<str> needs { Sources } {
+    if Sources.load(name) is .Some(text) { return .Some(text) }
+    bundled(name)
+}
+
+// A file can hold several top-level modules. Keep their original
+// token positions for diagnostics. A nested module, unlike a sibling,
+// must remain inside the lexical scope of its parent.
+priv fn file_modules(mut model: Model, move tokens: Vec<Token>) -> Vec<Token> {
+    let depth = 0u64
+    let start = 0u64
+    let end = 0u64
+    for i in 0..tokens.len() {
+        if tokens[i].text == "----" && i + 3 < tokens.len() &&
+            tokens[i + 1].text == "MODULE" && tokens[i + 3].text == "----" {
+            if depth == 0 { start = i }
+            depth += 1
+        }
+        if tokens[i].text != "====" || depth == 0 { continue }
+        depth -= 1
+        if depth != 0 { continue }
+        if end == 0 { end = i + 1; continue }
+        let name = tokens[start + 2].text
+        if !model.siblings.contains(name) {
+            let body = tokens.slice(start, i + 1)
+            body.push(tokens[tokens.len() - 1].clone())
+            model.siblings.insert(name.clone(), move body)
+        }
+    }
+    if end != 0 && end + 1 < tokens.len() {
+        let eof = tokens[tokens.len() - 1].clone()
+        tokens.truncate(end)
+        tokens.push(move eof)
+    }
+    tokens
+}
+
 priv fn load_module(source: str, expected: str, move model: Model) -> Model needs { Sources } fails { Problem } {
-    let p = Parser { tokens: lex(source)?, model }
+    if !expected.is_empty() && !model.parsed.contains(expected) { model.parsed.push(expected.clone()) }
+    let tokens = file_modules(mut model, lex(source)?)
+    parse_module(Parser { tokens, model }, expected)?
+}
+
+priv fn import_module(p: Parser, name: str, move model: Model) -> Model needs { Sources } fails { Problem } {
+    if module_text(name) is .Some(text) { return load_module(text, name, move model)? }
+    let .Some(found) = model.siblings.get_view(name) else { fail syntax(p, "Cannot find source file for module $name") }
+    let tokens = found.to_owned()
+    if !model.parsed.contains(name) { model.parsed.push(name.clone()) }
+    parse_module(Parser { tokens, model }, name)?
+}
+
+priv fn seal_definitions(mut m: Model) fails { Problem } {
+    validate(m)?
+    let keys: Vec<str> = []
+    for key in m.defs.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        if m.defs.get_view(key) is .Some(d) && !d.checked {
+            let def = d.to_owned()
+            def.checked = true
+            m.defs.insert(key.clone(), move def)
+        }
+    }
+}
+
+priv fn parse_module(move p: Parser, expected: str) -> Model needs { Sources } fails { Problem } {
     while !peek(p).is_empty() && peek(p) != "----" { p.at += 1 }
     expect_token(mut p, "----")?
     expect_token(mut p, "MODULE")?
     let root = ident(mut p)?
-    for token in p.tokens { p.model.tokens.push(token.text.clone()) }
+    for i in p.at - 1..p.tokens.len() { p.model.tokens.push(p.tokens[i].text.clone()) }
     if !expected.is_empty() && root != expected { fail syntax(p, "Expected MODULE $expected") }
     if p.model.loading.len() >= 64 || p.model.loading.contains(root) { fail syntax(p, "Circular or too deep EXTENDS chain") }
     p.model.loading.push(root.clone())
     expect_token(mut p, "----")?
     if eat(mut p, "EXTENDS") {
         let modules = names(mut p)?
+        // SANY reads the whole EXTENDS list before descending into
+        // the dependencies of the first module.
+        for name in modules {
+            if vocabulary("$name.tokens").is_empty() && !p.model.parsed.contains(name) {
+                p.model.parsed.push(name.clone())
+            }
+        }
         for name in modules {
             if p.model.loaded.contains(name) { continue }
             let count: u64 = match name {
+                "IOUtils" => 11
+                "Randomization" | "_Possible" => 4
                 "Naturals" => 12
                 "Integers" => 14
+                "Reals" => 18
                 "Sequences" => 8
+                "SequencesExt" => 32
+                "Json" => 8
+                "CBOR" => 4
+                "Bitwise" => 6
                 "FiniteSets" => 2
+                "FiniteSetsExt" => 30
+                "Bags" => 13
                 "TLC" | "TLCExt" => 14
                 _ => {
-                    let .Some(text) = Sources.load(name) else { fail syntax(p, "Cannot find source file for module $name") }
-                    let previous = std.mem.replace(mut p.model, Model {})
-                    p.model = load_module(text, name, move previous)?
+                    let previous = std.mem.replace(mut p.model, Model { module_name: root.clone() })
+                    p.model = import_module(p, name, move previous)?
                     continue
                 }
             }
@@ -70,15 +158,42 @@ priv fn load_module(source: str, expected: str, move model: Model) -> Model need
         }
     }
     p.model.module_name = root.clone()
-    let recursive: Set<str> = Set.new()
+    let recursive: Map<str, u64> = Map.new()
     while !eat(mut p, "====") {
-        if eat(mut p, "----") { continue }
+        p.parameters.clear()
+        if eat(mut p, "----") {
+            if peek(p) == "MODULE" {
+                let start = p.at - 1
+                p.at += 1
+                let name = ident(mut p)?
+                let nesting: u64 = 1
+                while nesting > 0 {
+                    let token = take(mut p)?
+                    if token == "MODULE" { nesting += 1 }
+                    if token == "====" { nesting -= 1 }
+                }
+                let tokens = p.tokens.slice(start, p.at)
+                tokens.push(p.tokens[p.tokens.len() - 1].clone())
+                // Check the nested module in the enclosing lexical scope
+                // even when no INSTANCE eventually uses it.
+                let _ = parse_module(Parser { tokens: tokens.clone(), model: p.model.clone(), nested: p.nested.clone() }, name) catch {
+                    e => {
+                        if e.semantic { e.message = e.message.replace("of module $name\n", "of module $root\n") }
+                        fail e
+                    }
+                }
+                p.nested.insert(move name, move tokens)
+            }
+            continue
+        }
+        if peek(p) == "USE" || peek(p) == "HIDE" { skip_proof(mut p)?; continue }
         let local = eat(mut p, "LOCAL")
         if eat(mut p, "INSTANCE") {
-            import_instance(mut p, "")?
+            import_instance(mut p, "", [])?
         } else if eat(mut p, "RECURSIVE") {
             while true {
-                let _ = recursive.insert(ident(mut p)?)
+                let declared = ident(mut p)?
+                recursive.insert(move declared, p.model.nodes.len())
                 if eat(mut p, "(") {
                     expect_token(mut p, "_")?
                     while eat(mut p, ",") { expect_token(mut p, "_")? }
@@ -87,9 +202,17 @@ priv fn load_module(source: str, expected: str, move model: Model) -> Model need
                 if !eat(mut p, ",") { break }
             }
         } else if eat(mut p, "VARIABLES") || eat(mut p, "VARIABLE") {
+            check_declarations(p)?
+            if recursive.is_empty() { seal_definitions(mut p.model)? }
+            let start = p.at
             let vars = names(mut p)?
+            for i in 0..vars.len() {
+                let t = p.tokens[start + 2 * i]
+                p.model.declarations.insert(t.text.clone(), source_span(t, t, root))
+            }
             for name in move vars {
                 if p.model.vars.contains(name) { fail syntax(p, "Duplicate variable $name") }
+                p.model.var_positions.push(p.model.symbols + p.model.vars.len() + p.model.constants.len() + p.model.defs.len())
                 p.model.vars.push(move name)
             }
         } else if eat(mut p, "CONSTANT") || eat(mut p, "CONSTANTS") {
@@ -105,11 +228,14 @@ priv fn load_module(source: str, expected: str, move model: Model) -> Model need
                     while eat(mut p, ",") { expect_token(mut p, "_")?; arity += 1 }
                     expect_token(mut p, ")")?
                 }
+                let at = p.tokens[p.at - 1]
+                p.model.declarations.insert(name.clone(), source_span(at, at, root))
                 p.model.arities.insert(name.clone(), arity)
                 p.model.constants.push(move name)
                 if !eat(mut p, ",") { break }
             }
-        } else if peek(p) == "ASSUME" || peek(p) == "ASSUMPTION" || peek(p) == "AXIOM" || peek(p) == "THEOREM" || peek(p) == "LEMMA" {
+        } else if peek(p) == "ASSUME" || peek(p) == "ASSUMPTION" || peek(p) == "AXIOM" || theorem_key(peek(p)) {
+            let start = p.tokens[p.at].clone()
             let kind = take(mut p)?
             let name = ""
             if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == "==" {
@@ -117,30 +243,52 @@ priv fn load_module(source: str, expected: str, move model: Model) -> Model need
                 p.at += 1
                 if p.model.defs.contains(name) { fail syntax(p, "Duplicate definition $name") }
             }
-            let pred = expr(mut p, 1)?
-            if kind == "THEOREM" || kind == "LEMMA" {
-                let locals: Vec<str> = []
+            let first_expr = p.at
+            let hypothesis = theorem_key(kind) && peek(p) == "ASSUME"
+            let pred = if theorem_key(kind) { theorem_statement(mut p)? } else { expr(mut p, 1)? }
+            if !hypothesis { check_numerals(mut p, first_expr, true)? }
+            if theorem_key(kind) {
+                skip_proof(mut p)?
+            }
+            let next = p.tokens[p.at]
+            if !next.text.is_empty() && digit(next.text.byte(0)) && (for c in next.text.chars() { if c < '0' || c > '9' { break false } } else { true }) {
+                fail Problem { message: "Expected a definition or declaration but found '${next.text}' at line ${next.line}, col ${next.col} of module $root" }
+            }
+            check_declarations(p)?
+            if kind != "AXIOM" {
+                let locals: Vec<Formal> = []
                 let resolved: Set<Vec<u8>> = Set.new()
-                resolve(p.model, pred, mut locals, mut resolved, 0)?
+                resolve(p.model, pred, mut locals, mut resolved, 0, 0)?
             }
-            if kind == "ASSUME" || kind == "ASSUMPTION" { p.model.assumptions.push(pred) }
-            if !name.is_empty() { p.model.defs.insert(move name, Definition { body: pred }) }
+            if kind == "ASSUME" || kind == "ASSUMPTION" {
+                p.model.assumptions.push(pred)
+                let last = p.tokens[p.at - 1]
+                let end = last.col + last.text.len() - 1
+                p.model.assumption_locations.push("line ${start.line}, col ${start.col} to line ${last.line}, col $end of module $root")
+            }
+            if !name.is_empty() { p.model.defs.insert(move name, Definition { body: pred, checked: theorem_key(kind), owner: root.clone() }) }
         } else {
+            let token = p.tokens[p.at].clone()
             let name = ident(mut p)?
-            if p.model.defs.contains(name) || p.private_names.contains(name) || p.model.vars.contains(name) {
-                fail syntax(p, "Duplicate definition $name")
+            let infix: Vec<str> = []
+            if prec(peek(p)) > 0 && prec(peek(p)) < 16 && p.at + 2 < p.tokens.len() && p.tokens[p.at + 2].text == "==" {
+                infix.push(move name)
+                name = take(mut p)?
+                infix.push(ident(mut p)?)
             }
+            if p.private_names.contains(name) { fail syntax(p, "Duplicate definition $name") }
             // A RECURSIVE declaration establishes visibility before its definition.
             if local && !recursive.contains(name) {
                 let internal = "$root#$name"
                 p.private_names.insert(move name, internal.clone())
                 name = internal
             }
-            let params: Vec<str> = []
-            if eat(mut p, "(") {
-                params = names(mut p)?
-                expect_token(mut p, ")")?
-            }
+            let params = move infix
+            let signature = Vec.filled(params.len(), 0u64)
+            if eat(mut p, "(") { params = parameters(mut p, mut signature)? }
+            let finish = p.tokens[p.at - 1]
+            let heading = "line ${token.line}, col ${token.col} to line ${finish.line}, col ${finish.col + finish.text.len() - 1} of module $root"
+            let rank = token.line * 100000 + token.col
             let header: Option<Node> = .None
             if params.is_empty() && eat(mut p, "[") {
                 header = .Some(function_header(mut p)?)
@@ -148,12 +296,49 @@ priv fn load_module(source: str, expected: str, move model: Model) -> Model need
             }
             expect_token(mut p, "==")?
             if header.is_none() && eat(mut p, "INSTANCE") {
-                if !params.is_empty() { fail syntax(p, "Parameterized module instances are unsupported") }
-                import_instance(mut p, name)?
+                let start = token
+                import_instance(mut p, name, params)?
+                let end = p.tokens[p.at - 1]
+                let at = "line ${start.line}, col ${start.col} to line ${end.line}, col ${end.col + end.text.len() - 1} of module $root"
+                p.model.declarations.insert(name.clone(), at.clone())
+                let keys: Vec<str> = []
+                for key in p.model.defs.keys_view() {
+                    if key.starts_with("$name!") { keys.push(key.clone()) }
+                }
+                for key in keys {
+                    if p.model.defs.get_view(key) is .Some(def) {
+                        let updated = def.to_owned()
+                        updated.heading = heading.clone()
+                        if updated.instance { updated.location = at.clone() }
+                        updated.rank = rank
+                        p.model.defs.insert(key.clone(), move updated)
+                    }
+                }
                 continue
             }
             let first = p.tokens[p.at].clone()
+            let first_node = p.model.nodes.len()
+            let first_expr = p.at
+            // The function name is in scope in the body, after the domain.
+            // Its declaration span ends at the last token of that body.
+            let issues_before = p.issues.len()
+            if header.is_some() { p.parameters.insert(name.clone(), heading.clone()) }
             let body = expr(mut p, 1)?
+            if header.is_some() {
+                let span = source_span(token, p.tokens[p.at - 1], root)
+                for i in issues_before..p.issues.len() { p.issues[i] = p.issues[i].replace(heading, span) }
+                let _ = p.parameters.remove(name)
+            }
+            check_numerals(mut p, first_expr, false)?
+            // A scoped override of a standard operator applies only at
+            // references written in this module, even for LOCAL INSTANCE.
+            for site in first_node..p.model.nodes.len() {
+                let ref = p.model.nodes[site]
+                if ref.op == "ref" && (ref.name == "Nat" || ref.name == "Seq") {
+                    p.model.instance_calls.push(InstanceCall { site, owner: root.clone(), declaration: ref.name.clone(), scope: "" })
+                }
+            }
+            let function = header.is_some()
             if header is .Some(f) {
                 f.args.push(body)
                 body = add(mut p, move f)
@@ -161,8 +346,27 @@ priv fn load_module(source: str, expected: str, move model: Model) -> Model need
             let last = p.tokens[p.at - 1].clone()
             let end = last.col + last.text.len() - 1
             let location = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
-            p.model.defs.insert(move name, Definition { body, params, location, owner: root.clone() })
+            declare_definition(mut p, name, token, last, false, function)
+            let visible_at = recursive.lookup(name) ?? (if function { first_node } else { p.model.nodes.len() })
+            p.model.defs.insert(move name, Definition { body, params, signature, location, heading, rank, visible_at, owner: root.clone() })
         }
+    }
+    check_declarations(p)?
+    // SANY assigns this level in the defining module, before INSTANCE
+    // replaces a constant parameter with a state expression.
+    for i in 0..p.model.nodes.len() {
+        let node = p.model.nodes[i]
+        if node.op == "ref" && node.name == "TLCCache" && node.cache_level.is_none() && node.args.len() == 2 {
+            let active: Vec<u64> = []
+            let memo: Map<Vec<u8>, Level> = Map.new()
+            let level = analyze_level(p.model, node.args[0], [], mut active, mut memo, true, 0)?
+            p.model.nodes[i].cache_level = .Some(level)
+        }
+    }
+    // A later EXTENDS caller can declare a variable with the same
+    // name as a bound parameter in this module.
+    if p.model.loading.len() > 1 {
+        seal_definitions(mut p.model)?
     }
     let _ = p.model.loading.pop() ?? ""
     p.model.loaded.push(root.clone())
@@ -172,10 +376,29 @@ priv fn load_module(source: str, expected: str, move model: Model) -> Model need
 // Resolve replacements in the importing module before copying the child.
 // A replacement keeps its original child indices, even when another WITH
 // clause binds a name it mentions. Substitutions are simultaneous.
-priv fn import_instance(mut p: Parser, prefix: str) needs { Sources } fails { Problem } {
+priv fn import_instance(mut p: Parser, prefix: str, params: Vec<str>) needs { Sources } fails { Problem } {
+    let first = p.tokens[p.at - 1].clone()
     let imported = ident(mut p)?
-    let .Some(text) = Sources.load(imported) else { fail syntax(p, "Cannot find source file for module $imported") }
-    let child = load_module(text, imported, Model { loading: p.model.loading.clone() })?
+    if (imported == "_Possible" || !vocabulary("$imported.tokens").is_empty()) && (prefix.is_empty() || (module_text(imported).is_none() && peek(p) != "WITH")) {
+        if !prefix.is_empty() { p.standard_instances.insert(prefix.clone(), imported.clone()) }
+        if !p.model.loaded.contains(imported) { p.model.loaded.push(imported.clone()) }
+        return
+    }
+    let initial = Model { loading: p.model.loading.clone(), siblings: p.model.siblings.clone() }
+    let child = if p.nested.get_view(imported) is .Some(tokens) {
+        parse_module(Parser { tokens: tokens.to_owned(), model: initial, nested: p.nested.clone() }, imported)?
+    } else {
+        import_module(p, imported, move initial)?
+    }
+    // A module parameter is in scope in WITH, even when an operator
+    // inside the instance has a formal with the same spelling.
+    let outer = p.private_names.clone()
+    let formals: Vec<str> = []
+    for param in params {
+        let internal = "#instance${p.model.nodes.len()}!$prefix!$param"
+        p.private_names.insert(param.clone(), internal.clone())
+        formals.push(move internal)
+    }
     let replacements: Map<str, u64> = Map.new()
     if eat(mut p, "WITH") {
         while true {
@@ -184,29 +407,45 @@ priv fn import_instance(mut p: Parser, prefix: str) needs { Sources } fails { Pr
                 fail syntax(p, "Unknown parameter $name of $imported")
             }
             if replacements.contains(name) { fail syntax(p, "Repeated substitution for $name") }
-            if (child.arities.lookup(name) ?? 0) != 0 { fail syntax(p, "Operator substitutions are unsupported") }
+            let arity = child.arities.lookup(name) ?? 0
             expect_token(mut p, "<-")?
             let id = expr(mut p, 1)?
-            if child.vars.contains(name) {
-                let value = p.model.nodes[id]
-                if value.op != "ref" || !p.model.vars.contains(value.name) {
-                    // ENABLED and fairness can bind a primed variable independently
-                    // of its replacement. Simple expression substitution loses it.
-                    for node in child.nodes {
-                        if node.op == "ENABLED" || node.op == "fair" {
-                            fail syntax(p, "Non-variable substitution under ENABLED or fairness is unsupported")
-                        }
-                    }
+            if arity > 0 {
+                let actual = p.model.nodes[id]
+                if actual.op == "lambda" {
+                    if actual.unpack.len() != arity { fail syntax(p, "Invalid substitution for $name") }
+                } else if actual.op != "ref" || !actual.args.is_empty() || operator_arity(p.model, [], actual.name)? != arity {
+                    fail syntax(p, "Invalid substitution for $name")
                 }
             }
             replacements.insert(move name, id)
             if !eat(mut p, ",") { break }
         }
     }
-    instantiate(mut p.model, prefix, child, replacements)?
+    let end = p.tokens[p.at - 1]
+    let heading = "line ${first.line}, col ${first.col} to line ${end.line}, col ${end.col + end.text.len() - 1} of module ${p.model.module_name}"
+    for name in child.vars {
+        if !replacements.contains(name) && (params.contains(name) || p.model.constants.contains(name) || p.model.defs.contains(name)) {
+            let actual = p.private_names.lookup(name) ?? name.clone()
+            let id = add(mut p, Node { op: "ref", name: actual })
+            replacements.insert(name.clone(), id)
+        }
+    }
+    // A named instance parameter supplies an implicit WITH binding
+    // for a constant of the same name. An explicit WITH takes priority.
+    for name in child.constants {
+        if params.contains(name) && !replacements.contains(name) {
+            if (child.arities.lookup(name) ?? 0) != 0 { fail syntax(p, "Invalid substitution for $name") }
+            let actual = p.private_names.lookup(name) ?? name.clone()
+            let id = add(mut p, Node { op: "ref", name: actual })
+            replacements.insert(name.clone(), id)
+        }
+    }
+    p.private_names = move outer
+    instantiate(mut p.model, prefix, child, replacements, formals, heading)?
 }
 
-priv fn instantiate(mut m: Model, prefix: str, child: Model, replacements: Map<str, u64>) fails { Problem } {
+priv fn instantiate(mut m: Model, prefix: str, child: Model, replacements: Map<str, u64>, params: Vec<str>, heading: str) fails { Problem } {
     for name in child.vars {
         if replacements.contains(name) { continue }
         if !m.vars.contains(name) { fail Problem { message: "Missing variable $name for instance $prefix" } }
@@ -217,49 +456,179 @@ priv fn instantiate(mut m: Model, prefix: str, child: Model, replacements: Map<s
         let arity = if m.defs.get_view(name) is .Some(d) { d.params.len() } else { m.arities.lookup(name) ?? 0 }
         if arity != (child.arities.lookup(name) ?? 0) { fail Problem { message: "Wrong arity for $name in instance $prefix" } }
     }
+    let formal: Vec<u64> = []
+    for param in params {
+        formal.push(m.nodes.len())
+        m.nodes.push(Node { op: "ref", name: param.clone() })
+    }
     let offset = m.nodes.len()
+    for id in child.selectors.keys_view() {
+        if child.selectors.lookup(id) is .Some(names) {
+            for entry in move names {
+                entry.target += offset
+                note_selection(mut m, id + offset, move entry)
+            }
+        }
+    }
+    for key in child.locals.keys_view() {
+        if child.locals.get_view(key) is .Some(local) {
+            let entry = local.to_owned()
+            entry.body += offset
+            m.locals.insert(key + offset, move entry)
+        }
+    }
+    let boundary = offset + 1
+    let hidden = m.shadows
+    let shadows: Map<str, u64> = Map.new()
+    m.shadows += child.shadows
+    let scoped = for n in child.nodes {
+        if n.op == "ENABLED" || n.op == "fair" { break true }
+    } else { false }
+    if scoped {
+        for name in child.vars {
+            if replacements.contains(name) {
+                m.shadows += 1
+                shadows.insert(name.clone(), m.shadows)
+            }
+        }
+    }
     for t in child.tokens { m.tokens.push(t.clone()) }
+    for name in child.parsed { if !m.parsed.contains(name) { m.parsed.push(name.clone()) } }
     for module_id in child.loaded { if !m.loaded.contains(module_id) { m.loaded.push(module_id.clone()) } }
+    let scope = if prefix.is_empty() { "" } else { "$prefix!" }
+    for call_site in child.instance_calls {
+        m.instance_calls.push(InstanceCall {
+            site: offset + call_site.site, owner: call_site.owner.clone()
+            declaration: call_site.declaration.clone(), scope: "$scope${call_site.scope}"
+        })
+    }
     for original in child.nodes {
         if original.op == "ref" && replacements.lookup(original.name) is .Some(id) {
-            if !original.args.is_empty() { fail Problem { message: "Expected a value parameter" } }
-            let replacement = m.nodes[id].clone()
-            m.nodes.push(move replacement)
+            if !original.args.is_empty() {
+                let actual = m.nodes[id]
+                let args: Vec<u64> = []
+                if actual.op == "lambda" { args.push(id) }
+                for arg in original.args { args.push(arg + offset) }
+                if actual.op == "lambda" { m.nodes.push(Node { op: "invoke", args }) }
+                else if actual.op == "ref" { m.nodes.push(Node { op: "ref", name: actual.name.clone(), args }) }
+                else { fail Problem { message: "Expected an operator parameter" } }
+                continue
+            }
+            if shadows.lookup(original.name) is .Some(shadow) {
+                m.nodes.push(Node { op: "substitution", boundary, shadow, observation: id + 1, args: [id] })
+            } else {
+                let replacement = m.nodes[id].clone()
+                replacement.imported = true
+                if child.vars.contains(original.name) { replacement.observation = id + 1 }
+                m.nodes.push(move replacement)
+            }
             continue
         }
         let node = original.clone()
-        if !prefix.is_empty() && node.op == "ref" && child.defs.contains(node.name) { node.name = "$prefix!${original.name}" }
         for arg in mut node.args { arg += offset }
+        if node.boundary != 0 { node.boundary += offset }
+        else if node.op == "ENABLED" || node.op == "fair" { node.boundary = boundary }
+        if node.shadow != 0 { node.shadow += hidden }
+        if node.observation != 0 { node.observation += offset }
+        if node.op == "ref" && child.defs.contains(node.name) { node.imported = true }
+        if !prefix.is_empty() && node.op == "ref" && child.defs.get_view(node.name) is .Some(d) {
+            if !node.name.contains("!") {
+                m.instance_calls.push(InstanceCall {
+                    site: m.nodes.len(), owner: d.owner.clone()
+                    declaration: node.name.clone(), scope: scope.clone()
+                })
+            }
+            node.name = "$scope${original.name}"
+            if !formal.is_empty() {
+                let args = formal.clone()
+                for arg in node.args { args.push(arg) }
+                node.args = move args
+            }
+        }
         m.nodes.push(move node)
     }
     for name in child.defs.keys_view() {
         let .Some(d) = child.defs.get_view(name) else { fail Problem { message: "Missing operator $name" } }
         let key = if prefix.is_empty() { name.clone() } else { "$prefix!$name" }
-        if m.defs.contains(key) { fail Problem { message: "Duplicate operator $key" } }
+        if m.defs.get_view(key) is .Some(prior) {
+            if (prior.owner == d.owner || prefix.is_empty()) && replacements.is_empty() && !prior.owner.is_empty() { continue }
+            fail Problem { message: "Duplicate operator $key" }
+        }
+        let all = params.clone()
+        let signature = Vec.filled(params.len(), 0u64)
+        for arg in d.params { all.push(arg.clone()) }
+        for arity in d.signature { signature.push(arity) }
+        if child.declarations.lookup(name) is .Some(at) { m.declarations.insert(key.clone(), at) }
         m.defs.insert(move key, Definition {
-            body: d.body + offset, params: d.params.clone(), location: d.location.clone()
-            owner: d.owner.clone(), instance: d.instance || replacements.len() > 0
+            body: d.body + offset, signature, params: all, checked: d.checked, location: if !child.constants.is_empty() || !child.vars.is_empty() { heading.clone() } else { d.location.clone() }, heading: heading.clone()
+            owner: d.owner.clone(), instance: d.instance || replacements.len() > 0 || !child.constants.is_empty() || !child.vars.is_empty()
         })
     }
-    for id in child.assumptions { m.assumptions.push(id + offset) }
+    // INSTANCE exports definitions. Only EXTENDS inherits runtime
+    // assumptions. Level checks still run in the original module.
+    check_assumptions(child)?
 }
 
 priv fn module_source(source: str) -> Model needs { Sources } fails { Problem } {
     let m = load_module(source, "", Model {})?
+    m.siblings.clear()
     // SANY's symbol table starts with 11 buckets and grows at 75%.
     let symbols = m.symbols + m.vars.len() + m.constants.len() + m.defs.len()
     let capacity: u64 = 11
-    while symbols > capacity * 3 / 4 { capacity = 2 * capacity + 1 }
-    m.vars.sort_by { a, b => variable_bucket(a, capacity).cmp(variable_bucket(b, capacity)) }
+    let order: Vec<str> = []
+    // Rehashing walks the old chains backwards. This matters for names
+    // which share a bucket in the final table.
+    for i in 0..(m.vars.len() + 1) {
+        let count = if i < m.var_positions.len() { m.var_positions[i] + 1 } else { symbols }
+        while count > capacity * 3 / 4 {
+            capacity = 2 * capacity + 1
+            order.reverse()
+            order.sort_by { a, b => variable_bucket(a, capacity).cmp(variable_bucket(b, capacity)) }
+        }
+        if i < m.vars.len() {
+            order.push(m.vars[i].clone())
+            order.sort_by { a, b => variable_bucket(a, capacity).cmp(variable_bucket(b, capacity)) }
+        }
+    }
+    if !m.pending_numeral.is_empty() { fail module_error(m.pending_numeral) }
+    m.vars = move order
     m
+}
+
+pub fn analyze(source: str) needs { Sources } fails { Problem } {
+    let m = module_source(source)?
+    validate(m)?
+    check_assumptions(m)?
 }
 
 priv fn section(s: str) -> bool {
     match s {
-        "VIEW" | "SYMMETRY" | "INIT" | "NEXT" | "SPECIFICATION" | "CHECK_DEADLOCK" | "INVARIANT" | "INVARIANTS" |
+        "ALIAS" | "VIEW" | "SYMMETRY" | "INIT" | "NEXT" | "SPECIFICATION" | "CHECK_DEADLOCK" | "INVARIANT" | "INVARIANTS" |
         "CONSTANT" | "CONSTANTS" | "CONSTRAINT" | "CONSTRAINTS" | "ACTION_CONSTRAINT" |
-        "ACTION_CONSTRAINTS" | "PROPERTY" | "PROPERTIES" => true
+        "_POSSIBLE" | "POSTCONDITION" | "POSTCONDITIONS" | "ACTION_CONSTRAINTS" | "PROPERTY" | "PROPERTIES" => true
         _ => false
+    }
+}
+
+// TLC processes the definitions before the assumptions, including
+// definitions which the chosen configuration never calls.
+priv fn check_numerals(mut p: Parser, start: u64, defer_check: bool) fails { Problem } {
+    for i in start..p.at {
+        let token = p.tokens[i]
+        if token.text.is_empty() || !digit(token.text.byte(0)) { continue }
+        let decimal = for c in token.text.chars() {
+            if c < '0' || c > '9' { break false }
+        } else { true }
+        if !decimal { continue }
+        if i + 2 < p.at && p.tokens[i + 1].text == "." && digit(p.tokens[i + 2].text.byte(0)) {
+            fail config_error("TLC can't handle real numbers.\n${token.text}.${p.tokens[i + 2].text}")
+        }
+        if (std.num.parse_u64(token.text) ?? 4294967296) <= 2147483647 { continue }
+        let text = if token.original.is_empty() { token.text } else { token.original }
+        let message = "TLC can't handle a number this big.\n$text"
+        if !defer_check { fail module_error(message) }
+        if p.model.pending_numeral.is_empty() { p.model.pending_numeral = move message }
+        return
     }
 }
 
@@ -278,41 +647,43 @@ priv fn constant(mut p: Parser) -> u64 fails { Problem } {
     add(mut p, Node { op: kind, name: value })
 }
 
-// An override of an extended definition also reaches each instance of
-// the same definition. Use the replacement in that instance's scope.
+// Redirect resolved internal uses only. Changing the export itself also
+// changes a caller's direct I!Op, which must keep the original definition.
 priv fn override_instances(mut m: Model, name: str, target: str, replacement: Definition) fails { Problem } {
     let .Some(original) = m.defs.get_view(name) else { return }
     let owner = original.owner.clone()
     if owner.is_empty() { return }
-    let targets: Vec<str> = []
-    for key in m.defs.keys_view() {
-        if key.ends_with("!$name") && m.defs.get_view(key) is .Some(d) && d.owner == owner {
-            targets.push(key.clone())
-        }
-    }
-    for key in targets {
-        let prefix = key[0..key.len() - name.len()].clone()
-        let value = if replacement.owner == owner {
-            let .Some(local) = m.defs.get_view("$prefix$target") else { fail config_error("Missing instance of $target") }
-            local.to_owned()
-        } else { replacement.clone() }
-        m.defs.insert(key.clone(), move value)
+    for site in m.instance_calls {
+        if site.owner != owner || site.declaration != name { continue }
+        let scope = site.scope.clone()
+        let callee = if replacement.owner == owner { "$scope$target" } else { target.clone() }
+        if !m.defs.contains(callee) { fail config_error("Missing instance of $target") }
+        m.nodes[site.site].name = callee
     }
 }
 
 priv fn configure(mut p: Parser) -> Config fails { Problem } {
     let cfg = Config {}
+    let seen: Set<str> = Set.new()
     while !peek(p).is_empty() {
+        let line = p.tokens[p.at].line
         let key = take(mut p)?
+        let context = "TLC found an error in the configuration file at line $line\n"
+        if (key == "INIT" || key == "NEXT" || key == "SPECIFICATION" || key == "VIEW" || key == "ALIAS" || key == "CHECK_DEADLOCK" || key == "SYMMETRY") && !seen.insert(key.clone()) {
+            fail config_error("${context}The keyword $key appeared twice.")
+        }
         match key {
+            "ALIAS" => cfg.alias = ident(mut p)?
             "VIEW" => cfg.view_name = ident(mut p)?
             "SYMMETRY" => cfg.symmetry = ident(mut p)?
             "INIT" => cfg.init = ident(mut p)?
             "NEXT" => cfg.next = ident(mut p)?
             "SPECIFICATION" => cfg.spec = ident(mut p)?
             "CHECK_DEADLOCK" => {
-                let option = take(mut p)?
-                if option != "TRUE" && option != "FALSE" { fail config_error("Invalid CHECK_DEADLOCK value") }
+                let at = p.tokens[p.at].line
+                let option = peek(p)
+                if option != "TRUE" && option != "FALSE" { fail config_error("TLC found an error in the configuration file at line $at\nIt was expecting TRUE or FALSE, but did not find it.") }
+                let _ = take(mut p)?
                 cfg.deadlock = option == "TRUE"
             }
             _ => {
@@ -323,11 +694,37 @@ priv fn configure(mut p: Parser) -> Config fails { Problem } {
                         "INVARIANT" | "INVARIANTS" => cfg.invariants.push(move name)
                         "CONSTRAINT" | "CONSTRAINTS" => cfg.constraints.push(move name)
                         "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => cfg.action_constraints.push(move name)
+                        "_POSSIBLE" => cfg.possible.push(move name)
+                        "POSTCONDITION" | "POSTCONDITIONS" => cfg.post.push(move name)
                         "PROPERTY" | "PROPERTIES" => cfg.properties.push(move name)
                         _ => {
                             if eat(mut p, "<-") {
+                                let owner = ""
+                                if eat(mut p, "[") {
+                                    owner = ident(mut p)?
+                                    if !eat(mut p, "]") { fail config_error("TLC found an error in the configuration file at line ${p.tokens[p.at].line}\nIt was expecting ], but did not find it.") }
+                                    if !p.model.loaded.contains(owner) && vocabulary("$owner.tokens").is_empty() {
+                                        fail config_error("Unknown module $owner")
+                                    }
+                                    let direct = if p.model.defs.get_view(name) is .Some(d) { d.owner == owner } else { false }
+                                    let instance = p.model.instance_calls.any { site => site.owner == owner && site.declaration == name }
+                                    if !direct && !instance && vocabulary("$owner.tokens").is_empty() {
+                                        fail config_error("Unknown operator $name in module $owner")
+                                    }
+                                }
                                 let target = ident(mut p)?
                                 let .Some(d) = p.model.defs.get_view(target) else { fail config_error("Unknown substitution $target") }
+                                if !owner.is_empty() {
+                                    let direct = if p.model.defs.get_view(name) is .Some(old) { old.owner == owner } else { false }
+                                    let updated = false
+                                    for site in p.model.instance_calls {
+                                        if site.owner != owner || site.declaration != name { continue }
+                                        if d.params.len() != p.model.nodes[site.site].args.len() { fail config_error("Invalid substitution for $name") }
+                                        p.model.nodes[site.site].name = target.clone()
+                                        updated = true
+                                    }
+                                    if updated && !direct { continue }
+                                }
                                 let arity = if p.model.defs.get_view(name) is .Some(old) { old.params.len() }
                                     else if name == "Seq" { 1u64 } else if name == "Nat" { 0u64 }
                                     else {
@@ -336,11 +733,32 @@ priv fn configure(mut p: Parser) -> Config fails { Problem } {
                                     }
                                 if arity != d.params.len() { fail config_error("Invalid substitution for $name") }
                                 let replacement = d.to_owned()
+                                replacement.overridden = true
+                                replacement.resolved = target.clone()
                                 override_instances(mut p.model, name, target, replacement)?
                                 p.model.defs.insert(move name, move replacement)
                                 continue
                             }
-                            if !p.model.constants.contains(name) || p.model.defs.contains(name) || (p.model.arities.lookup(name) ?? 0) != 0 {
+                            if peek(p) == "=" && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == "[" {
+                                p.at += 2
+                                let owner = ident(mut p)?
+                                if !eat(mut p, "]") { fail config_error("TLC found an error in the configuration file at line ${p.tokens[p.at].line}\nIt was expecting ], but did not find it.") }
+                                let value = constant(mut p)?
+                                let exports: Vec<str> = []
+                                for key in p.model.defs.keys_view() {
+                                    if key != name && !key.ends_with("!$name") { continue }
+                                    if p.model.defs.get_view(key) is .Some(old) && old.owner == owner { exports.push(key.clone()) }
+                                }
+                                if exports.is_empty() { fail config_error("Unknown operator $name in module $owner") }
+                                for key in move exports { p.model.defs.insert(move key, Definition { owner: owner.clone(), body: value, overridden: true }) }
+                                continue
+                            }
+                            if !p.model.constants.contains(name) && !p.model.defs.contains(name) && !p.model.vars.contains(name) {
+                                expect_token(mut p, "=")?
+                                let _ = constant(mut p)?
+                                continue
+                            }
+                            if (p.model.arities.lookup(name) ?? 0) != 0 {
                                 fail config_error("Unexpected constant $name")
                             }
                             expect_token(mut p, "=")?
@@ -364,51 +782,165 @@ priv fn definition(m: Model, name: str) -> u64 fails { Problem } {
     d.body
 }
 
-priv fn split_spec(m: Model, id: u64, mut cfg: Config, mut pool: Pool, frame: Frame, depth: u64) fails { Problem } {
+priv fn split_spec(m: Model, id: u64, mut cfg: Config, mut pool: Pool, frame: Frame, depth: u64) needs { Host } fails { Problem } {
     if depth > 100 { fail config_error("Recursive specification") }
     let n = m.nodes[id]
     if n.op == "/\\" {
         for arg in n.args { split_spec(m, arg, mut cfg, mut pool, frame, depth + 1)? }
     } else if n.op == "[]" && m.nodes[n.args[0]].op == "box" && cfg.next.is_empty() {
-        let action = m.nodes[m.nodes[n.args[0]].args[0]]
-        if action.op != "ref" || !action.args.is_empty() { fail config_error("Expected a named action") }
-        cfg.next = action.name.clone()
+        let body = m.nodes[n.args[0]].args[0]
+        let action = m.nodes[body]
+        if action.op == "ref" && action.args.is_empty() { cfg.next = action.name.clone() }
+        else if frame.locals.is_empty() {
+            cfg.next = "#next"
+            cfg.inline_next = .Some(body)
+        } else { fail config_error("Unsupported quantified next action") }
     } else if n.op == "fair" {
         if cfg.fair.len() >= 63 { fail config_error("Too many fairness clauses") }
-        cfg.fair.push(Fairness { action: n.args[1], vars: n.args[0], scope: frame.clone(), strong: n.name.starts_with("SF_") })
+        let slots: Vec<u64> = []
+        if !frame.locals.is_empty() || !variable_tuple(m, n.args[0], mut slots, 0) { slots.clear() }
+        cfg.fair.push(Fairness { slots, boundary: n.boundary, action: n.args[1], vars: n.args[0], scope: frame.clone(), strong: n.name.starts_with("SF_") })
     } else if n.op == "\\A" && !depends_on_state(m, n.args[0]) {
         let empty = Vec.filled<u64>(m.vars.len(), 0)
         let domain = eval(m, mut pool, n.args[0], empty, empty, frame)?
         let xs = elements(mut pool, domain)?
-        for v in xs { split_spec(m, n.args[1], mut cfg, mut pool, bind_pattern(pool, frame, n, v)?, depth + 1)? }
+        for v in xs { split_spec(m, n.args[1], mut cfg, mut pool, bind_pattern(m, pool, frame, n, v)?, depth + 1)? }
     } else if n.op == "ref" && n.args.is_empty() && mentions(m, id, true) {
         split_spec(m, definition(m, n.name)?, mut cfg, mut pool, frame, depth + 1)?
-    } else if n.op == "ref" && n.args.is_empty() && cfg.init.is_empty() && frame.locals.is_empty() {
-        cfg.init = n.name.clone()
+    } else if frame.locals.is_empty() && level_number(expression_level(m, id)?) <= 1 {
+        cfg.initial_parts.push(id)
+    } else if mentions(m, id, true) {
+        cfg.temporal_assumptions.push(Eventual { name: cfg.spec.clone(), scope: frame.clone(), pred: id })
     } else { fail config_error("Unsupported specification conjunct") }
 }
 
-priv fn prepare(source: str, config: str, mut pool: Pool) -> (Model, Config) needs { Sources } fails { Problem } {
+priv fn named_predicate(m: Model, name: str, role: str) -> u64 fails { Problem } {
+    if m.defs.get_view(name) is .Some(d) && !d.params.is_empty() {
+        fail config_error("TLC requires $role not to take any argument, but one was given: $name")
+    }
+    definition(m, name)?
+}
+
+// Intern lexical names once after instantiation. Zero marks a skip
+// over a hidden scope. A reference with no possible binder can bypass
+// the activation entirely. Source names stay on the nodes for errors.
+priv fn add_binding(mut names: Map<str, u64>, name: str) {
+    if !name.is_empty() && !names.contains(name) { names.insert(name.clone(), names.len() + 1) }
+}
+
+priv fn resolve_bindings(mut m: Model) {
+    let names: Map<str, u64> = Map.new()
+    add_binding(mut names, "@")
+    let entries = m.defs.values_view_mut()
+    for d in mut entries {
+        for i in 0..d.params.len() {
+            let param = d.params[i]
+            add_binding(mut names, param)
+            d.bindings.push(names.lookup(param) ?? 0)
+        }
+    }
+    for n in m.nodes {
+        if n.op == "\\A" || n.op == "\\E" || n.op == "CHOOSE" || n.op == "filter" || n.op == "image" || n.op == "function" {
+            add_binding(mut names, n.name)
+        }
+        add_binding(mut names, n.recursive)
+        for name in n.unpack { add_binding(mut names, name) }
+    }
+    for n in mut m.nodes {
+        n.binding = names.lookup(n.name) ?? 0
+        if n.op == "ref" { n.declaration = (try m.defs.index_of(n.name)).ok() }
+    }
+    m.bindings = move names
+}
+
+// The configuration and instances have been resolved. Later synthetic
+// definitions are only appended, so existing declaration indices stay valid.
+priv fn resolved(entries: [Definition], n: Node) -> Option<view Definition> from { entries } {
+    let .Some(i) = n.declaration else { return .None }
+    .Some(entries[i])
+}
+
+priv fn binding_id(m: Model, name: str) -> u64 fails { Problem } {
+    m.bindings.lookup(name) ?? fail evaluation("Missing binding for $name")
+}
+
+priv fn prepare(source: str, config: str, mut pool: Pool) -> (Model, Config) needs { Sources, Host } fails { Problem } {
     let p = Parser { tokens: lex(config)?, model: module_source(source)? }
+    for token in p.tokens {
+        if !token.text.is_empty() && digit(token.text.byte(0)) && (std.num.parse_u64(token.text) ?? 0) > 2147483647 {
+            fail module_error(unexpected("NumberFormatException", "For input string: \"${token.text}\""))
+        }
+    }
     let first_config_node = p.model.nodes.len()
     let cfg = configure(mut p) catch { Problem { message, .. } => fail config_error(message) }
+    for node in p.model.nodes {
+        if node.op == "ref" && node.name == "Trace" && !p.model.defs.contains(node.name) { pool.runtime.tracing = true }
+    }
     validate(p.model)?
+    if !cfg.alias.is_empty() { let _ = named_predicate(p.model, cfg.alias, "alias")? }
+    for name in cfg.post { let _ = named_predicate(p.model, name, "postcondition")? }
+    check_assumptions(p.model)?
+    pool.runtime.deadlock = pool.runtime.deadlock && cfg.deadlock
+    pool.runtime.install = Sources.install()
     order_strings(p.model, mut pool, first_config_node)?
+    prepare_counts(mut p, mut cfg, mut pool)?
+    resolve_bindings(mut p.model)
     if !cfg.spec.is_empty() {
         if !cfg.init.is_empty() || !cfg.next.is_empty() { fail config_error("SPECIFICATION conflicts with INIT or NEXT") }
         let id = definition(p.model, cfg.spec)?
         split_spec(p.model, id, mut cfg, mut pool, Frame {}, 0)?
+        if cfg.inline_next is .Some(body) {
+            p.model.defs.insert(cfg.next.clone(), Definition { body, location: p.model.nodes[body].location.clone() })
+        }
+        if !cfg.initial_parts.is_empty() {
+            let first = p.model.nodes[cfg.initial_parts[0]]
+            if cfg.initial_parts.len() == 1 && first.op == "ref" && first.args.is_empty() {
+                cfg.init = first.name.clone()
+            } else {
+                let body = add(mut p, Node { op: "/\\", args: cfg.initial_parts.clone() })
+                cfg.init = "#init"
+                p.model.defs.insert(cfg.init.clone(), Definition { body })
+            }
+        }
     }
-    let _ = definition(p.model, cfg.init)?
-    let _ = definition(p.model, cfg.next)?
-    for name in cfg.invariants { let _ = definition(p.model, name)? }
-    for name in cfg.constraints { let _ = definition(p.model, name)? }
-    for name in cfg.action_constraints { let _ = definition(p.model, name)? }
+    if !cfg.init.is_empty() { let _ = definition(p.model, cfg.init)? }
+    if !cfg.next.is_empty() { let _ = definition(p.model, cfg.next)? }
+    let invariants: Vec<str> = []
+    for name in cfg.invariants {
+        let pred = named_predicate(p.model, name, "invariant")?
+        let level = expression_level(p.model, pred)?
+        if level == .Action || level == .Temporal {
+            fail config_error("The invariant $name is not a state predicate (it has primed variables or temporal operators).")
+        }
+        let node = p.model.nodes[pred]
+        let literal_value = node.op == "literal" && node.name != "TRUE" && node.name != "FALSE"
+        let replaced = if p.model.defs.get_view(name) is .Some(d) { d.overridden || d.instance } else { false }
+        if level == .Constant && !replaced && !literal_value && !depends_on_state(p.model, pred) {
+            let empty = Vec.filled<u64>(p.model.vars.len(), 0)
+            let value = eval(p.model, mut pool, pred, empty, empty, Frame {}) ?? 0
+            if value == 2 { continue }
+            if value != 0 && !unsorted(pool, value) { fail config_error("The invariant of $name is equal to ${render(pool, value)}") }
+        }
+        invariants.push(name.clone())
+    }
+    cfg.invariants = move invariants
+    if cfg.init.is_empty() && !p.model.vars.is_empty() { fail config_error("The configuration file did not specify the initial state predicate.") }
     let properties = cfg.properties.clone()
-    for name in properties { property(p.model, mut cfg, mut pool, Frame {}, name, name, definition(p.model, name)?, 0)? }
-    if !cfg.view_name.is_empty() && !cfg.symmetry.is_empty() { fail config_error("VIEW with symmetry is not implemented") }
-    if !cfg.temporal.is_empty() && !cfg.symmetry.is_empty() {
-        fail config_error("Temporal checking of a reduced graph is not implemented")
+    for name in properties {
+        if !p.model.defs.contains(name) { fail config_error("The property $name specified in the configuration file\nis not defined in the specification.") }
+        property(p.model, mut cfg, mut pool, Frame {}, name, name, definition(p.model, name)?, 0)?
+    }
+    if cfg.next.is_empty() && (!cfg.invariants.is_empty() || !cfg.always.is_empty() || !cfg.steps.is_empty() || !cfg.temporal.is_empty()) {
+        fail config_error("The configuration file did not specify the next state predicate.")
+    }
+    for name in cfg.constraints { let _ = named_predicate(p.model, name, "constraint")? }
+    for name in cfg.action_constraints { let _ = named_predicate(p.model, name, "action constraint")? }
+    if !cfg.view_name.is_empty() && !p.model.vars.contains(cfg.view_name) {
+        let _ = named_predicate(p.model, cfg.view_name, "view function")?
+    }
+    if p.model.tokens.contains("\"spec\"") {
+        let value = spec_info(p.model, cfg, mut pool)?
+        pool.runtime.spec = value
     }
     (p.model, cfg)
 }

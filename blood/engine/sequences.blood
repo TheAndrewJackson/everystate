@@ -1,0 +1,182 @@
+namespace engine
+
+priv fn seq_error(pool: Pool, name: str, id: u64, position: str, want: str) -> Problem {
+    evaluation("The ${position}argument of $name should be a $want, but instead it is:\n${render(pool, id)}")
+}
+
+priv fn seq_bound(pool: Pool, name: str, id: u64, position: str) -> i64 fails { Problem } {
+    if value_at(pool, id).kind != .Int || int_value(id) < 0 { fail seq_error(pool, name, id, position, "natural") }
+    int_value(id)
+}
+
+priv fn sequence_search(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let seq = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+    if value_at(pool, seq).kind != .Tuple { fail seq_error(pool, n.name, seq, "first ", "sequence") }
+    let size = item_count(value_at(pool, seq)).to_i64()
+    let start = 1i64
+    let end = size
+    if n.args.len() == 4 {
+        let lo = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+        let hi = eval(m, mut pool, n.args[2], cur, nxt, frame)?
+        start = seq_bound(pool, n.name, lo, "second ")?
+        end = seq_bound(pool, n.name, hi, "third ")?
+    }
+    if start > end { return if n.name == "RemoveFirstMatch" { seq } else { integer(0)? } }
+    if start < 1 || end > size {
+        let first = start < 1 || start > size
+        let which = if first { "second" } else { "third" }
+        let bad = if first { start } else { end }
+        fail evaluation("The $which argument of ${n.name} must be in the domain of its first argument:\n${render(pool, seq)}\n, but instead it is\n$bad")
+    }
+    let op = operator(m, frame, n.args[n.args.len() - 1], frame.locals.len())?
+    for offset in 0..(end - start + 1).to_u64() {
+        let index = if n.name.starts_with("SelectLast") { end - offset.to_i64() } else { start + offset.to_i64() }
+        let value = item_at(value_at(pool, seq), index.to_u64() - 1)
+        let nested = invoke(m, frame, op, [value], true)?
+        if truth(eval(m, mut pool, op.body, cur, nxt, nested)?)? {
+            let key = integer(index)?
+            if n.name == "RemoveFirstMatch" { return builtin(mut pool, "RemoveAt", [seq, key])? }
+            return key
+        }
+    }
+    if n.name == "RemoveFirstMatch" { return seq }
+    integer(0)?
+}
+
+// Strings and tuples use the same search and splice rules. A code point
+// is an indexable element here. Intern only the strings that escape.
+priv fn sequence_units(pool: Pool, id: u64, text: bool) -> Vec<u64> fails { Problem } {
+    if text && value_at(pool, id).kind == .Text {
+        let units: Vec<u64> = []
+        for cp in raw_text(pool, id).chars() { units.push(cp.to_u64()) }
+        return units
+    }
+    if !text && value_at(pool, id).kind == .Tuple { return contents(value_at(pool, id)) }
+    if value_at(pool, id).kind == .Text { fail seq_error(pool, "\\o", id, "second ", "sequence") }
+    fail seq_error(pool, "Len", id, "first ", "sequence")
+}
+
+priv fn units_value(mut pool: Pool, move units: Vec<u64>, text: bool) -> u64 {
+    if !text { return tuple(mut pool, move units) }
+    let s = ""
+    for cp in units { std.text.push_scalar(mut s, cp.to_u32()) }
+    string_id(mut pool, s)
+}
+
+priv fn subsequences(mut pool: Pool, name: str, id: u64) -> u64 fails { Problem } {
+    let text = name == "SubSeqs" && value_at(pool, id).kind == .Text
+    if name != "SubSeqs" { sequence_arg(pool, name, id)? }
+    let units = sequence_units(pool, id, text)?
+    let results: Vec<u64> = []
+    let size = units.len()
+    if name == "AllSubSeqs" {
+        if size > 20 { fail evaluation("Attempted to enumerate AllSubSeqs of a sequence with $size elements; this is too large.") }
+        for mask in 0..(1u64 << size) {
+            let selected: Vec<u64> = []
+            for i in 0..size { if (mask & (1u64 << i)) != 0 { selected.push(units[i]) } }
+            results.push(tuple(mut pool, move selected))
+        }
+    } else {
+        for i in 0..(size + 1) {
+            let first = if name == "Suffixes" { size } else { i }
+            let last = if name == "Prefixes" && i > 0 { i } else { size }
+            for j in first..(last + 1) { results.push(units_value(mut pool, units.slice(i, j), text)) }
+        }
+    }
+    set_value(mut pool, move results)?
+}
+
+priv fn matches_at(units: Vec<u64>, needle: Vec<u64>, index: u64) -> bool {
+    if index > units.len() || needle.len() > units.len() - index { return false }
+    for i in 0..needle.len() { if units[i + index] != needle[i] { return false } }
+    true
+}
+
+priv fn replace_sequence(mut pool: Pool, name: str, args: Vec<u64>) -> u64 fails { Problem } {
+    let input = args[args.len() - 1]
+    let text = value_at(pool, input).kind == .Text
+    let units = sequence_units(pool, input, text)?
+    let needle = sequence_units(pool, args[args.len() - 2], text)?
+    if name == "IndexFirstSubSeq" {
+        for i in 0..(units.len() + 1) {
+            if matches_at(units, needle, i) { return integer(i.to_i64() + 1)? }
+        }
+        fail no_choice("line 487, col 15 to line 489, col 70 of module SequencesExt")
+    }
+    let repl = sequence_units(pool, args[args.len() - 3], text)?
+    if name == "ReplaceSubSeqAt" {
+        let index = number(args[0])?
+        let one = integer(1)?
+        let left = integer(index - 1)?
+        let right = integer(index + needle.len().to_i64())?
+        let end = integer(units.len().to_i64())?
+        let prefix = builtin(mut pool, "SubSeq", [input, one, left])?
+        let suffix = builtin(mut pool, "SubSeq", [input, right, end])?
+        let first = binary(mut pool, "\\o", prefix, args[1])?
+        return binary(mut pool, "\\o", first, suffix)?
+    }
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let first = true
+    while at < units.len() || (units.is_empty() && first) {
+        if (first || name == "ReplaceAllSubSeqs") && matches_at(units, needle, at) {
+            out.append_copy(repl)
+            first = false
+            at += needle.len()
+            if !needle.is_empty() { continue }
+        }
+        if at == units.len() { break }
+        out.push(units[at])
+        at += 1
+    }
+    units_value(mut pool, move out, text)
+}
+
+priv fn sequence_extension(mut pool: Pool, name: str, args: Vec<u64>) -> u64 fails { Problem } {
+    let id = args[0]
+    match name {
+        "SubSeqs" | "AllSubSeqs" | "Prefixes" | "Suffixes" => return subsequences(mut pool, name, id)?
+        "SetToSeq" | "SetToSeqs" => {
+            let items = elements(mut pool, id)?
+            if name == "SetToSeq" { return tuple(mut pool, move items) }
+            if items.len() > 9 { fail evaluation("Too many permutations to materialize") }
+            let images: Vec<Vec<u64>> = []
+            permutations(mut images, mut items, 0)
+            let values: Vec<u64> = []
+            for image in move images { values.push(tuple(mut pool, move image)) }
+            return set_value(mut pool, move values)?
+        }
+        "Cons" | "Snoc" => {
+            sequence_arg(pool, name, args[1])?
+            let items: Vec<u64> = []
+            if name == "Cons" { items.push(id) }
+            items.append_copy(contents(value_at(pool, args[1])))
+            if name == "Snoc" { items.push(id) }
+            return tuple(mut pool, move items)
+        }
+        "IndexFirstSubSeq" | "ReplaceFirstSubSeq" | "ReplaceAllSubSeqs" | "ReplaceSubSeqAt" => return replace_sequence(mut pool, name, args)?
+        _ => {}
+    }
+    if name == "ToSet" && value_at(pool, id).kind == .Function {
+        let values = contents(value_at(pool, id))
+        return set_value(mut pool, move values)?
+    }
+    if name == "RemoveFirst" && value_at(pool, id).kind != .Tuple { fail seq_error(pool, name, id, "first ", "sequence") }
+    sequence_arg(pool, name, id)?
+    let items = contents(value_at(pool, id))
+    if name == "ToSet" { return set_value(mut pool, move items)? }
+    if name == "IsSuffix" || name == "IsStrictSuffix" {
+        sequence_arg(pool, name, args[1])?
+        let seq = contents(value_at(pool, args[1]))
+        if seq.len() < items.len() || (name == "IsStrictSuffix" && seq.len() == items.len()) { return 1 }
+        return boolean(matches_at(seq, items, seq.len() - items.len()))
+    }
+    for i in 0..items.len() {
+        if binary(mut pool, "=", items[i], args[1])? == 2 {
+            if name == "Contains" { return 2 }
+            let key = integer(i.to_i64() + 1)?
+            return builtin(mut pool, "RemoveAt", [id, key])?
+        }
+    }
+    if name == "Contains" { 1 } else { id }
+}

@@ -1,0 +1,301 @@
+namespace engine
+
+// Iterate a finite domain in TLC order. A suspended branch keeps indices
+// into its base set, independent of how many subsets remain.
+@derive(Copy)
+priv struct DomainBlock {
+    width: u64
+    set: u64
+    end: u64
+}
+
+priv enum Positions {
+    Direct
+    Span
+    Family { parts: Vec<DomainBlock> }
+    Subsets { indices: Vec<u64>, largest: u64 }
+}
+
+priv struct Walk {
+    positions: Positions = .Direct
+    set: u64
+    at: u64 = 0
+    end: u64 = 0
+    done: bool = false
+}
+
+priv fn combinations(n: u64, k: u64) -> u64 {
+    if k > n { return 0 }
+    let count: u64 = 1
+    let r = if k < n - k { k } else { n - k }
+    for i in 0..r {
+        // Divide the previous coefficient before multiplication to
+        // avoid overflowing when the next coefficient still fits.
+        let q = count / (i + 1)
+        let rest = count % (i + 1) * (n - i) / (i + 1)
+        if q > (9223372036854775807u64 - rest) / (n - i) { return 9223372036854775807 }
+        count = q * (n - i) + rest
+    }
+    count
+}
+
+// Each factor is sorted and unique. All elements have the same keys
+// and arity, so advancing the last factor first gives strict order.
+// Intern the normalized factors. Suspended choices need only an ID
+// and a rank, independent of the size of the product.
+priv fn product_walk(mut pool: Pool, id: u64) -> Walk fails { Problem } {
+    let kind = value_at(pool, id).kind
+    let space = value_at(pool, id).to_owned()
+    // A product with even one empty factor is empty. Inspect all cheap
+    // emptiness checks before asking any other factor for its elements.
+    if kind == .RecordSpace || kind == .Product {
+        for factor in space.items {
+            if value_at(pool, factor).kind == .Set && value_at(pool, factor).items.is_empty() {
+                return Walk { set: factor, done: true }
+            }
+        }
+    }
+    let width = item_count(space)
+    if kind == .Space {
+        let keys = enumerable(mut pool, item_at(space, 0)) catch {
+            e => {
+                if e.message == "Expected an enumerable set" {
+                    fail evaluation("Attempted to enumerate a set of the form [D -> R],but the domain D:\n${render(pool, item_at(space, 0))}\ncannot be enumerated.")
+                }
+                fail e
+            }
+        }
+        space.items[0] = keys
+        width = item_count(value_at(pool, keys))
+    }
+    let size: u64 = 1
+    for i in 0..width {
+        let at = if kind == .Space { 1u64 } else { i }
+        let set = enumerable(mut pool, space.items[at]) catch {
+            e => {
+                if kind == .Space && e.message.starts_with("Overflow when computing the number of elements") {
+                    fail evaluation("Attempted to construct a set with too many elements (>1000000).")
+                }
+                fail e
+            }
+        }
+        let count = item_count(value_at(pool, set))
+        if count == 0 { return Walk { set, done: true } }
+        // Match the Rust bound for finite products. A consumer that
+        // actually builds a set still has the one-million-element limit.
+        if size > 50000000 / count { fail evaluation("Attempted to construct a set with too many elements (>1000000).") }
+        size *= count
+        space.items[at] = set
+        if kind == .Space && count == 1 { break }
+    }
+    Walk { set: intern(mut pool, move space), end: size }
+}
+
+// Functions, records and tuples compare by arity first. A union of
+// spaces with distinct arities is therefore a concatenation of disjoint
+// blocks. Equal arities need the ordinary merge and duplicate removal.
+priv fn ranked_union(mut pool: Pool, id: u64) -> Option<Walk> fails { Problem } {
+    if value_at(pool, id).items.len() != 1 { return .None }
+    let family = value_at(pool, id).items[0]
+    if value_at(pool, family).kind != .Set && !contains_space(pool, family) { return .None }
+    let parts: Vec<DomainBlock> = []
+    let sets = value_at(pool, family).items.clone()
+    for set in sets {
+        let kind = value_at(pool, set).kind
+        if kind == .Set {
+            let xs = value_at(pool, set).items
+            if xs.is_empty() { continue }
+            let width = item_count(value_at(pool, xs[0]))
+            for item in xs {
+                let v = value_at(pool, item)
+                if (v.kind != .Tuple && v.kind != .Function) || item_count(v) != width { return .None }
+            }
+            parts.push(DomainBlock { width, set, end: xs.len() })
+        } else {
+            if kind != .Product && kind != .Space && kind != .RecordSpace { return .None }
+            let part = product_walk(mut pool, set)?
+            if part.done { continue }
+            if part.end > 1000000 { return .None }
+            let v = value_at(pool, part.set)
+            let width = if kind == .Space { item_count(value_at(pool, v.items[0])) } else { item_count(v) }
+            parts.push(DomainBlock { width, set: part.set, end: part.end })
+        }
+    }
+    parts.sort_by { a, b => a.width.cmp(b.width) }
+    let end = 0u64
+    for i in 0..parts.len() {
+        if i > 0 && parts[i - 1].width == parts[i].width { return .None }
+        end += parts[i].end
+        parts[i].end = end
+    }
+    .Some(Walk { set: id, positions: .Family { parts }, end, done: end == 0 })
+}
+
+priv fn walk(mut pool: Pool, id: u64) -> Walk fails { Problem } {
+    let kind = value_at(pool, id).kind
+    if kind == .Product || kind == .RecordSpace || kind == .Space { return product_walk(mut pool, id)? }
+    if pool.optimized && kind == .Union && (try ranked_union(mut pool, id)) is .Ok(.Some(cursor)) { return cursor }
+    if kind == .Interval {
+        let bounds = value_at(pool, id).items
+        let size = int_value(bounds[1]) - int_value(bounds[0]) + 1
+        return Walk { set: id, end: size.to_u64() }
+    }
+    if kind == .Power || kind == .Combinations {
+        let base = item_at(value_at(pool, id), 0)
+        check_base_size(mut pool, base)?
+        let src = enumerable(mut pool, base)?
+        let n = item_count(value_at(pool, src))
+        let indices: Vec<u64> = []
+        let largest = n
+        if kind == .Combinations {
+            let k = number(item_at(value_at(pool, id), 1))?.to_u64()
+            if k > n { return Walk { set: src, done: true } }
+            let size = combinations(n, k)
+            if size == 9223372036854775807 { fail evaluation("k=$k and n=$n") }
+            if size > 2147483647 { fail evaluation("Subset too large.") }
+            for i in 0..k { indices.push(i) }
+            largest = k
+        }
+        return Walk { set: src, positions: .Subsets { indices, largest } }
+    }
+    let set = enumerable(mut pool, id)?
+    let end = item_count(value_at(pool, set))
+    Walk { set, end, done: end == 0 }
+}
+
+priv fn walk_next(mut pool: Pool, mut c: Walk) -> Option<u64> fails { Problem } {
+    if c.done { return .None }
+    if c.end != 0 {
+        let offset = c.at
+        c.at += 1
+        c.done = c.at == c.end
+        if c.positions is .Span { return .Some(integer(int_value(c.set) + offset.to_i64())?) }
+        if c.positions is .Family { parts } {
+            let low = 0u64
+            let high = parts.len()
+            while low < high {
+                let mid = (low + high) / 2
+                if parts[mid].end <= offset { low = mid + 1 } else { high = mid }
+            }
+            let start = if low == 0 { 0u64 } else { parts[low - 1].end }
+            c.set = parts[low].set
+            return .Some(at_rank(mut pool, c.set, offset - start)?)
+        }
+        if value_at(pool, c.set).kind == .Set { return .Some(value_at(pool, c.set).items[offset]) }
+        return .Some(at_rank(mut pool, c.set, offset)?)
+    }
+    let .Subsets { indices, largest } = std.mem.replace(mut c.positions, .Direct) else { return .None }
+    let size = indices.len()
+    let n = item_count(value_at(pool, c.set))
+    let subset: Vec<u64> = []
+    for i in indices { subset.push(item_at(value_at(pool, c.set), i)) }
+    let i = size
+    while i > 0 && indices[i - 1] == n - size + i - 1 { i -= 1 }
+    if i > 0 {
+        indices[i - 1] += 1
+        for j in i..size { indices[j] = indices[j - 1] + 1 }
+    } else if size < largest {
+        indices.clear()
+        for j in 0..(size + 1) { indices.push(j) }
+    } else { c.done = true }
+    c.positions = .Subsets { indices, largest }
+    .Some(intern(mut pool, Value { kind: .Set, items: subset }))
+}
+
+priv fn k_subsets(mut pool: Pool, size: u64, source: u64) -> u64 fails { Problem } {
+    if value_at(pool, size).kind != .Int { fail seq_error(pool, "kSubset", size, "first ", "natural number") }
+    if (try finite_set(mut pool, source)).is_err() { fail seq_error(pool, "kSubset", source, "second ", "set") }
+    let k = number(size)?
+    if k < 0 { return set_value(mut pool, [])? }
+    if k == 0 {
+        let empty = set_value(mut pool, [])?
+        return set_value(mut pool, [empty])?
+    }
+    if value_at(pool, source).kind == .Set && k.to_u64() > item_count(value_at(pool, source)) {
+        return set_value(mut pool, [])?
+    }
+    intern(mut pool, Value { kind: .Combinations, items: [source, size] })
+}
+
+priv fn check_base_size(mut pool: Pool, base: u64) fails { Problem } {
+    let product = value_at(pool, base).kind == .Product
+    if !product && value_at(pool, base).kind != .RecordSpace { return }
+    let size = indexed_count(mut pool, base) ?? 2147483648
+    if size > 2147483647 {
+        let what = if product { " (${render(pool, base)})" } else { ":\n${render(pool, base)}" }
+        fail evaluation("Overflow when computing the number of elements in$what")
+    }
+}
+
+priv fn subset_count(mut pool: Pool, set: u64) -> u64 fails { Problem } {
+    let base = item_at(value_at(pool, set), 0)
+    if value_at(pool, set).kind == .Power && singleton_range(pool, base) { return 2 }
+    check_base_size(mut pool, base)?
+    let source = enumerable(mut pool, base)?
+    let n = item_count(value_at(pool, source))
+    if value_at(pool, set).kind == .Power {
+        if n >= 31 { fail evaluation("Overflow when computing the number of elements in:\n${render(pool, set)}") }
+        return 1u64 << n
+    }
+    combinations(n, number(item_at(value_at(pool, set), 1))?.to_u64())
+}
+
+// A rejected candidate and its predicate can leave several temporary
+// values. Pop them in reverse insertion order. Nothing older can depend
+// on the last hash probe. A resize or an escaping reference advances
+// retained, so the loop cannot cross either boundary.
+priv fn release_trial(mut pool: Pool, mark: u64) {
+    if mark >= next_id(pool) || pool.guards.active { return }
+    let stop = if mark > pool.retained { mark } else { pool.retained }
+    let slot = pool.heap.len()
+    while slot > stop >> 1 {
+        slot -= 1
+        let v = pool.heap[slot]
+        let at = value_bucket(pool, v, value_hash(v))
+        pool.compounds[at] = 0
+        pool.compound_count -= 1
+    }
+    pool.heap.truncate(slot)
+}
+
+// Every accepted element must pass the leading conjunct. A universal
+// implication imposes the same condition on every possible counterexample.
+// The new binding holds 0, so folding can only succeed without reading it.
+// Always run the original predicate for the cardinalities we keep.
+priv fn narrow_scan(m: Model, mut pool: Pool, n: Node, frame: Frame, mut cursor: Walk) needs { Host } {
+    let body = m.nodes[n.args[1]]
+    let guard = n.args[1]
+    if n.op == "\\A" {
+        if body.op != "=>" { return }
+        guard = body.args[0]
+    } else if body.op == "/\\" { guard = body.args[0] }
+    if folded(m, mut pool, guard, frame, 0) == 1 { cursor.done = true; return }
+    let .Subsets { indices, largest } = cursor.positions else { return }
+    let relation = m.nodes[guard]
+    if relation.op != "=" && relation.op != "<" && relation.op != "<=" && relation.op != ">" && relation.op != ">=" { return }
+    for side in 0..2u64 {
+        let size = m.nodes[relation.args[side]]
+        if size.op != "ref" || size.name != "Cardinality" || size.args.len() != 1 ||
+            m.defs.contains(size.name) || lookup_binding(frame, frame.locals.len(), size.binding).is_some() { continue }
+        let arg = m.nodes[size.args[0]]
+        if arg.op != "ref" || !arg.args.is_empty() || arg.binding != n.binding { continue }
+        let bound = folded(m, mut pool, relation.args[1 - side], frame, 0)
+        if !is_integer(bound) { return }
+        let k = int_value(bound)
+        let lo = indices.len().to_i64()
+        let hi = largest.to_i64()
+        // Orient the inequality with the cardinality on the left.
+        let op = if side == 0 { relation.op.clone() } else {
+            match relation.op { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", _ => "=" }
+        }
+        if op == ">" && lo <= k { lo = k + 1 }
+        if op == "<" && hi >= k { hi = k - 1 }
+        if (op == "=" || op == ">=") && lo < k { lo = k }
+        if (op == "=" || op == "<=") && hi > k { hi = k }
+        if lo > hi { cursor.done = true; return }
+        let first: Vec<u64> = []
+        for i in 0..lo.to_u64() { first.push(i) }
+        cursor.positions = .Subsets { indices: move first, largest: hi.to_u64() }
+        return
+    }
+}

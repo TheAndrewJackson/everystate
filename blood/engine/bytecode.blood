@@ -1,0 +1,299 @@
+namespace engine
+
+// Reads are exact. A selection observes the cell at a fixed key, a
+// membership test observes one bit, and a plain load observes the whole
+// value. Unknown or failed reads have ID zero and can only trigger a retry.
+@derive(Copy, Eq)
+priv enum Access { Whole, Select, Member }
+
+@derive(Copy)
+priv struct Input {
+    slot: u64
+    access: Access = .Whole
+    key: u64 = 0
+    inner: u64 = 0
+    inner_hint: u64 = 0
+    hint: u64 = 0
+    sample: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum WriteKind { Assign, Replace, Union }
+
+@derive(Copy)
+priv struct Output {
+    slot: u64
+    kind: WriteKind = .Assign
+    forward: bool = false
+    table: u64 = 0
+    key: u64 = 0
+    inner: u64 = 0
+}
+
+priv enum OpCode {
+    Load { index: u64 }
+    Written { index: u64 }
+    Constant { value: u64 }
+    Binary { op: str }
+    Equals { value: u64, want: bool }
+    Contains { set: u64, want: bool }
+    Not
+    Sequence { name: str }
+    Append
+    Tabulate { domain: u64 }
+    Jump { to: u64 }
+    Test { to: u64, when: bool, keep: bool }
+    Guard { want: bool }
+    Store
+    Evaluate { at: u64, previous: u64, point: u64 }
+    Witness { at: u64 }
+}
+
+priv struct Program {
+    template: Candidate
+    follow: u64 = 0
+    code: Vec<OpCode> = []
+    prefix: u64 = 0
+    skip: u64 = 0
+    start: u64 = 0
+    fixed: bool = false
+    indexed: bool = false
+    first: u64 = 0
+    equal: bool = false
+    reads: Vec<Input> = []
+    writes: Vec<Output> = []
+    assigned: Vec<u64> = []
+    expressions: Vec<Goal> = []
+    resume: Vec<Goal> = []
+    bind_slot: Option<u64> = .None
+    universal: bool = false
+    domains: Vec<DomainPlan> = []
+    outputs: u64 = 0
+    validate: bool = false
+    counted: bool = false
+    copies: u64 = 1
+    predicate: bool = false
+    forward: bool = false
+    partial: Vec<u64> = []
+    inputs: Vec<u64> = []
+    stack: Vec<u64> = []
+    changes: Vec<u64> = []
+    memo: Vec<u64> = []
+    mask: u64 = 0
+    stored: u64 = 0
+    hits: u64 = 0
+    runs: u64 = 0
+    retries: u64 = 0
+}
+
+priv fn lookup_input(mut p: Program, input: Input) -> u64 {
+    for i in 0..p.reads.len() {
+        let r = p.reads[i]
+        if r.slot == input.slot && r.key == input.key && r.inner == input.inner && r.access == input.access { return i }
+    }
+    p.reads.push(input)
+    p.reads.len() - 1
+}
+
+priv fn emit_read(mut p: Program, input: Input) {
+    let index = lookup_input(mut p, input)
+    p.code.push(.Load { index })
+}
+
+priv fn read_input(mut pool: Pool, cur: Vec<u64>, mut r: Input) -> u64 {
+    let id = cur[r.slot]
+    if r.access == .Whole { return id }
+    if r.access == .Member {
+        if value_at(pool, id).kind != .Set { return 0 }
+        return boolean(member(mut pool, r.key, id) catch { Problem { .. } => return 0 })
+    }
+    let item = selected_input(pool, id, r.key, mut r.hint)
+    if r.inner == 0 || item == 0 { return item }
+    selected_input(pool, item, r.inner, mut r.inner_hint)
+}
+
+priv fn selected_input(pool: Pool, id: u64, key: u64, mut hint: u64) -> u64 {
+    let v = value_at(pool, id)
+    if v.kind == .Function && hint < v.keys.len() && v.keys[hint] == key { return v.items[hint] }
+    if v.kind == .Tuple && value_at(pool, key).kind == .Int {
+        let n = int_value(key)
+        if n > 0 && n.to_u64() <= item_count(v) { return item_at(v, n.to_u64() - 1) }
+        return 0
+    }
+    let .Some(pos) = probe_position(pool, id, key) else { return 0 }
+    hint = pos
+    item_at(v, pos)
+}
+
+priv fn pop_value(mut stack: Vec<u64>) -> u64 fails { Problem } {
+    stack.pop() catch { _ => fail evaluation("Missing operand") }
+}
+
+priv fn execute_code(m: Model, mut p: Program, mut pool: Pool, cur: Vec<u64>) -> bool needs { Host } fails { Problem } {
+    p.stack.clear()
+    p.changes.clear()
+    if p.forward && p.partial.is_empty() { p.partial = Vec.filled(cur.len(), 0u64) }
+    let pc = if p.prefix != 0 { 2u64 } else { p.start }
+    while pc < p.code.len() {
+        let op = p.code[pc]
+        pc += 1
+        match op {
+            .Constant { value } => p.stack.push(value)
+            .Written { index } => p.stack.push(p.changes[index])
+            .Load { index } => {
+                let value = p.inputs[index]
+                if value == 0 { fail evaluation("Unavailable action input") }
+                p.stack.push(value)
+            }
+            .Binary { op: symbol } => {
+                let b = pop_value(mut p.stack)?
+                let a = pop_value(mut p.stack)?
+                p.stack.push(binary(mut pool, symbol, a, b)?)
+            }
+            .Equals { value, want } => {
+                let x = pop_value(mut p.stack)?
+                p.stack.push(boolean(equal_values(mut pool, x, value)? == want))
+            }
+            .Contains { set, want } => {
+                let x = pop_value(mut p.stack)?
+                p.stack.push(boolean(member(mut pool, x, set)? == want))
+            }
+            .Sequence { name } => {
+                let x = pop_value(mut p.stack)?
+                if name == "Head" && value_at(pool, x).kind == .Tuple && item_count(value_at(pool, x)) > 0 {
+                    p.stack.push(item_at(value_at(pool, x), 0))
+                } else { p.stack.push(builtin(mut pool, name, [x])?) }
+            }
+            .Tabulate { domain } => {
+                let start = p.stack.len() - value_at(pool, domain).items.len()
+                let items = p.stack.slice(start, p.stack.len())
+                p.stack.truncate(start)
+                let keys = value_at(pool, domain).items.clone()
+                p.stack.push(ordered_function(mut pool, move keys, move items))
+            }
+            .Append => {
+                let value = pop_value(mut p.stack)?
+                let xs = pop_value(mut p.stack)?
+                p.stack.push(builtin(mut pool, "Append", [xs, value])?)
+            }
+            .Not => {
+                let value = pop_value(mut p.stack)?
+                p.stack.push(boolean(!truth(value)?))
+            }
+            .Jump { to } => pc = to
+            .Test { to, when, keep } => {
+                let value = pop_value(mut p.stack)?
+                if truth(value)? == when {
+                    if keep { p.stack.push(value) }
+                    pc = to
+                }
+            }
+            .Guard { want } => { if truth(pop_value(mut p.stack)?)? != want { return false } }
+            .Store => {
+                let value = pop_value(mut p.stack)?
+                let at = p.changes.len()
+                if (p.forward || p.validate) && at < p.writes.len() {
+                    let w = p.writes[at]
+                    if w.forward {
+                        let base = if at > 0 && p.writes[at - 1].slot == w.slot { p.partial[w.slot] } else { cur[w.slot] }
+                        p.partial[w.slot] = forwarded_change(mut pool, w, base, value)?
+                    } else if p.validate { validate_change(mut pool, w, cur[w.slot], value)? }
+                }
+                if at == p.writes.len() && !p.resume.is_empty() {
+                    p.changes.push(program_domain(mut pool, value)?)
+                } else { p.changes.push(value) }
+            }
+            .Witness { at } => {
+                p.copies = witness_count(m, mut pool, p.expressions[at], cur)?
+                if p.copies == 0 { return false }
+            }
+            .Evaluate { at, previous, point } => {
+                let expr = p.expressions[at]
+                let next = if p.forward { p.partial } else { cur }
+                let value = if previous == 0 {
+                    if point != 0 && !pool.guards.points[point - 1].disabled {
+                        evaluate_point(m, mut pool, point - 1, expr.id, cur, next, expr.frame)?
+                    } else if pool.optimized && m.nodes[expr.id].op != "local" &&
+                        memoized_local(m, mut pool, expr.id, cur, next, expr.frame, expr.frame.locals.len())? is .Some(cached) { cached }
+                    else { eval(m, mut pool, expr.id, cur, next, expr.frame)? }
+                }
+                else {
+                    let old = p.inputs[previous - 1]
+                    if old == 0 { fail evaluation("Missing EXCEPT input") }
+                    eval(m, mut pool, expr.id, cur, next, bind(expr.frame, binding_id(m, "@")?, old))?
+                }
+                if value_at(pool, value).delayed { fail evaluation("Deferred expression") }
+                p.stack.push(value)
+            }
+        }
+    }
+    true
+}
+
+priv fn guard_input(mut pool: Pool, cur: Vec<u64>, mut p: Program) -> bool fails { Problem } {
+    let value = read_input(mut pool, cur, mut p.reads[0])
+    if value == 0 { fail evaluation("Unavailable guard input") }
+    p.inputs[0] = value
+    let ok = if p.first != 0 { equal_values(mut pool, value, p.first)? } else { truth(value)? }
+    ok == p.equal
+}
+
+// Fixed-size, direct-mapped entries contain validity, the complete key
+// and the patch operands. A hash collision only costs another evaluation.
+// A disabled action and an enabled action with no writes are distinct.
+priv fn run_program(m: Model, mut p: Program, mut pool: Pool, cur: Vec<u64>, guarded: u64) -> bool needs { Host } fails { Problem } {
+    p.runs += 1
+    let hash = 0u64
+    let start = 0u64
+    if p.start != 0 {
+        if guarded != 0 { p.inputs[0] = guarded }
+        else if !guard_input(mut pool, cur, mut p)? { return false }
+        hash = append_hash(0, p.inputs[0])
+        start = 1
+    }
+    if p.fixed { return true }
+    if p.memo.is_empty() {
+        // A predicate often runs against a Cartesian product in which
+        // only the last coordinate changed. Reuse a selected cell while
+        // its entire input value stays the same.
+        for i in start..p.reads.len() {
+            let id = cur[p.reads[i].slot]
+            if p.predicate {
+                if id != 0 && id == p.reads[i].sample { continue }
+                p.reads[i].sample = if id < pool.retained { id } else { 0u64 }
+            }
+            p.inputs[i] = read_input(mut pool, cur, mut p.reads[i])
+        }
+        return execute_code(m, mut p, mut pool, cur)?
+    }
+    for i in start..p.reads.len() {
+        let value = read_input(mut pool, cur, mut p.reads[i])
+        p.inputs[i] = value
+        hash = append_hash(hash, value)
+    }
+    let base = (std.hash.mix64(hash) & p.mask) * (1 + p.reads.len() + p.outputs)
+    let patch = base + 1 + p.reads.len()
+    if p.memo[base] != 0 {
+        let matches = for i in 0..p.inputs.len() {
+            if p.inputs[i] != p.memo[base + i + 1] { break false }
+        } else { true }
+        if matches {
+            p.hits += 1
+            if p.memo[base] == 1 { return false }
+            p.changes.clear()
+            for j in 0..p.outputs { p.changes.push(p.memo[patch + j]) }
+            return true
+        }
+    }
+    let enabled = execute_code(m, mut p, mut pool, cur)?
+    if p.memo[base] == 0 { p.stored += 1 }
+    p.memo[base] = boolean(enabled)
+    for i in 0..p.inputs.len() { p.memo[base + 1 + i] = p.inputs[i] }
+    if enabled {
+        for i in 0..p.changes.len() { p.memo[patch + i] = p.changes[i] }
+    }
+    // A disabled action still keeps its input IDs.
+    pool.retained = next_id(pool)
+    if p.runs == 4096 && p.hits < 128 { p.memo = [] }
+    enabled
+}

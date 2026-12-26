@@ -1,0 +1,67 @@
+namespace engine
+
+// Each check owns its value table. A chunk contains rows of indices into
+// that table. Retain a digest in memory so a stale or truncated read fails
+// before any index can reach the evaluator.
+priv struct Chunks {
+    rows: u64 = 0
+    width: u64 = 0
+    digests: Vec<u64> = []
+    start: Option<u64> = .None
+    head: Vec<u8> = []
+    discard: bool = false
+    fault: Option<Problem> = .None
+}
+
+pub fn store_failure(reason: str) -> Problem {
+    Problem { message: "The state store failed: $reason", exit: 255 }
+}
+
+priv fn checkpoint(mut s: Search) needs { Host } fails { Problem } {
+    if s.chunks.fault is .Some(e) { fail e.clone() }
+    let rows = s.chunks.rows
+    if rows == 0 { return }
+    let width = s.chunks.width
+    let start = s.chunks.digests.len() * rows
+    while start + rows <= s.states.count {
+        let data: Vec<u8> = []
+        data.reserve(width * rows + 12)
+        for i in start..(start + rows) {
+            for value in s.states.records[i].row { pack_word(mut data, value, 8) }
+            pack_word(mut data, s.states.records[i].parent, 8)
+        }
+        pack_word(mut data, rows, 4)
+        pack_word(mut data, start, 8)
+        Host.put_chunk(start, data)?
+        s.chunks.digests.push(std.hash.xxh64(data.view_of(), start))
+        if s.chunks.discard {
+            for i in start..(start + rows) { s.states.records[i].row = [] }
+        }
+        start += rows
+    }
+}
+
+priv fn restore(mut s: Search, index: u64) needs { Host } fails { Problem } {
+    let rows = s.chunks.rows
+    if rows == 0 || index >= rows * s.chunks.digests.len() { return }
+    let start = index / rows * rows
+    let width = s.chunks.width
+    if s.chunks.start != .Some(start) {
+        let bytes = Vec.filled<u8>(rows * width + 12, 0)
+        if !Host.get_chunk(start, mut bytes)? || std.hash.xxh64(bytes.view_of(), start) != s.chunks.digests[index / rows] {
+            fail store_failure("the store returned a chunk that is not the one it was given")
+        }
+        s.chunks.start = .Some(start)
+        s.chunks.head = move bytes
+    }
+    let offset = (index - start) * width
+    let row: Vec<u64> = []
+    for i in 0..(width / 8 - 1) {
+        row.push(std.bytes.load_u64_le(s.chunks.head.view_of(), offset + 8 * i))
+    }
+    s.states.records[index].row = move row
+}
+
+priv fn pack_word(mut data: Vec<u8>, word: u64, count: u64) {
+    for i in 0..count { data.push(((word >> (i * 8)) & 255).to_u8()) }
+}

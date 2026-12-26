@@ -1,0 +1,71 @@
+namespace engine
+
+@derive(Eq, Copy)
+priv enum Acceptance { Present, Absent, Undecided }
+
+// If a strongly fair action never fires inside a component, every state
+// enabling it must be absent from a fair loop in that component. The
+// deletion can split a component, so recompute before ruling a loop out.
+// Stop early on a fixed point or a long chain of splits. In either case
+// the ordinary acceptance test can still decide the property.
+priv fn suffix_acceptance(s: Search, move allowed: Vec<bool>, required: Vec<bool>, count: u64, strong: u64) -> Acceptance {
+    let n = allowed.len()
+    for _ in 0..8 {
+        let paths: Vec<Visit> = Vec.with_capacity(n)
+        for i in 0..n {
+            if allowed[i] { paths.push(Visit { state: i, parent: 0 }) }
+        }
+        let ids = Vec.filled(n, 0u64)
+        let inspected: Vec<u64> = []
+        let order = fair_components(s, paths, 0, allowed, if required.is_empty() { allowed } else { required },
+            count, false, mut ids, false, false, mut inspected)
+        if order.is_empty() { return .Absent }
+        if strong == 0 { return .Present }
+        let taken = Vec.filled(n + 1, 0u64)
+        for index in order {
+            let i = paths[index].state
+            let group = ids[i]
+            for j in 0..outdegree(s, i) {
+                let edge = edge_at(s, i, j)
+                if !edge.blocked && edge.dest < n && ids[edge.dest] == group {
+                    taken[group] = taken[group] | edge.satisfies
+                }
+            }
+        }
+        let removed = false
+        for i in 0..n {
+            if ids[i] == 0 { allowed[i] = false }
+            else if (strong & ~(s.disabled[i] | taken[ids[i]])) != 0 {
+                allowed[i] = false
+                removed = true
+            }
+        }
+        if !removed { return .Present }
+    }
+    .Undecided
+}
+
+// SF(A) can hold because A eventually stays disabled or because it fires
+// infinitely often. TLC prefers the former. Try disabling one clause at
+// a time in source order. Keep the restriction only when at least one
+// fair suffix remains, avoiding a search over all combinations.
+priv fn preferred_suffix(s: Search, order: Vec<u64>, paths: Vec<Visit>, required: Vec<bool>,
+                         count: u64, strong: u64) -> Option<u64> {
+    let candidates = Vec.filled(s.disabled.len(), false)
+    for index in order { candidates[paths[index].state] = true }
+    let disabled = 0u64
+    for clause in 0..count {
+        let flag = 1u64 << clause
+        if (strong & flag) == 0 { continue }
+        let trial = candidates.clone()
+        for i in 0..trial.len() {
+            if (s.disabled[i] & flag) == 0 { trial[i] = false }
+        }
+        if suffix_acceptance(s, trial.clone(), required, count, strong) == .Present {
+            candidates = move trial
+            disabled = disabled | flag
+        }
+    }
+    if disabled == 0 && suffix_acceptance(s, move candidates, required, count, strong) == .Absent { return .None }
+    .Some(disabled)
+}

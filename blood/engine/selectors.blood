@@ -1,0 +1,151 @@
+namespace engine
+
+// Keep source names outside the evaluation tree. A selector can recover
+// a LET definition, label or binder even after lowering it to simpler nodes.
+priv struct Selector {
+    name: str
+    target: u64
+    params: Vec<str> = []
+    local: bool = false
+}
+
+priv fn note_selection(mut m: Model, id: u64, move s: Selector) {
+    let names = m.selectors.lookup(id) ?? []
+    names.push(move s)
+    m.selectors.insert(id, move names)
+}
+
+priv fn named_part(m: Model, root: u64, name: str) -> Option<Selector> {
+    let stack: Vec<u64> = [root]
+    let seen: Set<u64> = Set.new()
+    while !stack.is_empty() {
+        let id = stack.pop() ?? root
+        if !seen.insert(id) { continue }
+        if m.selectors.get_view(id) is .Some(entries) {
+            for i in 0..entries.len() {
+                let entry = entries[i]
+                if name == entry.name && (!entry.local || id == root) { return .Some(entry.clone()) }
+            }
+        }
+        if m.nodes[id].op == "local" { continue }
+        for child in m.nodes[id].args { stack.push(child) }
+    }
+    .None
+}
+
+priv fn parts(m: Model, root: u64, mut args: Vec<u64>, mut names: Vec<str>) -> u64 {
+    let id = root
+    if m.nodes[id].op == "UNION" && m.nodes[m.nodes[id].args[0]].op == "image" { id = m.nodes[id].args[0] }
+    let op = m.nodes[id].op
+    if op == "lambda" {
+        for name in m.nodes[id].unpack { names.push(name.clone()) }
+        return m.nodes[id].args[0]
+    }
+    if op == "record" || op == "fields" {
+        for i in 0..(m.nodes[id].args.len() / 2) { args.push(m.nodes[id].args[2 * i + 1]) }
+        return id
+    }
+    if op != "function" && op != "image" && op != "filter" && op != "\\A" && op != "\\E" && op != "CHOOSE" && op != "unbounded" {
+        args.append_copy(m.nodes[id].args)
+        return id
+    }
+    let sources: Vec<u64> = []
+    while true {
+        let n = m.nodes[id]
+        sources.push(id)
+        id = n.args[n.args.len() - 1]
+        if !n.grouped { break }
+        if op == "image" && m.nodes[id].op == "UNION" { id = m.nodes[id].args[0] }
+        if m.nodes[id].op != op { break }
+    }
+    if op != "unbounded" { sources.reverse() }
+    for site in sources {
+        let n = m.nodes[site]
+        if op != "unbounded" {
+            if op == "function" && !n.widths.is_empty() { args.append_copy(m.nodes[n.args[0]].args) }
+            else { args.push(n.args[0]) }
+        }
+        if op == "unbounded" || n.unpack.is_empty() { names.push(n.name.clone()) }
+        else { for name in n.unpack { names.push(name.clone()) } }
+    }
+    id
+}
+
+priv fn selection_error(p: Parser, start: u64, message: str) -> Problem {
+    let first = p.tokens[start]
+    let last = p.tokens[p.at - 1]
+    let end = last.col + last.text.len() - 1
+    let where = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
+    Problem { semantic: true, message: "$where\n\n$message" }
+}
+
+priv fn select_part(mut p: Parser, start: u64, move root: Definition, move actual: Vec<u64>) -> u64 needs { Sources } fails { Problem } {
+    let id = root.body
+    let params = move root.params
+    let signature = move root.signature
+    while signature.len() < params.len() { signature.push(0) }
+    let inside = false
+    while true {
+        let step = take(mut p)?
+        let names: Vec<str> = []
+        let args: Vec<u64> = []
+        let actuals: Vec<u64> = []
+        let body = parts(p.model, id, mut args, mut names)
+        if step == ":" {
+            inside = true
+        } else if step == "@" || step == "(" {
+            if names.is_empty() { fail syntax(p, "Expected a binding expression") }
+            if step == "(" { actuals = sequence(mut p, ")")? }
+            id = body
+            inside = false
+        } else if step == "<<" || step == ">>" || digit(step.byte(0)) {
+            names.clear()
+            let local = if p.model.selectors.get_view(id) is .Some(entries) { entries.any { e => e.local } } else { false }
+            let index = if step == "<<" { 1u64 } else if step == ">>" { args.len() } else { std.num.parse_u64(step) ?? 0 }
+            if index == 0 { fail syntax(p, "Invalid selector $step") }
+            if !inside && local {
+                if index != 1 { fail syntax(p, "A LET has one body") }
+                inside = true
+            } else if p.model.nodes[id].case_branch {
+                for _ in 1..index {
+                    if !p.model.nodes[id].case_branch { fail syntax(p, "Invalid CASE arm") }
+                    id = p.model.nodes[id].args[2]
+                }
+                expect_token(mut p, "!")?
+                let branch = take(mut p)?
+                if branch == "1" && p.model.nodes[id].case_branch { id = p.model.nodes[id].args[0] }
+                else if branch == "2" {
+                    if p.model.nodes[id].case_branch { id = p.model.nodes[id].args[1] }
+                } else { fail syntax(p, "Invalid CASE selector") }
+                inside = false
+            } else {
+                if index > args.len() { fail selection_error(p, start, "Nonexistent operand specified by `$step'.") }
+                id = args[index - 1]
+                inside = false
+            }
+        } else {
+            let .Some(entry) = named_part(p.model, id, step) else { fail selection_error(p, start, "Cannot find label `$step'.") }
+            for bound in names {
+                if !entry.params.contains(bound) { fail Problem { semantic: true, message: "Label $step must contain formal parameter `$bound'." } }
+            }
+            id = entry.target
+            names = entry.params.clone()
+            if eat(mut p, "(") { actuals = sequence(mut p, ")")? }
+            inside = false
+        }
+        if step != ":" {
+            if !actuals.is_empty() && names.len() != actuals.len() { fail syntax(p, "Wrong arity for selector $step") }
+            for name in move names { params.push(move name); signature.push(0) }
+            for arg in actuals { actual.push(arg) }
+        }
+        if !eat(mut p, "!") { break }
+    }
+    if actual.is_empty() {
+        if params.is_empty() { return id }
+        return add(mut p, Node { op: "lambda", unpack: params, args: [id] })
+    }
+    if params.len() != actual.len() { fail syntax(p, "Wrong number of selector arguments") }
+    let name = "#selector${p.model.nodes.len()}"
+    p.model.defs.insert(name.clone(), Definition { params, signature, body: id, owner: p.model.module_name.clone() })
+    add(mut p, Node { op: "ref", name, args: actual })
+}

@@ -1,6 +1,11 @@
 Package {
     name: "cli"
     entry: "cli.main"
-    caps: [.Fs, .Env, .Stdio, .Clock]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler, .Process]
+    ffi: Ffi {
+        symbols: ["es_db_*"]
+        common: Link { c_sources: ["sqlite.c"] }
+        linux: Link { libs: ["dl"] }
+    }
     deps: [Dep { name: "engine" }]
 }

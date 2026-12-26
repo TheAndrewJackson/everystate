@@ -1,0 +1,82 @@
+namespace cli
+
+priv const DELIMITER: str = "\\* Add statements after this line."
+
+priv fn pcal_config(old: str, terminate: bool, defaults: bool) -> (str, bool) {
+    let lines = old.replace("\r\n", "\n").split("\n")
+    let start: u64 = 0
+    let marked = for i in 0..lines.len() {
+        if lines[i].contains(DELIMITER) { start = i; break true }
+    } else { false }
+    let spec = false
+    let body = if marked { "" } else { "$DELIMITER\n" }
+    for i in start..lines.len() {
+        let line = lines[i]
+        if i + 1 == lines.len() && line.is_empty() { break }
+        if line.split("\\*")[0].contains("SPECIFICATION") { spec = true }
+        body.push("$line\n")
+    }
+    let out = if spec { "" } else { "SPECIFICATION Spec\n" }
+    if terminate { out.push("PROPERTY Termination\n") }
+    if defaults { out.push("CONSTANT defaultInitValue = defaultInitValue\n") }
+    out.push(body)
+    (out, spec)
+}
+
+priv fn check_translations(files: Vec<str>) -> (u8, str) needs { std.sys.Fs } {
+    if files.is_empty() { return (255, "usage: everystate pcal --check File[.tla] ...\n") }
+    let status: u8 = 0
+    let output = ""
+    for file in files {
+        let path = if file.ends_with(".tla") { file.clone() } else { "$file.tla" }
+        let source = std.sys.Fs.read_text(path) catch {
+            std.Malformed => { output.push("Error reading file $path.\n"); status = 255; continue }
+            std.sys.IoError { .. } => { output.push("Input file $path not found\n"); status = 255; continue }
+        }
+        let name = std.path.file_name(path[0..path.len() - 4].clone()) ?? file.clone()
+        let message = engine.translation_warning(source, name)
+        if !message.is_empty() {
+            output.push(message)
+            if status == 0 { status = 1 }
+        }
+    }
+    (status, output)
+}
+
+priv fn pcal(args: Vec<str>) -> (u8, str) needs { std.sys.Fs } {
+    if !args.is_empty() && args[0] == "--check" { return check_translations(args.slice(1, args.len())) }
+    let out = "pcal.trans Version 1.12 of 01 July 2024\n"
+    if args.is_empty() || args.contains("-help") { return (if args.is_empty() { 255u8 } else { 0u8 }, "$out${engine.translation_help()}\n") }
+    let arg = args[args.len() - 1]
+    let root = if arg.ends_with(".tla") { arg[0..arg.len() - 4].clone() } else { arg.clone() }
+    let path = "$root.tla"
+    let source = std.sys.Fs.read_text(path) catch {
+        std.Malformed => return (255, "${out}Error reading file $path.\n")
+        std.sys.IoError { .. } => return (255, "$out\nUnrecoverable error:\n -- Input file $path not found.\n\n")
+    }
+    let job = engine.translate(source, args.slice(0, args.len() - 1))
+    for message in job.messages { out.push("$message\n") }
+    if !job.ast.is_empty() {
+        std.sys.write_text("AST.tla", job.ast) catch { std.sys.IoError { .. } => return (255, "${out}Could not write file AST.tla\n") }
+        return (255, "${out}Wrote file AST.tla.\n")
+    }
+    let .Some(text) = job.output else { return (255, out) }
+    if !args.contains("-noold") {
+        std.sys.write_text("$root.old", source) catch { std.sys.IoError { .. } => return (255, "${out}Could not save $root.old\n") }
+    }
+    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => return (255, "${out}Could not write file $path\n") }
+    out.push("New file $path written.\n")
+    if !args.contains("-nocfg") {
+        let cfg = "$root.cfg"
+        let old = std.sys.Fs.read_text(cfg) catch {
+            std.sys.IoError { kind: .NotFound, .. } => DELIMITER
+            std.Malformed => return (255, "${out}Error reading file $cfg.\n")
+            std.sys.IoError { .. } => return (255, "${out}Error reading file $cfg.\n")
+        }
+        let (contents, existing) = pcal_config(old, args.contains("-termination") || engine.termination_requested(source), job.defaults)
+        if existing { out.push("File $cfg already contains SPECIFICATION statement,\n   so new one not written.\n") }
+        std.sys.write_text(cfg, contents) catch { std.sys.IoError { .. } => return (255, "${out}Could not write file $cfg\n") }
+        out.push("New file $cfg written.\n")
+    }
+    (0, out)
+}

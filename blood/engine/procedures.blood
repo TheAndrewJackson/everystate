@@ -1,0 +1,198 @@
+namespace engine
+
+priv fn procedure_names(ctx: PcalProcess) -> Vec<str> {
+    let names: Vec<str> = []
+    for v in ctx.variables { names.push(v.start.text.clone()) }
+    for t in ctx.params { names.push(t.text.clone()) }
+    names
+}
+
+priv fn parse_procedures(mut p: Parser, mut a: Algorithm, variables: Set<str>) fails { Problem } {
+    while eat(mut p, "procedure") {
+        let start = p.tokens[p.at - 1].clone()
+        let name = ident(mut p)?
+        if (a.procedures.any { prior => prior.name == name }) {
+            a.error = "\nProcedure $name redefined at line ${start.line}, column ${start.col}"
+        }
+        let scope = variables.clone()
+        let ctx = PcalProcess { name: name.clone() }
+        expect_token(mut p, "(")?
+        if !eat(mut p, ")") {
+            while true {
+                let token = p.tokens[p.at].clone()
+                let arg = ident(mut p)?
+                if !scope.insert(arg.clone()) {
+                    if !variables.contains(arg) && !a.error.contains("Parameter $arg redefined") {
+                        for t in ctx.params { if t.text == arg { a.error.push("\nParameter $arg redefined at line ${t.line}, column ${t.col}") } }
+                    }
+                    a.error.push("\nParameter $arg redefined at line ${token.line}, column ${token.col}") }
+                if eat(mut p, "=") { ctx.initial.push(expression_tokens(mut p, true, ")")?) }
+                else { ctx.initial.push([]); a.defaults = true }
+                ctx.params.push(token)
+                if !eat(mut p, ",") { break }
+            }
+            expect_token(mut p, ")")?
+        }
+        let locals: Set<str> = Set.new()
+        ctx.variables = pcal_variables(mut p, mut a, mut locals)?
+        for v in ctx.variables {
+            let token = v.start
+            if !scope.insert(token.text.clone()) && (variables.contains(token.text) || !a.error.starts_with("\nParameter ")) {
+                a.error = "\nProcedure variable ${token.text} redefined at line ${token.line}, column ${token.col}${a.error}"
+            }
+        }
+        expect_token(mut p, "begin")?
+        a.current = name.clone()
+        a.restored = procedure_names(ctx)
+        ctx.main = instruction_list(mut p, mut a, scope, 0)?
+        a.current = ""
+        a.restored.clear()
+        expect_token(mut p, "end")?
+        expect_token(mut p, "procedure")?
+        let _ = eat(mut p, ";")
+        a.procedures.push(move ctx)
+    }
+}
+
+priv fn procedure_index(a: Algorithm, name: str) -> u64 {
+    for i in 0..a.procedures.len() {
+        if a.procedures[i].name == name { return i }
+    }
+    a.procedures.len()
+}
+
+priv fn rename_local(mut a: Algorithm, id: u64, old: str, fresh: str) {
+    let children: Vec<u64> = []
+    for op in mut a.nested[id] {
+        for branch in op.branches { children.push(branch) }
+        for name in mut op.writes { if name == old { name = fresh.clone() } }
+        if op.kind != "goto" { rename_references(mut op.expression, old, fresh) }
+        for u in mut op.updates {
+            if u.name == old { u.name = fresh.clone() }
+            rename_references(mut u.expression, old, fresh)
+            rename_references(mut u.subscript, old, fresh)
+        }
+        for arg in mut op.arguments { rename_references(mut arg, old, fresh) }
+    }
+    for branch in children { rename_local(mut a, branch, old, fresh) }
+}
+
+priv fn prepare_procedures(mut a: Algorithm, opts: TranslationOptions) fails { Problem } {
+    for i in 0..a.procedures.len() {
+        let id = a.procedures[i].main
+        let _ = group_blocks(mut a, id, opts, true, false, [])?
+        a.procedures[i].blocks = std.mem.replace(mut a.parts[id], [])
+        if a.procedures[i].blocks.is_empty() { fail Problem { message: "Empty procedure" } }
+        if !a.processes.is_empty() {
+            a.procedures[i].member = "self"
+            let indexed = procedure_names(a.procedures[i])
+            a.procedures[i].indexed = move indexed
+        }
+    }
+    for op in a.calls {
+        let name = op.variable
+        let i = procedure_index(a, name)
+        if i == a.procedures.len() {
+            a.error = at_statement(op.start, "Call of non-existent procedure $name").message
+            break
+        } else if op.arguments.len() != a.procedures[i].params.len() {
+            a.error = at_statement(op.start, "Procedure $name called with wrong number of arguments").message
+        }
+    }
+}
+
+priv fn procedure_init(a: Algorithm, mut names: Vec<str>, mut init: str) {
+    if a.procedures.is_empty() { return }
+    names.push("stack")
+    for ctx in a.procedures {
+        if !ctx.params.is_empty() || !ctx.variables.is_empty() { init.push("(* Procedure ${ctx.name} *)\n        ") }
+        for j in 0..(ctx.params.len() + ctx.variables.len()) {
+            let param = j < ctx.params.len()
+            let name = if param { ctx.params[j].text.clone() } else { ctx.variables[j - ctx.params.len()].start.text.clone() }
+            let value = if param {
+                if ctx.initial[j].is_empty() { "defaultInitValue" }
+                else { process_expr(ctx.initial[j], [], ctx, (if a.processes.is_empty() { 14u64 } else { 37u64 }) + name.len()) }
+            } else {
+                let offset = if a.processes.is_empty() { 14u64 } else { 38u64 }
+                process_expr(ctx.variables[j - ctx.params.len()].expression, [], ctx, offset + name.len())
+            }
+            names.push(name.clone())
+            if a.processes.is_empty() { init.push("/\\ $name = $value\n        ") }
+            else { init.push("/\\ $name = [ self \\in ProcSet |-> $value]\n        ") }
+        }
+    }
+}
+
+priv fn proc_lhs(ctx: PcalProcess, name: str) -> str {
+    if ctx.member.is_empty() { return "$name' = " }
+    "$name' = [$name EXCEPT ![${ctx.member}] = "
+}
+
+priv fn proc_update(ctx: PcalProcess, name: str, value: str) -> str {
+    let tail = if ctx.member.is_empty() { "" } else { "]" }
+    "${proc_lhs(ctx, name)}$value$tail"
+}
+
+priv fn restore_frame(ctx: PcalProcess, mut written: Vec<str>, mut lines: Vec<str>) {
+    let top = if ctx.member.is_empty() { "stack" } else { "stack[${ctx.member}]" }
+    lines.push(proc_update(ctx, "pc", "Head($top).pc"))
+    written.push("pc")
+    for name in procedure_names(ctx) {
+        lines.push(proc_update(ctx, name, "Head($top).$name"))
+        written.push(name.clone())
+    }
+    lines.push(proc_update(ctx, "stack", "Tail($top)"))
+    written.push("stack")
+}
+
+priv fn push_frame(a: Algorithm, ctx: PcalProcess, op: Instruction, mut written: Vec<str>, mut lines: Vec<str>, to: str, indent: str) {
+    let proc = a.procedures[procedure_index(a, op.variable)]
+    let index = if ctx.member.is_empty() { "" } else { "[${ctx.member}]" }
+    let updates: Vec<str> = []
+    for j in 0..proc.params.len() {
+        let base = indent.len() + proc_lhs(ctx, proc.params[j].text).len()
+        let rhs = process_expr(op.arguments[j], written, ctx, base + 6)
+        updates.push(proc_update(ctx, proc.params[j].text, rhs))
+    }
+    let recursive = op.tail_call && op.caller == op.variable
+    let pad = if updates.is_empty() || (recursive && updates.len() == 1) { "$indent" } else { "$indent   " }
+    let head = proc_lhs(ctx, "stack")
+    let last = head.split( "\n")
+    let span = if last.len() == 1 { head.len() } else {
+        let offset = std.text.find(head, ctx.member) ?? 0
+        offset + last[last.len() - 1].len()
+    }
+    let stack_pad = std.text.repeat(" ", pad.len() + 3 + span)
+    let target = if !op.after.is_empty() { op.after.clone() } else { to.clone() }
+    let ret = if op.tail_call { "Head(stack$index).pc" } else { "\"$target\"" }
+    let fields: Vec<str> = ["procedure |->  \"${proc.name}\"", "pc        |->  $ret"]
+    for name in procedure_names(proc) {
+        let spaces = if name.len() >= 10 { " " } else { std.text.repeat(" ", 10 - name.len()) }
+        let prime = if written.contains(name) { "'" } else { "" }
+        fields.push("$name$spaces|->  $name$prime$index")
+    }
+    if !recursive {
+        let rest = if op.tail_call { "Tail(stack$index)" } else { "stack$index" }
+        let frame = "<< [ ${std.text.join(fields, ",\n$stack_pad     ")} ] >>\n$stack_pad \\o $rest"
+        updates.push(proc_update(ctx, "stack", frame))
+        written.push("stack")
+        if op.tail_call {
+            for decl in ctx.variables {
+                let name = decl.start.text
+                updates.push(proc_update(ctx, name, "Head(stack$index).$name"))
+                written.push(name.clone())
+            }
+        }
+    }
+    updates.sort_by { x, y => std.text.cmp(x, y) }
+    if !updates.is_empty() { lines.push(conjunction(updates, pad, false)) }
+    for param in proc.params { written.push(param.text.clone()) }
+    let child = PcalProcess { member: ctx.member.clone(), indexed: proc.indexed.clone() }
+    for v in proc.variables {
+        let value = process_expr(v.expression, written, child, 0)
+        lines.push(proc_update(ctx, v.start.text, value))
+        written.push(v.start.text.clone())
+    }
+    lines.push(pc_assignment(ctx, proc.blocks[0].label))
+    written.push("pc")
+}

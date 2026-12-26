@@ -32,9 +32,10 @@ priv fn rejected(m: Model, log: Log, r: Replay, index: u64) -> TraceReport {
     report
 }
 
-pub fn conform(source: str, config: str, text: str, opts: TraceOptions) -> TraceReport needs { Sources } fails { Problem } {
+pub fn conform(source: str, config: str, text: str, opts: TraceOptions) -> TraceReport needs { Sources, Host } fails { Problem } {
     let pool = Pool {}
     let (m, cfg) = prepare(source, config, mut pool)?
+    pool.runtime.replay = true
     let log = Log {}
     read_trace(m, cfg, text, mut log) catch { e => return failed_trace(log, e) }
     let r = Replay { pool, options: opts, frontier: [0] }
@@ -57,7 +58,7 @@ pub fn conform(source: str, config: str, text: str, opts: TraceOptions) -> Trace
                     if !probe.ids.is_empty() { hint = steps; break }
                 }
             }
-            return no_match(m, r, log, i, found, hint)
+            return no_match(m, mut r, log, i, found, hint)
         }
         r.frontier = found.ids
         let bad_count: u64 = 0

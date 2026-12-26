@@ -1,0 +1,14 @@
+[
+  ["Examples/TCommit", "transaction_commit/TCommit", "transaction_commit/TCommit", 0, 94, 34, 7],
+  ["ACP_SB_TLC", "acp/ACP_SB_TLC", "acp/ACP_SB_TLC", 0, 218352, 54944, 21, ["ACP_SB"]],
+  ["StaleShrinkV6Wait2x", "StaleViewShrink/StaleShrink", "StaleViewShrink/StaleShrinkV6Wait2x", 0, 111445, 43348, 64],
+  ["Barriers", "barriers/Barriers", "barriers/Barriers", 0, 104515, 29279, 93, ["Barrier"]],
+  ["SimpleRegular", "TeachingConcurrency/SimpleRegular", "TeachingConcurrency/SimpleRegular", 0, 1454776, 277726, 25],
+  ["Paxos", "SimplifiedFastPaxos/Paxos", "SimplifiedFastPaxos/Paxos", 0, 13290, 1207, 22],
+  ["VoteProof", "byzpaxos/VoteProof", "byzpaxos/VoteProof", 0, 318877, 6962, 14, ["Consensus"]],
+  ["MCNanoMedium", "NanoBlockchain/MCNano", "NanoBlockchain/MCNanoMedium", 0, 1120079, 530587, 11, ["Nano"]],
+  ["MCBakery", "Bakery-Boulangerie/MCBakery", "Bakery-Boulangerie/MCBakery", 0, 3403584, 655200, 1, ["Bakery"]],
+  ["MCLamportMutex", "lamport_mutex/MCLamportMutex", "lamport_mutex/MCLamportMutex", 0, 2729079, 724274, 61, ["LamportMutex"]],
+  ["MCbtree", "btree/MCbtree", "btree/MCbtree", 0, 2820091, 374727, 38, ["btree", "kvstore"]],
+  ["GameOfLife", "GameOfLife/GameOfLife", "GameOfLife/GameOfLife", 0, 131072, 65536, 1]
+]

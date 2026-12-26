@@ -1,0 +1,207 @@
+namespace engine
+
+test "a state keeps the interval that the next action observes" {
+    let spec = "---- MODULE Interval ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nSpan == 0..1\nI == x = Span /\\ y = 0\nN == UNCHANGED x /\\ y' = IF ToString(x) = \"0..1\" THEN 1 ELSE 2\nSafe == y # 1\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.status == "invariant"
+    assert r.trace.len() == 2
+    assert r.trace[0].state == ["0..1", "0"]
+    assert r.trace[1].state == ["0..1", "1"]
+}
+
+test "equivalent sets stutter even when one is an interval" {
+    let spec = "---- MODULE Same ----\nEXTENDS Naturals\nVARIABLE x\nI == x = {0, 1}\nN == x' = 0..1 /\\ UNCHANGED x\n===="
+    let r = check(spec, "INIT I NEXT N", true)?
+    assert r.status == "ok"
+    assert r.distinct == 1
+    assert r.generated == 2
+}
+
+test "a function lookup and an EXCEPT update agree on an equivalent set key" {
+    let spec = "---- MODULE Keys ----\nEXTENDS Naturals\nVARIABLE f\nI == f = [s \\in {{0, 1}} |-> 1]\nN == f' = [f EXCEPT ![0..1] = @ + 1]\nSafe == f[0..1] = 1\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.status == "invariant"
+    assert r.trace[0].state[0] == "({0, 1} :> 1)"
+    assert r.trace[1].state[0] == "({0, 1} :> 2)"
+}
+
+test "an interval and its explicit elements give the same set difference" {
+    let spec = "---- MODULE Remaining ----\nEXTENDS Naturals\nVARIABLE x\nR == 0..1\nI == x = R\nN == x' = R \\ {0}\nFull == x = R\n===="
+    let r = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+        check_with_graph(spec, "INIT I NEXT N INVARIANT Full", true, .None, CheckOptions { audit: true })?
+    }
+    assert r.status == "invariant"
+    assert r.trace[1].state[0] == "{1}"
+}
+
+test "a trace spans signed values and changes of row width" {
+    let spec = "---- MODULE Sizes ----\nEXTENDS Integers\nVARIABLE x\nI == x = 0\nN == x' = CASE x = 0 -> -1 [] x = -1 -> -16384 [] x = -16384 -> 16383 [] x = 16383 -> 1073741824 [] OTHER -> -2147483647 - 1\nSafe == x # (-2147483647 - 1)\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.status == "invariant"
+    let values: Vec<str> = []
+    for step in r.trace { values.push(step.state[0].clone()) }
+    assert values == ["0", "-1", "-16384", "16383", "1073741824", "-2147483648"]
+}
+
+test "the full signed range supports membership but exceeds the size limit for CHOOSE" {
+    let spec = "---- MODULE Whole ----\nEXTENDS Integers\nVARIABLE x\nI == x = -2147483647 - 1\nN == UNCHANGED x\nR == (-2147483647-1)..2147483647\nInside == x \\in R /\\ 2147483647 \\in R\nPick == x = CHOOSE i \\in R : TRUE\n===="
+    let ok = check(spec, "INIT I NEXT N INVARIANT Inside", true)?
+    assert ok.status == "ok"
+    let bad = check(spec, "INIT I NEXT N INVARIANT Pick", true)?
+    assert bad.status == "error"
+    assert bad.message.starts_with("Size of interval value exceeds the maximum representable size (32bits): -2147483648..2147483647.")
+}
+
+test "the first error in an initial guard stops enumeration after the preceding states" {
+    let spec = "---- MODULE Scan ----\nEXTENDS Naturals\nVARIABLE x\nI == x \\in 1..1000 /\\ (x < 42 \\/ x = 1 \\div 0)\nN == UNCHANGED x\n===="
+    let r = check(spec, "INIT I NEXT N", true)?
+    assert r.status == "error"
+    assert r.message == "The second argument of \\div is 0."
+    assert r.generated == 41
+    assert r.distinct == 41
+}
+
+test "membership in a function space evaluates the range once even for the wrong domain" {
+    let spec = "---- MODULE Range ----\nEXTENDS Naturals, TLC\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nR == IF TLCSet(1, TLCGet(1) + 1) THEN 1..3 ELSE {}\nOK == TLCSet(1, 0) /\\ (<<>> \\notin [1..3 -> R]) /\\ TLCGet(1) = 1\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "a membership expression inside a set literal is an element" {
+    let spec = "---- MODULE Elements ----\nEXTENDS Naturals\nVARIABLE x\nI == x = {1 \\in {1}, TRUE \\in BOOLEAN}\nN == UNCHANGED x\nOK == x = {TRUE} /\\ {} \\in SUBSET {}\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.distinct == 1
+}
+
+test "an empty product factor does not hide a non-set operand" {
+    let spec = "---- MODULE Product ----\nVARIABLE x\nI == x = 1\nN == UNCHANGED x\nOK == (x \\X {}) = {}\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "error"
+    assert r.message.starts_with("Attempted to use the non-set value:\n1\nas a set.")
+}
+
+test "strong fairness recognizes the same transition at small and large branching factors" {
+    for last in [1u64, 39u64] {
+        let spec = "---- MODULE Level ----\nEXTENDS Naturals\nVARIABLE x\nI == x = {}\nN == (x = {} /\\ \\E i \\in 0..$last : x' = i..(i+1)) \\/ (x # {} /\\ x' = {})\nA == x = {} /\\ x' = {0,1}\nSpec == I /\\ [][N]_x /\\ SF_x(A) /\\ WF_x(N)\nLive == <>(x = {1,2})\n===="
+        let r = check(spec, "SPECIFICATION Spec PROPERTY Live", true)?
+        assert r.status == "liveness"
+        assert r.loop_to == 0
+        assert r.trace.len() == 2
+        assert r.trace[0].state == ["{}"]
+        assert r.trace[1].state == ["0..1"]
+    }
+}
+
+test "replay matches a nested interval as a set and evaluates the step on the first concrete state" {
+    let spec = "---- MODULE Observed ----\nEXTENDS Naturals, TLC\nVARIABLE x\nI == x = <<0..1>> \\/ x = <<{0,1}>>\nN == x' = IF ToString(x[1]) = \"0..1\" THEN <<2..3>> ELSE <<4..5>>\n===="
+    let log = "{\"state\":{\"x\":[[1,0]]}}\n{\"state\":{\"x\":[[2,3]]}}"
+    let r = provide { Sources.Empty, Host.Silent } {
+        conform(spec, "INIT I NEXT N", log, TraceOptions {})?
+    }
+    assert r.json == "{\"status\":\"conforms\",\"observations\":2,\"ignored\":0,\"matched\":2,\"candidates\":1}"
+}
+
+test "an intersection can enumerate the finite side and keep its representative" {
+    let spec = "---- MODULE Common ----\nEXTENDS Naturals\nVARIABLE x\nI == x = ((SUBSET (1..3)) \\cap {1..2})\nN == UNCHANGED x\nEmpty == x = {}\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Empty", true)?
+    assert r.status == "invariant-init"
+    assert r.trace[0].state == ["{1..2}"]
+}
+
+test "subtracting an interval checks membership against the interval at any width" {
+    for high in [1u64, 128u64, 129u64] {
+        let spec = "---- MODULE Bad ----\nEXTENDS Naturals\nVARIABLE x\nI == x = ({TRUE} \\ (1..$high))\nN == UNCHANGED x\n===="
+        let r = check(spec, "INIT I NEXT N", true)?
+        assert r.status == "error"
+        assert r.message == "Attempted to check if the value:\nTRUE\nis in the integer interval 1..$high"
+    }
+}
+
+test "a size guard after an effect visits every subset" {
+    let spec = "---- MODULE GuardSide ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\nI == TLCSet(1, 0) /\\ x = {s \\in SUBSET (1..5) : TLCSet(1, TLCGet(1) + 1) /\\ Cardinality(s) = 1}\nN == UNCHANGED x\nOK == TLCGet(1) = 32 /\\ Cardinality(x) = 5\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "membership in a filtered interval still reports a later failed predicate" {
+    let spec = "---- MODULE Eager ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nOK == 1 \\in {i \\in 1..2: i = 1 \\/ 1 \\div x = 0}\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "error"
+    assert r.message == "The second argument of \\div is 0."
+    assert r.trace[0].state == ["0"]
+}
+
+test "a nested filter over a power set tests only the requested subset" {
+    let spec = "---- MODULE Delayed ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nAllowed == {s \\in SUBSET {1,2} : s = {} \\/ 1 \\div x = 0}\nPass(A) == {s \\in A: TRUE}\nOK == {} \\in Pass(Allowed)\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+    assert r.distinct == 1
+}
+
+test "a union tests its explicit side before a deferred predicate" {
+    let spec = "---- MODULE Union ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nS == {i \\in Nat: 1 \\div x = 0}\nOK == 1 \\in (S \\cup {1}) /\\ 1 \\in ({1} \\cup S)\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "set difference checks the entire explicit left operand before a membership query" {
+    let spec = "---- MODULE Difference ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nS == {i \\in Nat: i = 1 \\/ 1 \\div x = 0}\nOK == 1 \\notin ({2} \\ S)\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "error"
+    assert r.message == "The second argument of \\div is 0."
+}
+
+test "an argument shares its enumeration with later membership tests" {
+    let spec = "---- MODULE Shared ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nE == {i \\in SUBSET (1..3) : TLCSet(1,TLCGet(1)+1)}\nUse(T) == {} \\in T /\\ Cardinality(T) = 8 /\\ {} \\in T\nOK == TLCSet(1,0) /\\ Use(E) /\\ TLCGet(1) = 9\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "aliases of a symbolic set compare without enumerating Nat" {
+    let spec = "---- MODULE Alias ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nId(S) == S\nSmall == Id({i \\in Nat : i < 10})\nAliasOfSmall == Small\nSame(T) == T = T\nOK == AliasOfSmall = Small /\\ Same({i \\in Nat : i = x})\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.distinct == 1
+}
+
+test "power set inclusion follows the base sets in both directions" {
+    let spec = "---- MODULE Powers ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nA == SUBSET (1..40)\nB == SUBSET (1..45)\nOK == A \\subseteq B /\\ ~(B \\subseteq A)\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "a failed existential search leaves its last register write intact" {
+    let spec = "---- MODULE Escapes ----\nEXTENDS Naturals, TLC\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nOK == ~(\\E i \\in 1..10 : TLCSet(1, <<i, i+1>>) /\\ i > 10) /\\ TLCGet(1) = <<10, 11>>\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "a function with a symbolic range tests its outputs without enumerating Nat" {
+    let spec = "---- MODULE Range ----\nEXTENDS Naturals\nVARIABLE x\nPositive == {n \\in Nat: n > 0}\nAccepts(f, R) == f \\in [{\"a\", \"b\"} -> R]\nASSUME Accepts([a |-> 2, b |-> 3], Positive)\nI == x = <<1,2>>\nN == x' = <<1,0>>\nOK == x \\in [1..2 -> Positive]\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "invariant"
+    assert r.trace[0].state == ["<<1, 2>>"]
+    assert r.trace[1].state == ["<<1, 0>>"]
+}
+
+test "function membership checks the keys before running a range predicate" {
+    let spec = "---- MODULE Keys ----\nEXTENDS Naturals\nVARIABLE x\nFail == {n \\in Nat: 1 \\div x = n}\nI == x = 0\nN == UNCHANGED x\nOK == <<0>> \\notin [1..2 -> Fail] /\\ <<>> \\in [{} -> Fail]\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "an empty range does not suppress a bad function domain comparison" {
+    let spec = "---- MODULE BadDomain ----\nEXTENDS Naturals\nVARIABLE x\nI == x = <<1>>\nN == UNCHANGED x\nOK == x \\in [Nat -> {}]\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "error"
+    assert r.message == "Attempted to check equality of the set {1} with the value:\nNat"
+}

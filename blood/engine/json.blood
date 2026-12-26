@@ -1,0 +1,84 @@
+namespace engine
+
+priv fn raw_text(pool: Pool, id: u64) -> str {
+    std.json.decode<str>(symbol_text(pool, value_at(pool, id))) ?? ""
+}
+
+priv fn string_id(mut pool: Pool, text: str) -> u64 {
+    label(mut pool, std.json.encode(text), .Text)
+}
+
+priv fn path_arg(pool: Pool, name: str, arg: u64) -> str fails { Problem } {
+    if value_at(pool, arg).kind != .Text {
+        fail module_error("The first argument of $name should be a string, but instead it is:\n${pretty(render(pool, arg), 80)}")
+    }
+    raw_text(pool, arg)
+}
+
+priv fn json_value(mut pool: Pool, j: std.json.Value) -> u64 fails { Problem } {
+    if j.as_bool() is .Some(b) { return boolean(b) }
+    if j.as_str() is .Some(text) { return string_id(mut pool, text) }
+    if j.as_i64() is .Some(n) { return integer(n.to_i32().to_i64())? }
+    if j.as_f64() is .Some(n) { return integer(n.to_i32_sat().to_i64())? }
+    let values: Vec<u64> = []
+    if j.is_array() {
+        for i in 0..j.len() {
+            let .Some(item) = j.at_view(i) else { fail module_error("Missing array element") }
+            values.push(json_value(mut pool, item)?)
+        }
+        return tuple(mut pool, move values)
+    }
+    if j.is_object() {
+        let keys = object_keys(j)
+        for key in keys {
+            let .Some(item) = j.get_view(key) else { fail module_error("Missing object field") }
+            values.push(json_value(mut pool, item)?)
+        }
+        return record_fields(mut pool, keys, move values)?
+    }
+    fail module_error("Cannot convert ${j.encode()} to a TLA+ value")
+}
+
+priv fn json_document(mut pool: Pool, text: str) -> u64 fails { Problem } {
+    let doc = std.json.Value.parse(text) catch { _ => fail module_error("Invalid JSON") }
+    json_value(mut pool, doc)?
+}
+
+priv fn json_operator(mut pool: Pool, name: str, args: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    if name.starts_with("ToJson") {
+        let value = state_value(mut pool, args[0])?
+        if name == "ToJsonObject" && value_at(pool, value).kind == .Tuple && value_at(pool, value).items.is_empty() {
+            return string_id(mut pool, "{}")
+        }
+        let text = observed_json(pool, value)
+        return string_id(mut pool, text)
+    }
+    pool.runtime.effects += 1
+    let path = path_arg(pool, name, args[0])?
+    if name.ends_with("Deserialize") {
+        let .Some(bytes) = Host.load_file(path) else { fail module_error("Cannot read $path") }
+        let text = std.text.from_utf8(bytes) catch { _ => fail module_error("Invalid UTF-8 in $path") }
+        if name == "JsonDeserialize" { return json_document(mut pool, text)? }
+        let items: Vec<u64> = []
+        for line in text.replace("\r", "\n").split("\n") {
+            if !line.trim().is_empty() { items.push(json_document(mut pool, line)?) }
+        }
+        return tuple(mut pool, move items)
+    }
+    let kind = value_at(pool, args[1]).kind
+    let bytes: Vec<u8> = []
+    if name == "ndJsonSerialize" && kind == .Tuple {
+        let value = state_value(mut pool, args[1])?
+        for id in contents(value_at(pool, value)) {
+            bytes.push_str(observed_json(pool, id))
+            bytes.push(10)
+        }
+    } else if name == "JsonSerialize" && (kind == .Tuple || kind == .Function) {
+        let value = state_value(mut pool, args[1])?
+        bytes.push_str(observed_json(pool, value))
+    } else if name == "ndJsonSerialize" {
+        fail module_error("The second argument of $name should be a sequence, but instead it is:\n${render(pool, args[1])}")
+    } else { fail module_error("The second argument of $name should be a sequence or record, but instead it is:\n${render(pool, args[1])}") }
+    Host.save_file(path, bytes, true)?
+    2
+}

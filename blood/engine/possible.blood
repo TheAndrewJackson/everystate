@@ -1,0 +1,59 @@
+namespace engine
+
+// Run counters after ordinary constraints, before duplicate detection.
+// This also covers a step that reaches an already visited state.
+priv fn prepare_counts(mut p: Parser, mut cfg: Config, mut pool: Pool) fails { Problem } {
+    let predicates = cfg.possible.clone()
+    for name in predicates {
+        let prefix = "The possible $name specified in the configuration file\n"
+        let .Some(d) = p.model.defs.get_view(name) else {
+            if p.model.vars.contains(name) || p.model.constants.contains(name) {
+                fail config_error("${prefix}is not a defined operator.")
+            }
+            fail config_error("${prefix}is not defined in the specification.")
+        }
+        if !d.params.is_empty() { fail config_error("${prefix}requires arguments.") }
+        let level = expression_level(p.model, d.body)?
+        if level == .Temporal {
+            fail config_error("${prefix}is a temporal formula; only state- and action-level predicates are supported.")
+        }
+        let _ = string_id(mut pool, name)
+        let pred = add(mut p, Node { op: "ref", name: name.clone() })
+        let key = add(mut p, Node { op: "literal", name: std.json.encode(name) })
+        let body = add(mut p, Node { op: "ref", name: "_Track", args: [pred, key] })
+        let id = "#possible$body"
+        p.model.defs.insert(id.clone(), Definition { body })
+        if level == .Action { cfg.action_constraints.push(move id) }
+        else { cfg.constraints.push(move id) }
+    }
+}
+
+priv fn possible_counts(mut pool: Pool, op: str, args: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    sequential(mut pool)?
+    pool.runtime.contextual = true
+    pool.runtime.effects += 1
+    let key = string_id(mut pool, "s:_possible")
+    let counts = pool.runtime.registers.lookup(key) ?? tuple(mut pool, [])
+    if op == "_Counts" { return counts }
+    if op == "_PrintCounts" { return runtime_print(mut pool, [counts])? }
+    let keys = value_at(pool, counts).keys.clone()
+    let values = contents(value_at(pool, counts))
+    if op == "_CheckName" {
+        for i in 0..keys.len() {
+            if keys[i] == args[0] && number(values[i])? != 0 { return 2 }
+        }
+        let _ = runtime_print(mut pool, [counts])?
+        return 1
+    }
+    let hit = truth(args[0])?
+    let i = for j in 0..keys.len() { if keys[j] == args[1] { break j } } else { keys.len() }
+    if i == keys.len() {
+        keys.push(args[1])
+        values.push(integer(if hit { 1i64 } else { 0i64 })?)
+    } else if hit {
+        let n = number(values[i])?
+        values[i] = integer(n + 1)?
+    }
+    let updated = function_value(mut pool, move keys, move values)?
+    runtime_set(mut pool, key, updated)?
+}

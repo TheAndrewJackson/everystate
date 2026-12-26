@@ -1,0 +1,247 @@
+namespace engine
+
+priv fn cbor_head(mut bytes: Vec<u8>, kind: u8, arg: u64) {
+    let high = kind << 5
+    if arg < 24 { bytes.push(high | arg.to_u8()); return }
+    let extra: u8 = if arg <= 255 { 24 } else if arg <= 65535 { 25 } else if arg <= 4294967295 { 26 } else { 27 }
+    bytes.push(high | extra)
+    let bits = 8u64 << (extra - 24).to_u64()
+    while bits > 0 {
+        bits -= 8
+        bytes.push(((arg >> bits) & 255).to_u8())
+    }
+}
+
+// Sorting the encoded keys keeps the output independent of the order in
+// which a search interned strings or visited the members of a set.
+priv fn cbor_write(mut pool: Pool, op: str, id: u64, mut bytes: Vec<u8>) fails { Problem } {
+    let v = value_at(pool, id).to_owned()
+    match v.kind {
+        .Bool => bytes.push(if id == 1 { 244u8 } else { 245u8 })
+        .Int => {
+            if int_value(id) < 0 { cbor_head(mut bytes, 1, (-1 - int_value(id)).to_u64()) }
+            else { cbor_head(mut bytes, 0, int_value(id).to_u64()) }
+        }
+        .Atom | .Text => {
+            if v.kind == .Atom { cbor_head(mut bytes, 6, 39) }
+            let text = if v.kind == .Atom { symbol_text(pool, v) } else { raw_text(pool, id) }
+            cbor_head(mut bytes, 3, text.len())
+            bytes.push_str(text)
+        }
+        .Tuple => {
+            cbor_head(mut bytes, 4, item_count(v))
+            for item in contents(v) { cbor_write(mut pool, op, item, mut bytes)? }
+        }
+        .Naturals | .Integers | .Reals | .Anything | .Strings | .Sequence => fail module_error("$op cannot encode a special set constant:\n${render(pool, id)}")
+        _ => {
+            let mapping = v.kind == .Function
+            let record = mapping
+            let keys = if mapping { v.keys.clone() } else {
+                elements(mut pool, id) catch { _ => fail module_error("$op cannot encode an infinite set:\n${render(pool, id)}") }
+            }
+            let encoded: Vec<Vec<u8>> = []
+            let order: Vec<u64> = []
+            for i in 0..keys.len() {
+                let item: Vec<u8> = []
+                if value_at(pool, keys[i]).kind != .Text { record = false }
+                cbor_write(mut pool, op, keys[i], mut item)?
+                encoded.push(move item)
+                order.push(i)
+            }
+            order.sort_by { i, j => std.bytes.cmp(encoded[i].view_of(), encoded[j].view_of()) }
+            if record { cbor_head(mut bytes, 5, keys.len()) }
+            else {
+                cbor_head(mut bytes, 6, if mapping { 33000u64 } else { 258u64 })
+                cbor_head(mut bytes, 4, keys.len())
+            }
+            for i in order {
+                if mapping && !record { bytes.push(130) }
+                bytes.append_copy(encoded[i])
+                if mapping { cbor_write(mut pool, op, item_at(v, i), mut bytes)? }
+            }
+        }
+    }
+}
+
+priv struct Decoder {
+    bytes: Vec<u8>
+    prefix: str
+    pos: u64 = 0
+    owed: u64 = 0
+}
+
+priv fn cbor_error(d: Decoder, start: u64, message: str) -> Problem {
+    module_error("${d.prefix}: $message at byte $start.")
+}
+
+priv fn truncated(d: Decoder, start: u64) -> Problem {
+    cbor_error(d, start, "the input ends inside a CBOR data item")
+}
+
+priv fn cbor_header(mut d: Decoder) -> (u8, u64) fails { Problem } {
+    let start = d.pos
+    if start == d.bytes.len() { fail truncated(d, start) }
+    let first = d.bytes[start]
+    d.pos += 1
+    let major = first >> 5
+    let low = first & 31
+    if low == 31 && major >= 2 && major <= 5 { fail cbor_error(d, start, "indefinite-length items are not supported") }
+    if low > 27 {
+        let hex = "0123456789abcdef"
+        let i = (first >> 4).to_u64()
+        let j = (first & 15).to_u64()
+        fail cbor_error(d, start, "the initial byte 0x${hex[i..i+1]}${hex[j..j+1]} is not well-formed")
+    }
+    if low < 24 || major == 7 { return (major, low.to_u64()) }
+    let size = 1u64 << (low - 24).to_u64()
+    if size > d.bytes.len() - d.pos { fail truncated(d, start) }
+    let arg: u64 = 0
+    for _ in 0..size {
+        arg = (arg << 8) | d.bytes[d.pos].to_u64()
+        d.pos += 1
+    }
+    (major, arg)
+}
+
+// Reserve at least one byte per remaining sibling before processing the
+// current item. This also bounds allocations for malformed lengths.
+priv fn cbor_room(d: Decoder, start: u64, n: u64, width: u64) fails { Problem } {
+    let left = (d.bytes.len() - d.pos).to_i64() - d.owed.to_i64()
+    let room = left / width.to_i64()
+    if room < 0 || n > room.to_u64() { fail truncated(d, start) }
+}
+
+priv fn cbor_distinct(d: Decoder, pool: Pool, start: u64, what: str, ids: Vec<u64>) fails { Problem } {
+    let order: Vec<u64> = []
+    for i in 0..ids.len() {
+        if i > 0 {
+            comparable(pool, ids[i - 1], ids[i]) catch {
+                _ => fail cbor_error(d, start, "TLC cannot compare the ${what}s ${render(pool, ids[i - 1])} and ${render(pool, ids[i])}")
+            }
+        }
+        order.push(i)
+    }
+    order.sort_by { a, b => compare(pool, ids[a], ids[b]) }
+    for i in 1..order.len() {
+        let a = order[i - 1]
+        let b = order[i]
+        if ids[a] == ids[b] { fail cbor_error(d, start, "the $what ${render(pool, ids[a])} occurs twice") }
+        comparable(pool, ids[a], ids[b]) catch {
+            _ => {
+                let x = render(pool, if a < b { ids[a] } else { ids[b] })
+                let y = render(pool, if a < b { ids[b] } else { ids[a] })
+                fail cbor_error(d, start, "TLC cannot compare the ${what}s $x and $y")
+            }
+        }
+    }
+}
+
+priv fn cbor_read(mut d: Decoder, mut pool: Pool, depth: u64) -> u64 fails { Problem } {
+    let start = d.pos
+    if depth >= 128 { fail cbor_error(d, start, "nesting limit exceeded") }
+    let (major, n) = cbor_header(mut d)?
+    if major < 2 {
+        if n > 2147483647 {
+            let shown = if major == 0 { "$n" } else if n == 18446744073709551615 { "-18446744073709551616" } else { "-${n + 1}" }
+            fail cbor_error(d, start, "the integer $shown is outside TLC's range -2147483648..2147483647")
+        }
+        return integer(if major == 1 { -1 - n.to_i64() } else { n.to_i64() })?
+    }
+    if major == 2 { fail cbor_error(d, start, "a byte string has no TLA+ counterpart") }
+    if major == 3 {
+        cbor_room(d, start, n, 1)?
+        let text = std.text.from_utf8(d.bytes.slice(d.pos, d.pos + n)) catch {
+            _ => fail cbor_error(d, start, "a text string is not valid UTF-8")
+        }
+        d.pos += n
+        return string_id(mut pool, text)
+    }
+    if major == 7 {
+        if n == 20 || n == 21 { return boolean(n == 21) }
+        if n == 22 { fail cbor_error(d, start, "null has no TLA+ counterpart") }
+        if n == 23 { fail cbor_error(d, start, "undefined has no TLA+ counterpart") }
+        if n >= 25 { fail cbor_error(d, start, "TLC cannot represent a floating-point number") }
+        fail cbor_error(d, start, "a CBOR simple value has no TLA+ counterpart")
+    }
+    let ids: Vec<u64> = []
+    let keys: Vec<u64> = []
+    let tagged = major == 6
+    let pairs = "tag 33000 must enclose an array of [key, value] arrays"
+    let at = start
+    if tagged {
+        if n == 39 {
+            if d.pos < d.bytes.len() && d.bytes[d.pos] >> 5 != 3 { fail cbor_error(d, start, "tag 39 must enclose a text string") }
+            let id = cbor_read(mut d, mut pool, depth + 1)?
+            let name = raw_text(pool, id)
+            if pool.strings.lookup(name) is .Some(atom) && value_at(pool, atom).kind == .Atom { return atom }
+            fail module_error("${d.prefix}: the model value $name is not defined in the model at byte $start. Declare it in the .cfg or create it with TLCExt!TLCModelValue(\"$name\").")
+        }
+        if n != 258 && n != 33000 { fail cbor_error(d, start, "tag $n has no TLA+ counterpart") }
+        at = d.pos
+        let (kind, count) = cbor_header(mut d)?
+        if kind != 4 { fail cbor_error(d, start, if n == 258 { "tag 258 must enclose an array" } else { pairs }) }
+        major = if n == 258 { 4 } else { 5 }
+        n = count
+    }
+    let width = if major == 5 && !tagged { 2u64 } else { 1u64 }
+    cbor_room(d, at, n, width)?
+    d.owed += n * width
+    for _ in 0..n {
+        if major == 5 {
+            if tagged {
+                d.owed -= 1
+                let here = d.pos
+                let (kind, count) = cbor_header(mut d)?
+                if kind != 4 { fail cbor_error(d, start, pairs) }
+                cbor_room(d, here, count, 1)?
+                if count != 2 { fail cbor_error(d, start, pairs) }
+                d.owed += 2
+            }
+            d.owed -= 1
+            keys.push(cbor_read(mut d, mut pool, depth + 1)?)
+        }
+        d.owed -= 1
+        ids.push(cbor_read(mut d, mut pool, depth + 1)?)
+    }
+    if major == 5 {
+        cbor_distinct(d, pool, start, "key", keys)?
+        return function_value(mut pool, move keys, move ids)?
+    }
+    if tagged {
+        cbor_distinct(d, pool, start, "element", ids)?
+        return set_value(mut pool, move ids)?
+    }
+    tuple(mut pool, move ids)
+}
+
+priv fn cbor_operator(mut pool: Pool, name: str, args: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let file = name.starts_with("CBOR")
+    let path = ""
+    if file { pool.runtime.effects += 1; path = path_arg(pool, name, args[0])? }
+    let bytes: Vec<u8> = []
+    if name == "ToCBOR" || name == "CBORSerialize" {
+        cbor_write(mut pool, name, args[args.len() - 1], mut bytes)?
+        if file { Host.save_file(path, bytes, true)?; return 2 }
+        let ids: Vec<u64> = []
+        for byte in bytes { ids.push(integer(byte.to_i64())?) }
+        return tuple(mut pool, move ids)
+    }
+    let prefix = if file { "CBORDeserialize could not read $path" } else { name.clone() }
+    if file {
+        let .Some(data) = Host.load_file(path) else { fail module_error("$prefix: the file does not exist.") }
+        bytes = move data
+    } else {
+        let v = value_at(pool, args[0])
+        let valid = v.kind == .Tuple
+        for id in contents(v) {
+            let x = value_at(pool, id)
+            if x.kind != .Int || int_value(id) < 0 || int_value(id) > 255 { valid = false; break }
+            bytes.push(int_value(id).to_u8())
+        }
+        if !valid { fail module_error("The argument of FromCBOR should be a sequence of integers in 0..255, but instead it is:\n${pretty(render(pool, args[0]), 80)}") }
+    }
+    let d = Decoder { bytes, prefix }
+    let value = cbor_read(mut d, mut pool, 0)?
+    if d.pos != d.bytes.len() { fail cbor_error(d, d.pos, "there are bytes after the first CBOR data item") }
+    value
+}

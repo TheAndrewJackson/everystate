@@ -1,15 +1,25 @@
 namespace engine
 
 priv struct Goal {
+    resume: bool = false
     id: u64
     frame: Frame = Frame {}
     named: bool = false
     choices: u64 = 0
-    offset: u64 = 0
+    disjuncts: u64 = 0
+    order: Option<Order> = .None
+    bounds: Vec<DrawBound> = []
+    cursor: Option<Walk> = .None
+    changed: bool = false
     stutter: bool = false
 }
 
 priv struct Candidate {
+    weight: u64 = 0
+    known: u64 = 0
+    callsite: u64 = 0
+    variant: u64 = 0
+    group: u64 = 0
     row: Vec<u64>
     part: Option<u64> = .None
     action: str = ""
@@ -18,6 +28,9 @@ priv struct Candidate {
 }
 
 priv struct Branch {
+    // While present, the top goal is an iterator over this slot.
+    column: Option<u64> = .None
+    mids: Vec<Vec<u64>> = []
     candidate: Candidate
     todo: Vec<Goal>
 }
@@ -25,11 +38,20 @@ priv struct Branch {
 priv fn start(m: Model, name: str) -> Vec<Branch> fails { Problem } {
     let id = definition(m, name)?
     let candidate = Candidate { row: Vec.filled(m.vars.len(), 0), action: name.clone() }
-    [Branch { candidate, todo: [Goal { id, named: true }] }]
+    let named = if m.defs.get_view(name) is .Some(d) { !d.instance } else { true }
+    [Branch { candidate, todo: [Goal { id, named }] }]
 }
 
-priv fn keep(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, mut row: Vec<u64>, frame: Frame, unpack: bool) -> bool fails { Problem } {
+priv fn keep(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, mut row: Vec<u64>, frame: Frame, unpack: bool) -> bool needs { Host } fails { Problem } {
     let n = m.nodes[id]
+    if n.op == "substitution" {
+        if n.boundary != pool.runtime.boundary { return keep(m, mut pool, n.args[0], cur, mut row, frame, unpack)? }
+        let slot = m.vars.len() + n.shadow - 1
+        let value = eval(m, mut pool, n.args[0], cur, row, frame)?
+        if row[slot] != 0 { return equal_values(mut pool, row[slot], value)? }
+        row[slot] = value
+        return true
+    }
     if n.op == "<<" && unpack {
         for item in n.args { if !keep(m, mut pool, item, cur, mut row, frame, true)? { return false } }
         return true
@@ -37,36 +59,55 @@ priv fn keep(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, mut row: Vec<u64>
     if n.op == "local" { return keep(m, mut pool, n.args[0], cur, mut row, frame, false)? }
     if n.op == "ref" && n.args.is_empty() {
         if slot(m, n.name) is .Some(i) {
-            if row[i] != 0 && row[i] != cur[i] { return false }
+            if row[i] != 0 { return equal_values(mut pool, row[i], cur[i])? }
             row[i] = cur[i]
             return true
         }
-        let j = frame.locals.len()
-        while j > 0 {
-            j -= 1
+        if lookup_binding(frame, frame.locals.len(), n.binding) is .Some(j) {
             let binding = frame.locals[j]
-            if binding.name != n.name { continue }
-            if binding.value != 0 { return true }
-            let caller = Frame { locals: frame.locals.slice(0, binding.caller), depth: frame.depth }
-            return keep(m, mut pool, binding.expr_id, cur, mut row, caller, unpack)?
+            let .Argument { expr, limit } = binding.source else { return true }
+            let caller = Frame { locals: frame.locals.slice(0, limit), depth: frame.depth }
+            return keep(m, mut pool, expr, cur, mut row, caller, unpack)?
         }
         if m.defs.get_view(n.name) is .Some(d) && d.body < id {
-            return keep(m, mut pool, d.body, cur, mut row, frame, unpack && !d.instance)?
+            return keep(m, mut pool, d.body, cur, mut row, frame, unpack && (!d.instance || n.imported))?
         }
     }
     // Complex expressions constrain already assigned slots. Only a
     // variable or a transparent tuple above can create an assignment.
     let next_frame = frame.clone()
     next_frame.primed = true
-    eval(m, mut pool, id, cur, row, frame)? == eval(m, mut pool, id, cur, row, next_frame)?
+    let before = eval(m, mut pool, id, cur, row, frame)?
+    let after = eval(m, mut pool, id, cur, row, next_frame)?
+    equal_values(mut pool, after, before)?
 }
 
-priv fn target(m: Model, id: u64, initial: bool) -> Option<u64> {
-    let n = m.nodes[id]
-    if initial && n.op == "ref" && n.args.is_empty() { return slot(m, n.name) }
-    if !initial && n.op == "'" {
-        let base = m.nodes[n.args[0]]
-        if base.op == "ref" && base.args.is_empty() { return slot(m, base.name) }
+// A slot may be hidden behind a LET or an operator parameter. Chase
+// only transparent names, respecting the lexical scope of each argument.
+priv fn target(m: Model, id: u64, initial: bool, frame: Frame, boundary: u64) -> Option<u64> {
+    let site = id
+    let primed = false
+    let limit = frame.locals.len()
+    for _ in 0..(m.nodes.len() + limit + 1) {
+        let n = m.nodes[site]
+        if n.op == "local" { site = n.args[0]; continue }
+        if n.op == "'" && !initial && !primed { primed = true; site = n.args[0]; continue }
+        if n.op == "substitution" {
+            if n.boundary == boundary && primed { return .Some(m.vars.len() + n.shadow - 1) }
+            site = n.args[0]
+            continue
+        }
+        if n.op != "ref" || !n.args.is_empty() { return .None }
+        if lookup_binding(frame, limit, n.binding) is .Some(i) {
+            let binding = frame.locals[i]
+            let .Argument { expr, limit: visible } = binding.source else { return .None }
+            limit = visible
+            site = expr
+            continue
+        }
+        if m.defs.get_view(n.name) is .Some(d) { site = d.body; continue }
+        if initial || primed { return slot(m, n.name) }
+        return .None
     }
     .None
 }
@@ -76,31 +117,181 @@ priv fn push_goal(mut b: Branch, id: u64, frame: Frame, named: bool) {
 }
 
 // One continuation for the remaining choices, independent of domain size.
-priv fn choose_next(pool: Pool, mut b: Branch, mut pending: Vec<Branch>, g: Goal, set: u64) -> Option<u64> {
-    let choices = pool.values[set].items
-    if g.offset >= choices.len() { return .None }
-    if g.offset + 1 < choices.len() {
+priv fn choose_next(mut pool: Pool, mut b: Branch, mut pending: Vec<Branch>, mut g: Goal, set: u64) -> Option<u64> fails { Problem } {
+    if pool.runtime.generating {
+        let draw = if g.order is .Some(saved) { saved } else {
+            let size = indexed_count(mut pool, set)?
+            if size == 0 { return .None }
+            order(mut pool.runtime, size)
+        }
+        let rank = draw_index(mut draw)
+        if draw.used < 2 * draw.size {
+            let other = b.clone()
+            other.todo.push(Goal { id: g.id, frame: g.frame.clone(), named: g.named, choices: set, order: .Some(draw) })
+            pending.push(move other)
+        }
+        return .Some(at_rank(mut pool, set, rank)?)
+    }
+    let cursor = std.mem.replace(mut g.cursor, .None) ?? walk(mut pool, set)?
+    let value = walk_next(mut pool, mut cursor)?
+    if !cursor.done {
         let other = b.clone()
-        other.todo.push(Goal { id: g.id, frame: g.frame.clone(), named: g.named, choices: set, offset: g.offset + 1 })
+        other.todo.push(Goal { id: g.id, frame: g.frame.clone(), named: g.named, choices: set, cursor: .Some(cursor) })
         pending.push(move other)
     }
-    .Some(choices[g.offset])
+    value
 }
 
-priv fn evaluate_goal(m: Model, mut pool: Pool, id: u64, initial: bool, cur: Vec<u64>, row: Vec<u64>, frame: Frame) -> u64 fails { Problem } {
+priv fn evaluate_goal(m: Model, mut pool: Pool, id: u64, initial: bool, cur: Vec<u64>, row: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    if initial && initial_part(pool.predicates, id, frame) is .Some(part) && strict_row(pool, row) {
+        let parts = std.mem.replace(mut pool.predicates.parts, [])
+        let result = try initial_test(m, mut pool, mut parts[part], row, frame)
+        pool.predicates.parts = move parts
+        return match move result { .Ok(value) => value, .Err(e) => fail e }
+    }
     if initial { eval(m, mut pool, id, row, row, frame)? }
-    else { eval(m, mut pool, id, cur, row, frame)? }
+    else if pool.guards.enabled && !pool.guards.active && pool.guards.plans.contains(id) {
+        guard_value(m, mut pool, id, cur, row, frame)?
+    } else { eval(m, mut pool, id, cur, row, frame)? }
+}
+
+// The last column of an initial product often has a selective guard.
+// Keep one continuation for that column and copy only accepted rows.
+// A product cursor constructs each value on demand. Only a rejected
+// and unobserved value may be released before the next trial.
+priv fn last_column(m: Model, mut pool: Pool, mut b: Branch, index: u64) -> Option<Candidate> needs { Host } fails { Problem } {
+    let plan: Option<u64> = if b.todo.len() == 2 { initial_part(pool.predicates, b.todo[0].id, b.todo[0].frame) } else { .None }
+    let parts = std.mem.replace(mut pool.predicates.parts, [])
+    let result = try next_initial(m, mut pool, mut b, index, mut parts, plan)
+    pool.predicates.parts = move parts
+    match move result { .Ok(candidate) => candidate, .Err(e) => fail e }
+}
+
+priv fn next_initial(m: Model, mut pool: Pool, mut b: Branch, index: u64, mut parts: Vec<PredicatePart>, plan: Option<u64>) -> Option<Candidate> needs { Host } fails { Problem } {
+    let top = b.todo.len() - 1
+    let .Some(cursor) = std.mem.replace(mut b.todo[top].cursor, .None) else { fail evaluation("Missing initial choice") }
+    while !cursor.done {
+        let mark = next_id(pool)
+        let .Some(value) = walk_next(mut pool, mut cursor)? else { break }
+        b.candidate.row[index] = value
+        if top != 0 {
+            let guard = b.todo[0]
+            let answer = if plan is .Some(part) && strict_row(pool, b.candidate.row) {
+                initial_test(m, mut pool, mut parts[part], b.candidate.row, guard.frame)?
+            } else {
+                eval(m, mut pool, guard.id, b.candidate.row, b.candidate.row, guard.frame)?
+            }
+            if !predicate_value(pool, answer, m.nodes[guard.id].location)? {
+                pool.runtime.rejected_initial += 1
+                b.candidate.row[index] = 0
+                release_trial(mut pool, mark)
+                continue
+            }
+        }
+        if cursor.done { b.column = .None }
+        else { b.todo[top].cursor = .Some(cursor) }
+        return .Some(b.candidate.clone())
+    }
+    b.column = .None
+    .None
+}
+
+priv fn last_unbound(row: Vec<u64>, index: u64) -> bool {
+    for i in 0..row.len() { if i != index && row[i] == 0 { return false } }
+    true
+}
+
+// Operator arguments are suspended in their caller. Expand them as goals
+// until the row is complete. A Boolean evaluation here could collapse
+// several successful alternatives to one.
+priv fn expand_call(m: Model, g: Goal, mut candidate: Candidate) -> Option<Goal> fails { Problem } {
+    let n = m.nodes[g.id]
+    if n.op == "invoke" {
+        let args = n.args.slice(1, n.args.len())
+        let op = operator(m, g.frame, n.args[0], g.frame.locals.len())?
+        let nested = invoke(m, g.frame, op, args, false)?
+        let named = g.named && !(args.any { arg => depends_on_state(m, arg) })
+        if g.named {
+            candidate.action = n.name.clone()
+            candidate.callsite = g.id + 1
+            if named {
+                candidate.part = .None
+                candidate.args = args
+                candidate.scope = g.frame.clone()
+            } else {
+                candidate.args.clear()
+                candidate.part = .Some(g.id)
+            }
+        }
+        return .Some(Goal { id: op.body, frame: nested, named })
+    }
+    let .Some(pos) = lookup_binding(g.frame, g.frame.locals.len(), n.binding) else { return .None }
+    let binding = g.frame.locals[pos]
+    let .Argument { expr, limit } = binding.source else { return .None }
+    if n.args.is_empty() {
+        let caller = Frame { locals: g.frame.locals.slice(0, limit), depth: g.frame.depth }
+        return .Some(Goal { id: expr, frame: caller, named: g.named })
+    }
+    let op = operator(m, g.frame, expr, limit)?
+    let nested = invoke(m, g.frame, op, n.args, false)?
+    .Some(Goal { id: op.body, frame: nested, named: g.named })
 }
 
 // Return one successor at a time. A violation must stop evaluation before
 // a later alternative can throw, even within a single disjunction.
-priv fn advance(m: Model, mut pool: Pool, cur: Vec<u64>, initial: bool, mut pending: Vec<Branch>, complete: bool) -> Option<Candidate> fails { Problem } {
+priv fn advance(m: Model, mut pool: Pool, original: Vec<u64>, initial: bool, mut pending: Vec<Branch>, complete: bool) -> Option<Candidate> needs { Host } fails { Problem } {
     while !pending.is_empty() {
+        let top = pending.len() - 1
+        if initial && pending[top].column is .Some(index) {
+            let result = last_column(m, mut pool, mut pending[top], index)?
+            if pending[top].column.is_none() { pending.truncate(top) }
+            if result.is_some() { return result }
+            continue
+        }
         let .Some(b) = (try pending.pop()).ok() else { break }
         let valid = true
+        let trial: u64 = 0
+        let remaining: u64 = 0
         while !b.todo.is_empty() {
+            if b.candidate.weight != 0 {
+                if pool.count_budget == 0 { fail evaluation("Enumerate the guard incrementally") }
+                pool.count_budget -= 1
+            }
             let .Some(g) = (try b.todo.pop()).ok() else { break }
+            if g.resume { let _ = b.mids.pop() ?? []; continue }
+            let cur = if b.mids.is_empty() { original } else { b.mids[b.mids.len() - 1] }
             let n = m.nodes[g.id]
+            if n.op == "\\cdot" {
+                if !pool.runtime.cdot { fail evaluation("The current version of TLC does not support action composition.  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property.") }
+                if initial { fail evaluation("Action composition requires a current state.") }
+                let first: Vec<Branch> = [Branch {
+                    candidate: Candidate { row: Vec.filled(m.vars.len(), 0) }
+                    todo: [Goal { id: n.args[0], frame: g.frame.clone() }]
+                }]
+                let start = pending.len()
+                while advance(m, mut pool, cur, false, mut first, false)? is .Some(mid) {
+                    if mid.row.contains(0) { fail evaluation("The first action of an action composition (\\cdot) does not completely specify the intermediate state.") }
+                    let second = b.clone()
+                    second.mids.push(move mid.row)
+                    second.todo.push(Goal { id: g.id, resume: true })
+                    push_goal(mut second, n.args[1], g.frame, false)
+                    pending.push(move second)
+                }
+                // Only the right operand sees the intermediate state. The
+                // remaining conjuncts resume at the original source row.
+                if pool.runtime.enabled_depth == 0 { pool.runtime.intermediate += pending.len() - start }
+                let stop = pending.len()
+                for i in 0..((stop - start) / 2) { pending.swap(start + i, stop - 1 - i) }
+                valid = false
+                break
+            }
+            // Once all slots are bound a disjunction or an existential is
+            // one Boolean test, even when more than one choice satisfies it.
+            if (complete || pool.runtime.enabled_depth > 0) && !g.stutter && !b.candidate.row.contains(0) {
+                let holds = evaluate_goal(m, mut pool, g.id, initial, cur, b.candidate.row, g.frame)?
+                if !predicate_value(pool, holds, m.nodes[g.id].location)? { valid = false; break }
+                continue
+            }
             if g.named && !n.location.is_empty() && n.op != "ref" { b.candidate.part = .Some(g.id) }
             if n.op == "local" {
                 if g.named { b.candidate.action = n.name.clone() }
@@ -109,10 +300,45 @@ priv fn advance(m: Model, mut pool: Pool, cur: Vec<u64>, initial: bool, mut pend
             }
             if n.op == "/\\" {
                 let i = n.args.len()
-                while i > 0 { i -= 1; push_goal(mut b, n.args[i], g.frame, false) }
+                while i > 0 { i -= 1; push_goal(mut b, n.args[i], g.frame, pool.runtime.replay && g.named && n.args.len() == 1) }
                 continue
             }
             if n.op == "\\/" {
+                if pool.runtime.enabled_depth > 0 && !initial && level_number(checked_level(m, mut pool, g.id)?) <= 1 {
+                    let holds = evaluate_goal(m, mut pool, g.id, initial, cur, b.candidate.row, g.frame)?
+                    if !predicate_value(pool, holds, m.nodes[g.id].location)? { valid = false; break }
+                    continue
+                }
+                if pool.runtime.generating {
+                    // Infix choices associate to the left. Draw between the
+                    // final alternative and the prefix, descending only if
+                    // the prefix is visited. Lists instead use one draw.
+                    if n.infix {
+                        let size = if g.disjuncts == 0 { n.args.len() } else { g.disjuncts }
+                        let pick = below(mut pool.runtime, 2)
+                        let _ = random_stride(mut pool.runtime)
+                        let left = if size == 2 { Goal { id: n.args[0], frame: g.frame.clone(), named: g.named } }
+                            else { Goal { id: g.id, disjuncts: size - 1, frame: g.frame.clone(), named: g.named } }
+                        let right = Goal { id: n.args[size - 1], frame: g.frame.clone(), named: g.named }
+                        let other = b.clone()
+                        if pick == 0 { b.todo.push(left); other.todo.push(right) }
+                        else { b.todo.push(right); other.todo.push(left) }
+                        pending.push(move other)
+                        continue
+                    }
+                    let size = n.args.len()
+                    let at = below(mut pool.runtime, size)
+                    let jump = random_stride(mut pool.runtime)
+                    let pos = size
+                    while pos > 1 {
+                        pos -= 1
+                        let other = b.clone()
+                        push_goal(mut other, n.args[(at + pos * jump) % size], g.frame, g.named)
+                        pending.push(move other)
+                    }
+                    push_goal(mut b, n.args[at], g.frame, g.named)
+                    continue
+                }
                 let i = n.args.len()
                 while i > 1 {
                     i -= 1
@@ -121,6 +347,18 @@ priv fn advance(m: Model, mut pool: Pool, cur: Vec<u64>, initial: bool, mut pend
                     pending.push(move other)
                 }
                 push_goal(mut b, n.args[0], g.frame, g.named)
+                continue
+            }
+            if n.op == "angle" && !initial {
+                if g.changed {
+                    let primed = g.frame.clone()
+                    primed.primed = true
+                    let before = eval(m, mut pool, n.args[1], cur, b.candidate.row, g.frame)?
+                    if before == eval(m, mut pool, n.args[1], cur, b.candidate.row, primed)? { valid = false; break }
+                } else {
+                    b.todo.push(Goal { id: g.id, frame: g.frame.clone(), changed: true })
+                    push_goal(mut b, n.args[0], g.frame, false)
+                }
                 continue
             }
             if n.op == "box" && !initial && !g.stutter {
@@ -135,16 +373,59 @@ priv fn advance(m: Model, mut pool: Pool, cur: Vec<u64>, initial: bool, mut pend
                 if !keep(m, mut pool, arg, cur, mut b.candidate.row, g.frame, true)? { valid = false; break }
                 continue
             }
+            if n.op == "[" && !n.field {
+                let operand = m.nodes[n.args[0]]
+                let site = n.args[0]
+                let caller = g.frame.locals.len()
+                if operand.op == "local" { site = operand.args[0] }
+                if operand.op == "ref" && lookup_binding(g.frame, caller, operand.binding) is .Some(j) {
+                    let actual = g.frame.locals[j]
+                    if actual.source is .Argument { expr, limit } { site = expr; caller = limit }
+                }
+                let fn_node = m.nodes[site]
+                if fn_node.op == "function" && !fn_node.recursive.is_empty() {
+                    // Every satisfying binding in a recursive action body
+                    // contributes a successor, even if two rows coincide.
+                    let value = evaluate_goal(m, mut pool, n.args[1], initial, cur, b.candidate.row, g.frame)?
+                    let owner = Frame { locals: g.frame.locals.slice(0, caller), depth: g.frame.depth }
+                    if b.candidate.weight != 0 {
+                        b.candidate.weight *= recursive_count(m, mut pool, site, value, owner, cur)?
+                        if b.candidate.weight == 0 { valid = false; break }
+                        if b.candidate.weight >= 4096 { fail evaluation("Enumerate a large disjunction") }
+                        continue
+                    }
+                    let domain = evaluate_goal(m, mut pool, fn_node.args[0], initial, cur, b.candidate.row, owner)?
+                    if !member(mut pool, value, domain)? { fail evaluation("Function argument outside the domain") }
+                    let scope = recursive_scope(m, fn_node, site, owner)?
+                    let nested = bind_pattern(m, pool, scope, fn_node, value)?
+                    push_goal(mut b, fn_node.args[1], nested, false)
+                    continue
+                }
+            }
+            if (n.op == "ref" || n.op == "invoke") && expand_call(m, g, mut b.candidate)? is .Some(next) {
+                b.todo.push(move next)
+                continue
+            }
             if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
                 let nested = call(g.frame, d, n.args)?
                 if g.named {
                     b.candidate.action = n.name.clone()
                     b.candidate.part = .None
+                    b.candidate.callsite = g.id + 1
                     b.candidate.args = n.args.clone()
                     b.candidate.scope = g.frame.clone()
                 }
-                push_goal(mut b, d.body, nested, g.named)
+                let dynamic = !pool.runtime.replay && g.named && (n.args.any { arg => depends_on_state(m, arg) })
+                if dynamic {
+                    b.candidate.args.clear()
+                    b.candidate.part = .Some(g.id)
+                }
+                let named = g.named && (pool.runtime.replay || !d.instance) && !dynamic
+                push_goal(mut b, d.body, nested, named)
                 continue
+            }
+            if n.case_branch && pool.runtime.generating {
+                fail Problem { exit: 255, message: unexpected("UnsupportedOperationException", "Probabilistic evaluation of next-state relation not implemented for CASE yet.") }
             }
             if n.op == "IF" || n.op == "=>" {
                 let yes = truth(evaluate_goal(m, mut pool, n.args[0], initial, cur, b.candidate.row, g.frame)?)?
@@ -153,46 +434,104 @@ priv fn advance(m: Model, mut pool: Pool, cur: Vec<u64>, initial: bool, mut pend
                 continue
             }
             if n.op == "\\E" || n.op == "\\A" {
-                if initial && !b.candidate.row.contains(0) {
-                    if !truth(evaluate_goal(m, mut pool, g.id, initial, cur, b.candidate.row, g.frame)?)? { valid = false; break }
+                if pool.runtime.generating && n.op == "\\E" {
+                    if !generate_binding(m, mut pool, cur, g, mut b, mut pending)? { valid = false; break }
                     continue
                 }
                 let set = g.choices
+                if set == 0 && n.op == "\\E" && m.nodes[n.args[0]].op == ".." {
+                    // Keep just the endpoints of a moving range. Interning
+                    // every sliding window would retain a set per state.
+                    let range = m.nodes[n.args[0]]
+                    let a = evaluate_goal(m, mut pool, range.args[0], initial, cur, b.candidate.row, g.frame)?
+                    let z = evaluate_goal(m, mut pool, range.args[1], initial, cur, b.candidate.row, g.frame)?
+                    let size = number(z)? - number(a)? + 1
+                    if size <= 0 { valid = false; break }
+                    set = a
+                    g.cursor = .Some(Walk { set, positions: .Span, end: size.to_u64() })
+                }
                 if set == 0 {
                     let domain = evaluate_goal(m, mut pool, n.args[0], initial, cur, b.candidate.row, g.frame)?
-                    set = enumerable(mut pool, domain)?
+                    set = domain
                 }
                 if n.op == "\\E" {
-                    let .Some(value) = choose_next(pool, mut b, mut pending, g, set) else { valid = false; break }
-                    let named = g.named && !depends_on_state(m, n.args[0])
-                    push_goal(mut b, n.args[1], bind_pattern(pool, g.frame, n, value)?, named)
+                    let mark = next_id(pool)
+                    let .Some(value) = choose_next(mut pool, mut b, mut pending, mut g, set)? else { valid = false; break }
+                    if value == mark { trial = mark; remaining = pending.len() }
+                    let named = g.named && !stateful(m, mut pool, n.args[0])
+                    if named { b.candidate.variant = value }
+                    push_goal(mut b, n.args[1], bind_pattern(m, pool, g.frame, n, value)?, named)
                     continue
                 }
-                let xs = pool.values[set].items
+                let xs = elements(mut pool, set) catch {
+                    e => {
+                        if e.message == "Attempted to construct a set with too many elements (>1000000)." { e.location = m.nodes[n.args[0]].location.clone() }
+                        fail e
+                    }
+                }
                 let i = xs.len()
                 while i > 0 {
                     i -= 1
-                    let nested = bind_pattern(pool, g.frame, n, xs[i])?
+                    let nested = bind_pattern(m, pool, g.frame, n, xs[i])?
                     push_goal(mut b, n.args[1], nested, false)
                 }
                 continue
             }
-            if (n.op == "=" || n.op == "\\in") && target(m, n.args[0], initial) is .Some(index) && b.candidate.row[index] == 0 {
-                let rhs = if g.choices != 0 { g.choices } else { evaluate_goal(m, mut pool, n.args[1], initial, cur, b.candidate.row, g.frame)? }
-                if n.op == "=" { b.candidate.row[index] = rhs }
+            if (n.op == "=" || n.op == "\\in" || n.op == "\\subseteq") && target(m, n.args[0], initial, g.frame, pool.runtime.boundary) is .Some(index) && b.candidate.row[index] == 0 {
+                let source = m.nodes[n.args[1]]
+                let filter = n.op == "\\in" && source.op == "filter" && (m.nodes[source.args[0]].op == "SUBSET" || m.nodes[source.args[0]].name == "kSubset")
+                let base = if filter { source.args[0] } else { n.args[1] }
+                let rhs = if g.choices != 0 { g.choices } else { evaluate_goal(m, mut pool, base, initial, cur, b.candidate.row, g.frame)? }
+                if n.op == "=" {
+                    b.candidate.row[index] = rhs
+                }
                 else {
-                    let set = enumerable(mut pool, rhs)?
-                    let .Some(value) = choose_next(pool, mut b, mut pending, g, set) else { valid = false; break }
+                    let set = if n.op == "\\subseteq" && g.choices == 0 { intern(mut pool, Value { kind: .Power, items: [rhs] }) } else { rhs }
+                    if initial && complete && pool.optimized && !pool.runtime.generating && !filter &&
+                        (b.todo.is_empty() || (b.todo.len() == 1 && !b.todo[0].resume && !b.todo[0].stutter && m.nodes[b.todo[0].id].op != "\\cdot")) &&
+                        last_unbound(b.candidate.row, index) {
+                        let cursor = std.mem.replace(mut g.cursor, .None) ?? walk(mut pool, set)?
+                        if cursor.end >= 16 && b.todo.len() == 1 { plan_initial(m, mut pool, b.todo[0]) }
+                        g.cursor = .Some(cursor)
+                        b.column = .Some(index)
+                        b.todo.push(move g)
+                        break
+                    }
+                    let mark = next_id(pool)
+                    let .Some(value) = choose_next(mut pool, mut b, mut pending, mut g, set)? else { valid = false; break }
+                    if value == mark { trial = mark; remaining = pending.len() }
+                    if filter {
+                        let nested = bind_pattern(m, pool, g.frame, source, value)?
+                        if !truth(evaluate_goal(m, mut pool, source.args[1], initial, cur, b.candidate.row, nested)?)? {
+                            valid = false
+                            break
+                        }
+                    }
                     b.candidate.row[index] = value
                 }
                 continue
             }
-            if !truth(evaluate_goal(m, mut pool, g.id, initial, cur, b.candidate.row, g.frame)?)? { valid = false; break }
+            let holds = evaluate_goal(m, mut pool, g.id, initial, cur, b.candidate.row, g.frame)?
+            if !predicate_value(pool, holds, m.nodes[g.id].location)? { valid = false; break }
         }
+        if b.column.is_some() { pending.push(move b); continue }
         if valid {
-            if complete && b.candidate.row.contains(0) { fail evaluation("State is not completely specified") }
+            if complete && b.candidate.row.contains(0) {
+                let missing: Vec<str> = []
+                for i in 0..m.vars.len() {
+                    if b.candidate.row[i] == 0 { missing.push(m.vars[i].clone()) }
+                }
+                let variables = std.text.join(missing, ", ")
+                let reason = if missing.len() == 1 { "variable is" } else { "variables are" }
+                let problem = evaluation("The following $reason not defined: $variables.")
+                problem.incomplete = b.candidate.action.clone()
+                fail problem
+            }
             return .Some(b.candidate)
         }
+        if initial && !b.candidate.row.contains(0) { pool.runtime.rejected_initial += 1 }
+        // A branch created after the choice may still reference it.
+        if trial != 0 && remaining == pending.len() { release_trial(mut pool, trial) }
     }
     .None
 }

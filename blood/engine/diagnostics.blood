@@ -1,0 +1,161 @@
+namespace engine
+
+priv fn describe(e: Problem) -> str {
+    if e.location.is_empty() || e.message.ends_with(e.location) { return e.message.clone() }
+    "${e.message}\n(evaluating the expression at ${e.location})"
+}
+
+// Only expand small functions whose expressions can be printed without
+// invoking another definition or forcing a suspended argument.
+priv fn printable_function(m: Model, body: u64, frame: Frame) -> bool {
+    let pending: Vec<u64> = [body]
+    let budget: u64 = 80
+    while !pending.is_empty() {
+        if budget == 0 { return false }
+        budget -= 1
+        let i = pending.pop() ?? body
+        let n = m.nodes[i]
+        match n.op {
+            "literal" | "atom" | "+" | "-" | "*" | "%" | "\\div" | "negative" | "<<" | "{" => {}
+            "\\X" => {
+                let size = 1u64
+                for factor in n.args {
+                    let range = m.nodes[factor]
+                    if range.op != ".." { return false }
+                    let end = std.num.parse_u64(m.nodes[range.args[1]].name) ?? 128
+                    if end > 127 { return false }
+                    size *= end + 1
+                    if size > 128 { return false }
+                }
+            }
+            "image" => {
+                if m.nodes[n.args[0]].op != ".." { return false }
+            }
+            "SUBSET" => {
+                let base = m.nodes[n.args[0]]
+                if base.op != "ref" || (base.name != "Int" && base.name != "Nat") { return false }
+            }
+            ".." => {
+                let a = std.num.parse_u64(m.nodes[n.args[0]].name) ?? 1000
+                let b = std.num.parse_u64(m.nodes[n.args[1]].name) ?? 1000
+                if a > 128 || b > 128 { return false }
+            }
+            "ref" => {
+                if !n.args.is_empty() || m.defs.contains(n.name) { return false }
+                if lookup_binding(frame, frame.locals.len(), n.binding) is .Some(pos) && !(frame.locals[pos].source is .Strict { .. }) { return false }
+            }
+            _ => return false
+        }
+        for arg in n.args { pending.push(arg) }
+    }
+    true
+}
+
+priv fn outside_domain(m: Model, mut pool: Pool, id: u64, key: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> Problem {
+    let n = m.nodes[id]
+    let argument = pretty(render(pool, key), 80)
+    if !n.widths.is_empty() {
+        return evaluation("Attempted to apply function to argument $argument, which is not in the domain of the function.")
+    }
+    let f = "<lazy function>"
+    let domain_node = m.nodes[n.args[0]]
+    let small = printable_function(m, n.args[0], frame)
+    if domain_node.op == ".." && printable_function(m, domain_node.args[0], frame) && printable_function(m, domain_node.args[1], frame) {
+        let lo = provide { Host.Silent } { eval(m, mut pool, domain_node.args[0], cur, nxt, frame) ?? 0 }
+        let hi = provide { Host.Silent } { eval(m, mut pool, domain_node.args[1], cur, nxt, frame) ?? 0 }
+        small = is_integer(lo) && is_integer(hi) && int_value(hi) - int_value(lo) <= 128
+    }
+    if small && printable_function(m, n.args[1], frame) {
+        let previous = pool.lazy
+        pool.lazy = false
+        let value = provide { Host.Silent } { eval(m, mut pool, id, cur, nxt, frame) ?? 0 }
+        pool.lazy = previous
+        if value != 0 && value_at(pool, value).kind != .Lazy { f = pretty(render(pool, value), 80) }
+    }
+    let error = evaluation("In applying the function\n$f,\nthe first argument is:\n$argument\nwhich is not in its domain.\n")
+    if f != "<lazy function>" { error.application = .Some((id, move f)) }
+    error
+}
+
+priv fn field_error(pool: Pool, record: u64, key: u64, n: Node) -> Problem {
+    let f = pretty(render(pool, record), 80)
+    let x = raw_text(pool, key)
+    let message = if f.starts_with("[") { "Attempted to access nonexistent field '$x' of record\n$f" }
+        else { "Attempted to select field '$x' from the non-record value $f" }
+    Problem { exit: 75, location: n.location.clone(), message }
+}
+
+priv fn application_error(pool: Pool, id: u64, key: u64) -> Problem {
+    let f = pretty(render(pool, id), 80)
+    let x = pretty(render(pool, key), 80)
+    if value_at(pool, id).kind == .Tuple {
+        return Problem { exit: 75, at_call: true, message: "Attempted to apply tuple\n$f\nto integer $x which is out of domain." }
+    }
+    if value_at(pool, id).kind == .Function {
+        return Problem { exit: 75, at_call: true, message: "Attempted to apply function:\n$f\nto argument $x, which is not in the domain of the function." }
+    }
+    evaluation("A non-function ($f) was applied as a function.")
+}
+
+// TLC expands the failed state again to obtain a diagnostic. The original
+// witness and generated count survive. Already visited successors skip
+// invariants on this pass, so a later error can determine the exit code.
+priv fn retry_step(m: Model, cfg: Config, mut s: Search, parent: u64) needs { Host } fails { Problem } {
+    let cur = state_row(s.states, parent - 1)
+    let level = state_depth(s.states, parent - 1)
+    let pending = start(m, cfg.next)?
+    let added: Set<Vec<u8>> = Set.new()
+    let empty = Vec.filled<u64>(m.vars.len(), 0)
+    if s.pool.runtime.contextual { clear_contexts(mut s.pool.local_values) }
+    while true {
+        s.pool.runtime.level = level
+        let .Some(c) = advance(m, mut s.pool, cur, false, mut pending, true)? else { break }
+        s.pool.runtime.level = level + 1
+        let group = coverage_group(m, s.result.coverage, c)
+        if group != 0 { s.result.coverage[group].generated += 1 }
+        let allowed = admissible_state(m, cfg, mut s.pool, c.row, cur, empty, false)?
+        let fresh = true
+        if allowed {
+            let key = identity(m, cfg, mut s.pool, mut s.sym, c.row)?
+            fresh = find_state(mut s, key, c.row).found == 0 && added.insert(row_bytes(key))
+            if fresh {
+                s.result.distinct += 1
+                if group != 0 { s.result.coverage[group].distinct += 1 }
+            }
+        }
+        if fresh {
+            if !violated(m, mut s.pool, cfg.invariants, c.row, empty)?.is_empty() { return }
+            for prop in cfg.always {
+                if !property_holds(m, mut s.pool, prop, c.row, empty)? { return }
+            }
+        }
+        s.pool.runtime.level = level
+        for prop in cfg.steps {
+            if !property_holds(m, mut s.pool, prop, cur, c.row)? { return }
+        }
+        if fresh && allowed { s.result.queue += 1 }
+    }
+}
+
+priv fn failed_predicate(m: Model, cfg: Config, mut s: Search, parent: u64, c: Candidate, e: Problem, name: str, action: bool, admissible: bool) needs { Host } {
+    if parent == 0 {
+        failed_candidate(m, mut s, parent, c, e)
+        return
+    }
+    if e.deep {
+        let state = state_at(s.states, parent - 1)
+        failed_candidate(m, mut s, state.parent, saved_candidate(s.transitions, state), e)
+        s.result.exit = 255
+        return
+    }
+    failed_candidate(m, mut s, parent, c, e)
+    s.result.message = if action { "Evaluating action property $name failed.\n${describe(e)}" }
+        else { "Evaluating invariant $name failed.\n${e.message}" }
+    s.result.invariant_error = !action
+    if !admissible && !action && !e.location.is_empty() && m.defs.get_view(name) is .Some(d) {
+        s.result.positions.push(e.location.clone())
+        if !d.location.is_empty() && d.location != e.location { s.result.positions.push(d.location.clone()) }
+    }
+    s.result.exit = if action { 13 } else { 76 }
+    retry_step(m, cfg, mut s, parent) catch { thrown => { s.result.exit = thrown.exit } }
+}

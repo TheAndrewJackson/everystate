@@ -1,0 +1,96 @@
+namespace engine
+
+// Collect each procedure once, in the order in which this process can
+// call it. Recursive calls add no further fairness requirements.
+priv fn called_by(a: Algorithm, ops: Vec<Instruction>, mut found: Vec<u64>) {
+    for op in ops {
+        if op.kind == "call" {
+            let i = procedure_index(a, op.variable)
+            if !found.contains(i) { found.push(i) }
+        }
+        for branch in op.branches { called_by(a, a.nested[branch], mut found) }
+    }
+}
+
+priv fn fair_clauses(a: Algorithm, ctx: PcalProcess, caller: PcalProcess, suffix: str, member: str, mut calls: Vec<u64>) -> Vec<str> {
+    let strength = caller.fair
+    let name = ctx.name
+    let flat: Vec<Block> = []
+    collect_actions(a, ctx.blocks, "Done", mut flat)
+    let minus: Vec<str> = []
+    let plus: Vec<str> = []
+    for block in flat {
+        called_by(a, block.statements, mut calls)
+        let mode = a.modifiers.lookup(block.label) ?? ""
+        if mode == "-" { minus.push(std.json.encode(block.label)) }
+        if mode == "+" && strength == "WF" { plus.push("SF_vars(${block.label}$suffix)") }
+    }
+    let guard = if minus.len() == 1 { "(pc[$member] # ${minus[0]}) /\\ " }
+        else if minus.is_empty() { "" }
+        else { "(pc[$member] \\notin {${std.text.join(minus, ", ")}}) /\\ " }
+    let result: Vec<str> = ["${strength}_vars($guard$name$suffix)"]
+    for term in move plus { result.push(move term) }
+    result
+}
+
+priv fn process_fairness(a: Algorithm, ctx: PcalProcess, domain: str, suffix: str) -> str {
+    let single = ctx.binding == "="
+    let named = single && domain.contains("\n")
+    let prefix = if !single { "\\A self \\in $domain : " }
+        else if named { "LET self == $domain\n           IN " }
+        else { "" }
+    let member = if single && !named { "$domain" } else { "self" }
+    let calls: Vec<u64> = []
+    let clauses: Vec<Vec<str>> = []
+    clauses.push(fair_clauses(a, ctx, ctx, suffix, member, mut calls))
+    let i: u64 = 0
+    while i < calls.len() {
+        let callee = a.procedures[calls[i]]
+        clauses.push(fair_clauses(a, callee, ctx, "($member)", member, mut calls))
+        i += 1
+    }
+    let start = if named { 14u64 } else { 11 + prefix.len() }
+    let lines: Vec<str> = []
+    let width = if named { start } else { 11u64 }
+    for i in 0..clauses.len() {
+        let line = std.text.join(clauses[i], " /\\ ")
+        width += line.len()
+        if i == 0 && clauses[i].len() > 1 { width -= 4 }
+        lines.push(move line)
+    }
+    let joined = std.text.join(lines, " /\\ ")
+    if width <= a.width || (lines.len() == 1 && clauses[0].len() == 1) { return "$prefix$joined" }
+    let pad = std.text.repeat(" ", start)
+    let out = "$prefix"
+    for i in 0..lines.len() {
+        if i == 1 { out.push("\n") }
+        if i != 0 { out.push(pad) }
+        if start + 3 + lines[i].len() <= a.width {
+            out.push("/\\ ${lines[i]}")
+            if i != 0 { out.push("\n") }
+        } else {
+            let group = clauses[i]
+            out.push("/\\ ${group[0]}")
+            if group.len() > 1 { out.push("\n$pad/\\ ${std.text.join(group.slice(1, group.len()), " /\\ ")}") }
+        }
+    }
+    out.trim_end().clone()
+}
+
+// The same multi-line process id can occur at a different column in
+// each action. Reindent continuation lines relative to the insertion.
+priv fn align_domain(text: str, domain: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    let lines = domain.split("\n")
+    while (try std.text.find_from(text, domain, pos)) is .Ok(start) {
+        out.push(text[pos..start])
+        let offset = out.len()
+        while offset > 0 && out.byte(offset - 1) != '\n' { offset -= 1 }
+        let pad = std.text.repeat(" ", out.len() - offset)
+        out.push(std.text.join(lines, "\n$pad"))
+        pos = start + domain.len()
+    }
+    out.push(text[pos..text.len()])
+    out
+}

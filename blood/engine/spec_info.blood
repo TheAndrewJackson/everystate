@@ -1,0 +1,55 @@
+namespace engine
+
+priv fn metadata(m: Model, mut pool: Pool, name: str, at: str) -> u64 fails { Problem } {
+    let title = if name.starts_with("#") { "Action" } else { name.clone() }
+    action_record(m, mut pool, title, "$title $at", [])?
+}
+
+// Use the same action boundaries as coverage. A definition inherited
+// through EXTENDS keeps the source module recorded on its expression.
+priv fn spec_info(m: Model, cfg: Config, mut pool: Pool) -> u64 fails { Problem } {
+    let groups: Vec<u64> = []
+    let initial: Vec<u64> = []
+    if cfg.init == "#init" {
+        for id in cfg.initial_parts {
+            let n = m.nodes[id]
+            initial.push(metadata(m, mut pool, if n.op == "ref" { n.name.clone() } else { "Init" }, n.location)?)
+        }
+    } else if m.defs.get_view(cfg.init) is .Some(d) { initial.push(metadata(m, mut pool, cfg.init, d.location)?) }
+    groups.push(set_value(mut pool, move initial)?)
+    let actions: Vec<u64> = []
+    if m.defs.get_view(cfg.next) is .Some(d) {
+        let lines: Vec<Cover> = []
+        coverage_actions(m, mut lines, cfg.next, d, d.body, 0)
+        for line in lines { actions.push(metadata(m, mut pool, line.name, line.location)?) }
+    }
+    groups.push(set_value(mut pool, move actions)?)
+    let inv: Vec<u64> = []
+    for name in cfg.invariants {
+        if m.defs.get_view(name) is .Some(d) { inv.push(metadata(m, mut pool, name, d.location)?) }
+    }
+    for p in cfg.always { inv.push(metadata(m, mut pool, p.name, m.nodes[p.pred].location)?) }
+    groups.push(set_value(mut pool, move inv)?)
+    for props in [cfg.initially.clone(), cfg.steps.clone(), cfg.temporal.clone()] {
+        let values: Vec<u64> = []
+        for p in props { values.push(metadata(m, mut pool, p.name, m.nodes[p.pred].location)?) }
+        groups.push(set_value(mut pool, move values)?)
+    }
+    let fair: Vec<u64> = []
+    for f in cfg.fair { fair.push(metadata(m, mut pool, cfg.spec, m.nodes[f.action].location)?) }
+    groups.push(set_value(mut pool, move fair)?)
+    for names in [cfg.constraints.clone(), cfg.action_constraints.clone()] {
+        let values: Vec<u64> = []
+        for name in names {
+            if m.defs.get_view(name) is .Some(d) { values.push(metadata(m, mut pool, name, d.location)?) }
+        }
+        groups.push(set_value(mut pool, move values)?)
+    }
+    let variables: Vec<u64> = []
+    for name in m.vars {
+        variables.push(metadata(m, mut pool, name, "line 0, col 0 to line 0, col 0 of module ${m.module_name}")?)
+    }
+    groups.push(set_value(mut pool, move variables)?)
+    record_fields(mut pool, ["inits", "actions", "invariants", "impliedinits", "impliedactions",
+        "impliedtemporals", "temporals", "constraints", "actionconstraints", "variables"], move groups)?
+}

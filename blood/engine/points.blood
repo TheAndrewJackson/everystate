@@ -1,0 +1,233 @@
+namespace engine
+
+// For each input with at most two distinct values, one bit is an
+// exact code. A third value switches the point to full keys.
+@derive(Copy)
+priv struct CellInput {
+    slot: u64
+    key: u64
+    hint: u64 = 0
+    first: u64
+    second: u64 = 0
+    sample: u64 = 0
+}
+
+// A finite map often reads a different neighborhood for every key. Keep
+// separate dependencies for each key. A newly taken branch can discover
+// another input. In that case discard the old answers before extending
+// the key. A cache miss always evaluates the original body.
+priv struct Point {
+    inputs: Vec<CellInput> = []
+    answers: Vec<u64> = []
+    bits: bool = true
+    disabled: bool = false
+    misses: u64 = 0
+    hits: u64 = 0
+}
+
+priv struct Tabulation {
+    domain: u64
+    points: Vec<Point>
+    resolved: Vec<u64>
+}
+
+priv struct Tables {
+    enabled: bool = false
+    index: Vec<u32> = []
+    plans: Vec<Tabulation> = []
+    words: u64 = 0
+    hits: u64 = 0
+    misses: u64 = 0
+}
+
+priv fn table_for(m: Model, mut pool: Pool, id: u64, domain: u64) -> u64 {
+    if id < pool.tables.index.len() && pool.tables.index[id] != 0 {
+        let existing = pool.tables.index[id].to_u64()
+        if existing > 1 && pool.tables.plans[existing - 2].domain == domain { return existing }
+        return 0
+    }
+    let xs = value_at(pool, domain)
+    if xs.kind != .Set || xs.items.is_empty() || xs.items.len() > 128 || xs.delayed || xs.symbolic { return 0 }
+    let size = xs.items.len()
+    if pool.tables.index.len() <= id {
+        pool.tables.index.reserve(id + 1 - pool.tables.index.len())
+        while pool.tables.index.len() <= id { pool.tables.index.push(0) }
+    }
+    let deps = Dependencies {}
+    if !dependencies(m, id, mut deps, 0) || deps.slots.is_empty() || !deps.free.is_empty() || pool.tables.plans.len() >= 256 {
+        pool.tables.index[id] = 1
+        return 0
+    }
+    let points: Vec<Point> = Vec.with_capacity(size)
+    for _ in 0..size { points.push(Point {}) }
+    let index = pool.tables.plans.len() + 2
+    pool.tables.plans.push(Tabulation { domain, points, resolved: deps.resolved })
+    pool.tables.index[id] = index.to_u32()
+    pool.retained = next_id(pool)
+    index
+}
+
+priv fn point_key(pool: Pool, cur: Vec<u64>, mut point: Point) -> u64 {
+    let hash = 0u64
+    for i in 0..point.inputs.len() {
+        let r = point.inputs[i]
+        let source = cur[r.slot]
+        let value = if r.key == 0 { source } else {
+            selected_input(pool, source, r.key, mut point.inputs[i].hint)
+        }
+        if value == 0 || value_at(pool, value).delayed { return 0 }
+        if point.bits {
+            hash = hash << 1
+            if value != r.first {
+                if value != r.second { return 0 }
+                hash |= 1
+            }
+        } else {
+            point.inputs[i].sample = value
+            hash = append_hash(hash, value)
+        }
+    }
+    if point.bits { return hash + 1 }
+    (std.hash.mix64(hash) & 63) * (point.inputs.len() + 1) + 1
+}
+
+priv fn lookup_point(pool: Pool, cur: Vec<u64>, mut point: Point) -> u64 {
+    if point.answers.is_empty() { return 0 }
+    let index = point_key(pool, cur, mut point)
+    if index == 0 { return 0 }
+    let value = point.answers[index - 1]
+    if value != 0 && !point.bits {
+        for i in 0..point.inputs.len() {
+            if point.answers[index + i] != point.inputs[i].sample { return 0 }
+        }
+    }
+    value
+}
+
+priv fn learn_point(pool: Pool, cur: Vec<u64>, mut point: Point, mut words: u64, value: u64, action: bool) -> bool {
+    point.misses += 1
+    if value_at(pool, value).delayed || pool.guards.cells.len() > 1024 || (point.misses == 128 && point.hits < 4 && !point.bits) {
+        point.disabled = true
+        return false
+    }
+    let changed = point.answers.is_empty()
+    for cell in pool.guards.cells {
+        if cell.key != 0 && value_at(pool, cell.key).delayed { point.disabled = true; return false }
+        let known = for i in 0..point.inputs.len() {
+            let r = point.inputs[i]
+            if r.slot == cell.variable && r.key == cell.key {
+                if point.bits && cell.value != r.first && cell.value != r.second {
+                    if r.second == 0 { point.inputs[i].second = cell.value }
+                    else { point.bits = false; changed = true }
+                }
+                break true
+            }
+        } else { false }
+        if known { continue }
+        if point.inputs.len() >= 12 { point.disabled = true; return false }
+        point.inputs.push(CellInput { slot: cell.variable, key: cell.key, first: cell.value })
+        changed = true
+    }
+    // In a step, ordinary operand and local caches already handle
+    // direct reads. Keep tracking only if the expression actually read
+    // several cells from a collection without reading all of it.
+    if action && point.misses == 1 {
+        let useful = for a in point.inputs {
+            if a.key == 0 { continue }
+            if (point.inputs.any { b => b.slot == a.slot && b.key == 0 }) { continue }
+            if (point.inputs.any { b => b.slot == a.slot && b.key != a.key }) { break true }
+        } else { false }
+        if !useful { point.disabled = true; return false }
+    }
+    if changed {
+        let size = if point.bits { 1u64 << point.inputs.len() } else { 64 * (point.inputs.len() + 1) }
+        if words - point.answers.len() + size > 524288 { point.disabled = true; return false }
+        words = words - point.answers.len() + size
+        point.answers = Vec.filled(size, 0u64)
+    }
+    let index = point_key(pool, cur, mut point)
+    if index == 0 { return false }
+    point.answers[index - 1] = value
+    if !point.bits {
+        for i in 0..point.inputs.len() { point.answers[index + i] = point.inputs[i].sample }
+    }
+    true
+}
+
+priv fn point_result(m: Model, mut pool: Pool, id: u64, domain: u64, table: u64, k: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let n = m.nodes[id]
+    let point = std.mem.replace(mut pool.tables.plans[table].points[k], Point {})
+    let known = if point.disabled { 0u64 } else { lookup_point(pool, cur, mut point) }
+    if known != 0 {
+        pool.tables.hits += 1
+        point.hits += 1
+        pool.tables.plans[table].points[k] = move point
+        if pool.audit {
+            let key = value_at(pool, domain).items[k]
+            let nested = bind_pattern(m, pool, frame, n, key)?
+            audit_value(m, mut pool, n.args[1], cur, nxt, nested, known)
+        }
+        return known
+    }
+    let key = value_at(pool, domain).items[k]
+    let nested = bind_pattern(m, pool, frame, n, key)?
+    if point.disabled {
+        pool.tables.plans[table].points[k] = move point
+        return eval(m, mut pool, n.args[1], cur, nxt, nested)?
+    }
+    pool.tables.misses += 1
+    let result = try track_value(m, mut pool, n.args[1], cur, nxt, nested, mut point, false)
+    pool.tables.plans[table].points[k] = move point
+    match move result { .Ok(v) => v, .Err(e) => fail e }
+}
+
+// Hide cached locals so all the reads that justify this answer are
+// visible. Restore the caller's context on errors as well as successes.
+priv fn track_value(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame,
+                    mut point: Point, action: bool) -> u64 needs { Host } fails { Problem } {
+    let outer = std.mem.replace(mut pool.local_values, Contexts {})
+    pool.guards.cells.clear()
+    pool.guards.active = true
+    let before = pool.runtime.effects
+    let result = try eval(m, mut pool, id, cur, nxt, frame)
+    pool.guards.active = false
+    pool.local_values = move outer
+    let value = match move result { .Ok(v) => v, .Err(e) => fail e }
+    if before != pool.runtime.effects {
+        if action { pool.guards.skipped += 1 }
+        point.disabled = true
+        return value
+    }
+    let words = pool.tables.words
+    let stored = learn_point(pool, cur, mut point, mut words, value, action)
+    if action {
+        if stored { pool.guards.stored += 1 }
+        else { pool.guards.skipped += 1 }
+    }
+    pool.tables.words = words
+    pool.retained = next_id(pool)
+    value
+}
+
+priv fn tabulate(m: Model, mut pool: Pool, id: u64, domain: u64, table: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let n = m.nodes[id]
+    let size = item_count(value_at(pool, domain))
+    let output: Vec<u64> = []
+    if n.op == "function" { output.reserve(size) }
+    for k in 0..size {
+        let value = point_result(m, mut pool, id, domain, table, k, cur, nxt, frame) catch {
+            e => { if n.op == "function" { e.in_function = true }; fail e }
+        }
+        if n.op == "function" { output.push(value) }
+        else if predicate_value(pool, value, m.nodes[n.args[1]].location)? {
+            if n.op == "\\E" { return 2 }
+            if n.op == "filter" { output.push(value_at(pool, domain).items[k]) }
+        } else if n.op == "\\A" { return 1 }
+    }
+    if n.op == "function" {
+        let keys = value_at(pool, domain).items.clone()
+        return ordered_function(mut pool, move keys, move output)
+    }
+    if n.op == "filter" { return written_set(mut pool, move output)? }
+    boolean(n.op == "\\A")
+}

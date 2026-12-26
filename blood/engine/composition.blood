@@ -1,0 +1,90 @@
+namespace engine
+
+priv fn uses_composition(m: Model, action: str) -> bool {
+    let root = definition(m, action) catch { Problem { .. } => return false }
+    let todo: Vec<u64> = [root]
+    let seen: Set<u64> = Set.new()
+    while (try todo.pop()) is .Ok(id) {
+        if !seen.insert(id) { continue }
+        let n = m.nodes[id]
+        if n.op == "\\cdot" { return true }
+        if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) { todo.push(d.body) }
+        todo.append_copy(n.args)
+    }
+    false
+}
+
+// All intermediate states count before checking the first final state.
+// A later generation error still follows any earlier failing invariant.
+priv fn composed_steps(m: Model, name: str, mut s: Search, cur: Vec<u64>, mut pending: Vec<Branch>, mut cursor: PlanCursor, mut steps: Vec<Candidate>) -> Option<Problem> needs { Host } {
+    while true {
+        if s.pool.runtime.limited {
+            check_budget(mut s.pool.runtime) catch { Problem { .. } => { s.result.exhausted = true; return .None } }
+        }
+        let next = next_choice(m, name, mut s, cur, false, mut pending, mut cursor) catch { e => return .Some(e) }
+        let .Some(c) = next else { return .None }
+        steps.push(move c)
+    }
+    .None
+}
+
+// A deterministic composition can share its second step across several
+// actions. Keep the intermediate state out of the visited set. Its count
+// still belongs to the expansion, even when the second guard is false.
+priv struct Continuation {
+    body: u64
+    depth: u64
+    program: Program
+}
+
+priv fn single_action(m: Model, mut pool: Pool, options: CheckOptions, move start: Program, move g: Goal) -> Option<Program> needs { Host } {
+    let steps: Vec<Program> = []
+    let extra: Vec<Continuation> = []
+    let pending: Vec<Draft> = [Draft { program: move start, todo: [move g] }]
+    let opts = options
+    opts.cdot = false
+    if !lower_steps(m, mut pool, opts, mut steps, mut pending, mut extra) || steps.len() != 1 ||
+        !steps[0].resume.is_empty() || steps[0].counted { return .None }
+    (try steps.pop()).ok()
+}
+
+priv fn compose(m: Model, mut pool: Pool, opts: CheckOptions, mut tails: Vec<Continuation>, move d: Draft, move g: Goal) -> Option<Program> needs { Host } {
+    if !opts.cdot || !d.todo.is_empty() || !d.program.code.is_empty() || !d.program.assigned.is_empty() { return .None }
+    let n = m.nodes[g.id]
+    let right = m.nodes[n.args[1]]
+    if right.op != "ref" || !right.args.is_empty() || g.frame.primed { return .None }
+    let .Some(def) = m.defs.get_view(right.name) else { return .None }
+    let deps = Dependencies { action: true }
+    if !dependencies(m, n.args[1], mut deps, 0) || !deps.free.is_empty() ||
+        shadowed(deps.resolved, g.frame, g.frame.locals.len()) { return .None }
+    let depth = g.frame.depth
+    let .Some(p) = single_action(m, mut pool, opts, move d.program, Goal { id: n.args[0], frame: g.frame }) else { return .None }
+    for i in 0..tails.len() {
+        if tails[i].body == def.body && tails[i].depth == depth { p.follow = i + 1; return .Some(move p) }
+    }
+    let start = Program { template: Candidate { row: [], action: "" } }
+    let goal = Goal { id: n.args[1], frame: Frame { depth } }
+    let .Some(program) = single_action(m, mut pool, opts, move start, move goal) else { return .None }
+    tails.push(Continuation { body: def.body, depth, program })
+    p.follow = tails.len()
+    .Some(move p)
+}
+
+priv fn follow_step(m: Model, mut s: Search, at: u64, mut row: Vec<u64>) -> bool needs { Host } fails { Problem } {
+    for v in row {
+        if value_at(s.pool, v).delayed || value_at(s.pool, v).symbolic { fail evaluation("Use the original intermediate state") }
+    }
+    // A full-row key rarely helps at the frontier. Intermediate states
+    // can recur many times. Grow the table only for a frequently used tail.
+    if s.pool.optimized && s.tails[at].program.runs == 256 {
+        let program = s.tails[at].program
+        if !program.fixed && !program.validate && !program.reads.is_empty() && program.reads.len() + program.outputs <= 12 && at < 4 {
+            let words = (1 + program.reads.len() + program.outputs) * 32768
+            s.tails[at].program.memo = Vec.filled(words, 0u64)
+            s.tails[at].program.mask = 32767
+        }
+    }
+    if !run_program(m, mut s.tails[at].program, mut s.pool, row, 0)? { return false }
+    apply_changes(mut s.pool, mut s.changes, s.tails[at].program, mut row)?
+    true
+}

@@ -19,34 +19,34 @@ priv fn printed_list(values: Vec<str>) -> str {
 // One incompatible shape makes every value in this projection indivisible.
 priv fn projected(s: Search, index: u64) -> str {
     let width: u64 = 0
-    for i in 0..s.states.len() {
-        let v = s.pool.values[s.states[i].candidate.row[index]]
-        if v.kind != .Tuple || (i > 0 && width != v.items.len()) { width = 0; break }
-        width = v.items.len()
+    for i in 0..s.states.count {
+        let v = value_at(s.pool, s.states.records[i].row[index])
+        if v.kind != .Tuple || (i > 0 && width != item_count(v)) { width = 0; break }
+        width = item_count(v)
     }
     let initial: Vec<str> = []
     let changes: Vec<Change> = []
     let unique: Set<Vec<u8>> = Set.new()
-    for i in 0..s.states.len() {
-        let a = s.states[i].candidate.row[index]
-        let parts: Vec<u64> = if width > 0 { s.pool.values[a].items.clone() } else { [a] }
-        if s.states[i].parent == 0 {
+    for i in 0..s.states.count {
+        let a = s.states.records[i].row[index]
+        let parts: Vec<u64> = if width > 0 { contents(value_at(s.pool, a)) } else { [a] }
+        if s.states.records[i].parent == 0 {
             for id in parts {
                 let value = pretty(render(s.pool, id), 80)
                 if !initial.contains(value) { initial.push(move value) }
             }
         }
         for edge in s.graph[i] {
-            let b = s.states[edge.dest].candidate.row[index]
+            let b = s.states.records[edge.dest].row[index]
             if a == b { continue }
             for j in 0..parts.len() {
                 let x = parts[j]
-                let y = if width > 0 { s.pool.values[b].items[j] } else { b }
+                let y = if width > 0 { item_at(value_at(s.pool, b), j) } else { b }
                 if x == y { continue }
                 let key = row_bytes([x, y])
-                for k in 0..edge.candidate.action.len() { key.push(edge.candidate.action.byte(k)) }
+                for k in 0..s.transitions.actions[edge.action].action.len() { key.push(s.transitions.actions[edge.action].action.byte(k)) }
                 if unique.insert(move key) {
-                    changes.push(Change { src: pretty(render(s.pool, x), 80), dst: pretty(render(s.pool, y), 80), action: edge.candidate.action.clone() })
+                    changes.push(Change { src: pretty(render(s.pool, x), 80), dst: pretty(render(s.pool, y), 80), action: s.transitions.actions[edge.action].action.clone() })
                 }
             }
         }

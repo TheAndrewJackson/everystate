@@ -1,0 +1,212 @@
+{
+  "commit": "334c3983a2f44ac78fce89d1d20aa79ceb3e6987",
+  "models": [
+    {
+      "config": "specifications/MisraReachability/MCReachable.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/MisraReachability/MCReachable.cfg",
+        "result": "success",
+        "runtime": "00:01:30"
+      },
+      "spec": "specifications/MisraReachability/MCReachable.tla"
+    },
+    {
+      "config": "specifications/KeyValueStore/MCKVsnap.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/KeyValueStore/MCKVsnap.cfg",
+        "result": "success",
+        "runtime": "00:00:50"
+      },
+      "spec": "specifications/KeyValueStore/MCKVsnap.tla"
+    },
+    {
+      "config": "specifications/MisraReachability/MCParReach.cfg",
+      "expected": {
+        "distinctStates": 393,
+        "mode": "exhaustive search",
+        "path": "specifications/MisraReachability/MCParReach.cfg",
+        "result": "success",
+        "runtime": "00:00:30",
+        "stateDepth": 18,
+        "totalStates": 747
+      },
+      "spec": "specifications/MisraReachability/MCParReach.tla"
+    },
+    {
+      "config": "specifications/FlashProtocol/MCFlashWithMutexLive.cfg",
+      "expected": {
+        "distinctStates": 8096,
+        "mode": "exhaustive search",
+        "path": "specifications/FlashProtocol/MCFlashWithMutexLive.cfg",
+        "result": "success",
+        "runtime": "00:00:15",
+        "stateDepth": 21,
+        "totalStates": 30196,
+        "workers": 4
+      },
+      "spec": "specifications/FlashProtocol/MCFlashWithMutexLive.tla"
+    },
+    {
+      "config": "specifications/transaction_commit/PaxosCommit.cfg",
+      "expected": {
+        "distinctStates": 1321761,
+        "mode": "exhaustive search",
+        "path": "specifications/transaction_commit/PaxosCommit.cfg",
+        "result": "success",
+        "runtime": "00:01:00",
+        "stateDepth": 28,
+        "totalStates": 16959159
+      },
+      "spec": "specifications/transaction_commit/PaxosCommit.tla"
+    },
+    {
+      "config": "specifications/allocator/AllocatorImplementation.cfg",
+      "expected": {
+        "distinctStates": 17701,
+        "mode": "exhaustive search",
+        "path": "specifications/allocator/AllocatorImplementation.cfg",
+        "result": "success",
+        "runtime": "00:00:15",
+        "stateDepth": 16,
+        "totalStates": 64414
+      },
+      "spec": "specifications/allocator/AllocatorImplementation.tla"
+    },
+    {
+      "config": "specifications/Huang/Huang.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/Huang/Huang.cfg",
+        "result": "success",
+        "runtime": "00:00:40"
+      },
+      "spec": "specifications/Huang/Huang.tla"
+    },
+    {
+      "config": "specifications/ewd998/EWD998Chan.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/ewd998/EWD998Chan.cfg",
+        "result": "success",
+        "runtime": "00:05:00"
+      },
+      "spec": "specifications/ewd998/EWD998Chan.tla"
+    },
+    {
+      "config": "specifications/SimplifiedFastPaxos/FastPaxos.cfg",
+      "expected": {
+        "distinctStates": 25617,
+        "mode": "exhaustive search",
+        "path": "specifications/SimplifiedFastPaxos/FastPaxos.cfg",
+        "result": "success",
+        "runtime": "00:00:20",
+        "stateDepth": 22,
+        "totalStates": 320053
+      },
+      "spec": "specifications/SimplifiedFastPaxos/FastPaxos.tla"
+    },
+    {
+      "config": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg",
+        "result": "success",
+        "runtime": "00:00:50"
+      },
+      "spec": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla"
+    },
+    {
+      "config": "specifications/aba-asyn-byz/aba_asyn_byz.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/aba-asyn-byz/aba_asyn_byz.cfg",
+        "result": "success",
+        "runtime": "00:10:00"
+      },
+      "spec": "specifications/aba-asyn-byz/aba_asyn_byz.tla"
+    },
+    {
+      "config": "specifications/Bakery-Boulangerie/MCBoulanger.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/Bakery-Boulangerie/MCBoulanger.cfg",
+        "result": "success",
+        "runtime": "00:01:00"
+      },
+      "spec": "specifications/Bakery-Boulangerie/MCBoulanger.tla"
+    },
+    {
+      "config": "specifications/bosco/bosco.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/bosco/bosco.cfg",
+        "result": "success",
+        "runtime": "00:03:00"
+      },
+      "spec": "specifications/bosco/bosco.tla"
+    },
+    {
+      "config": "specifications/ewd998/EWD998Small.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/ewd998/EWD998Small.cfg",
+        "result": "success",
+        "runtime": "00:05:00"
+      },
+      "spec": "specifications/ewd998/EWD998.tla"
+    },
+    {
+      "config": "specifications/KeyValueStore/MCKVSSafetyMedium.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/KeyValueStore/MCKVSSafetyMedium.cfg",
+        "result": "success",
+        "runtime": "00:04:30"
+      },
+      "spec": "specifications/KeyValueStore/MCKVS.tla"
+    },
+    {
+      "config": "specifications/ewd687a/MCEWD687a.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/ewd687a/MCEWD687a.cfg",
+        "result": "success",
+        "runtime": "00:01:00"
+      },
+      "spec": "specifications/ewd687a/MCEWD687a.tla"
+    },
+    {
+      "config": "specifications/cf1s-folklore/cf1s_folklore.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/cf1s-folklore/cf1s_folklore.cfg",
+        "result": "success",
+        "runtime": "00:01:00"
+      },
+      "spec": "specifications/cf1s-folklore/cf1s_folklore.tla"
+    },
+    {
+      "config": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg",
+        "result": "success",
+        "runtime": "00:02:00"
+      },
+      "spec": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.tla"
+    },
+    {
+      "config": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.cfg",
+      "expected": {
+        "mode": "exhaustive search",
+        "path": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.cfg",
+        "result": "success",
+        "runtime": "00:01:30"
+      },
+      "spec": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.tla"
+    }
+  ],
+  "selection": "One configuration per eligible upstream module, in SHA-256 order, runtime 11 through 600 seconds, up to 8M distinct states. Excludes sources in the 10-second corpus, local benchmark, translation, prior investigation or other local fixture lists."
+}

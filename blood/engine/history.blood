@@ -1,0 +1,243 @@
+namespace engine
+
+// The prefix ends at the parent being expanded. A primed expression
+// includes the proposed successor even when it stutters or is rejected.
+priv fn history(m: Model, mut s: Search, parent: u64) fails { Problem } {
+    if !s.pool.runtime.tracing { return }
+    let path: Vec<u64> = []
+    let i = parent
+    while i != 0 {
+        let state = state_at(s.states, i - 1)
+        path.push(record_fields(mut s.pool, m.vars, state.row.clone())?)
+        i = state.parent
+    }
+    path.reverse()
+    s.pool.runtime.history = move path
+    s.pool.runtime.acting = parent != 0
+    clear_contexts(mut s.pool.local_values)
+}
+
+priv fn trace_value(m: Model, mut pool: Pool, cur: Vec<u64>, nxt: Vec<u64>, primed: bool) -> u64 fails { Problem } {
+    pool.runtime.effects += 1
+    let rows = pool.runtime.history.clone()
+    if !pool.runtime.acting || primed {
+        let row = if primed { nxt.clone() } else { cur.clone() }
+        if row.contains(0) {
+            let missing: Vec<str> = []
+            for i in 0..m.vars.len() { if row[i] == 0 { missing.push(m.vars[i].clone()) } }
+            let noun = if missing.len() == 1 { "variable" } else { "variables" }
+            fail evaluation("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.TupleValue tlc2.module.TLCExt.getTrace(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel) throws java.io.IOException,\nbut it produced the following error:\nIn evaluating TLCExt!Trace, the state is not completely specified yet ($noun ${std.text.join(missing, ", ")} undefined).")
+        }
+        rows.push(record_fields(mut pool, m.vars, move row)?)
+    }
+    tuple(mut pool, move rows)
+}
+
+priv fn counterexample(mut pool: Pool, move states: Vec<u64>, move actions: Vec<u64>) -> u64 fails { Problem } {
+    let nodes = set_value(mut pool, move states)?
+    let edges = set_value(mut pool, move actions)?
+    record_fields(mut pool, ["state", "action"], [nodes, edges])?
+}
+
+priv fn to_trace(mut pool: Pool, graph: u64) -> u64 fails { Problem } {
+    let key = literal(mut pool, "\"state\"")?
+    let nodes = binary(mut pool, "[", graph, key)?
+    let keys: Vec<u64> = []
+    let values: Vec<u64> = []
+    let states = elements(mut pool, nodes)?
+    for item in states {
+        let pair = value_at(pool, item)
+        if pair.kind != .Tuple || item_count(pair) != 2 { fail evaluation("Invalid counterexample state") }
+        keys.push(item_at(pair, 0))
+        values.push(item_at(pair, 1))
+    }
+    function_value(mut pool, move keys, move values)?
+}
+
+priv fn parameter_name(name: str) -> str {
+    let parts = name.split("!")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn action_record(m: Model, mut pool: Pool, name: str, location_text: str, args: Vec<u64>) -> u64 fails { Problem } {
+    let action = if name.is_empty() { "UnnamedAction" } else { name.clone() }
+    let text = label(mut pool, std.json.encode(action), .Text)
+    let at = if m.defs.get_view(name) is .Some(def) { def.location.clone() } else { "" }
+    let parts = location_text.split(" line ")
+    if parts.len() == 3 { at = "line ${parts[1]} line ${parts[2]}" }
+    let fields: Vec<u64> = []
+    let words = at.replace(",", "").split(" ")
+    for index in [1u64, 3, 6, 8] {
+        let x = if index < words.len() { std.num.parse_i64(words[index]) ?? 0 } else { 0i64 }
+        fields.push(integer(x)?)
+    }
+    let owner = if words.len() > 11 { words[11].clone() } else { "--TLA+ BUILTINS--" }
+    fields.push(label(mut pool, std.json.encode(owner), .Text))
+    let location = record_fields(mut pool, ["beginLine", "beginColumn", "endLine", "endColumn", "module"], move fields)?
+    if !args.is_empty() && m.defs.get_view(name) is .Some(d) && d.params.len() == args.len() {
+        let names: Vec<str> = []
+        let labels: Vec<u64> = []
+        let values: Vec<u64> = []
+        for i in 0..d.params.len() {
+            let param = parameter_name(d.params[i])
+            if names.contains(param) { continue }
+            labels.push(label(mut pool, std.json.encode(param), .Text))
+            names.push(param)
+            values.push(args[i])
+        }
+        let context = record_fields(mut pool, names, move values)?
+        let parameters = tuple(mut pool, move labels)
+        return record_fields(mut pool, ["name", "location", "context", "parameters"], [text, location, context, parameters])?
+    }
+    record_fields(mut pool, ["name", "location"], [text, location])?
+}
+
+priv fn behavior_graph(m: Model, mut pool: Pool, result: ResultData) -> u64 fails { Problem } {
+    let nodes: Vec<u64> = []
+    let edges: Vec<u64> = []
+    for i in 0..result.trace.len() {
+        let item = result.trace[i]
+        let row = if item.alias != 0 && !(result.status == "liveness" && result.exit == 13) { item.alias }
+            else { record_fields(mut pool, m.vars, item.row.clone())? }
+        let number = integer(i.to_i64() + 1)?
+        nodes.push(tuple(mut pool, [number, row]))
+        if i != 0 {
+            let action = action_record(m, mut pool, item.action, item.location, item.parameters)?
+            edges.push(tuple(mut pool, [nodes[i - 1], action, nodes[i]]))
+        }
+    }
+    if result.exit == 13 && result.status == "liveness" && !nodes.is_empty() {
+        let last = nodes.len() - 1
+        let dest = if result.loop_to < 0 { last } else { result.loop_to.to_u64() }
+        let name = if result.loop_to < 0 { result.trace[last].action.clone() } else { result.loop_action.clone() }
+        let at = if result.loop_to < 0 { result.trace[last].location.clone() } else { result.loop_location.clone() }
+        let action = action_record(m, mut pool, name, at, [])?
+        edges.push(tuple(mut pool, [nodes[last], action, nodes[dest]]))
+    }
+    counterexample(mut pool, move nodes, move edges)?
+}
+
+priv fn postconditions(m: Model, cfg: Config, mut s: Search) needs { Host } fails { Problem } {
+    if (cfg.post.is_empty() && cfg.possible.is_empty()) || (s.result.exit != 0 && s.result.trace.is_empty()) { return }
+    let ce = behavior_graph(m, mut s.pool, s.result)?
+    s.pool.runtime.counterexample = ce
+    counters(mut s.pool.runtime, s.result, false)
+    clear_contexts(mut s.pool.local_values)
+    let empty = Vec.filled<u64>(m.vars.len(), 0)
+    for name in cfg.post {
+        let pred = definition(m, name)?
+        let at = "$name at ${m.nodes[pred].location}"
+        let value = eval(m, mut s.pool, pred, empty, empty, Frame {}) catch {
+            e => {
+                if s.result.exit == 0 {
+                    s.result.status = "error"
+                    s.result.exit = if e.deep { 255 } else { 10 }
+                    if !e.deep { s.result.error_code = 2405 }
+                    s.result.message = if e.deep { e.message.clone() } else { "Evaluating postcondition $at failed.\n${e.message}" }
+                } else if s.pool.runtime.capture {
+                    s.pool.runtime.output.push("Error: Evaluating postcondition $at failed.\n${e.message}\n")
+                }
+                return
+            }
+        }
+        if value != 2 {
+            if s.result.exit == 0 {
+                s.result.status = "error"
+                s.result.exit = 10
+                s.result.error_code = 2404
+                s.result.message = "Postcondition $at is false."
+            } else if s.pool.runtime.capture {
+                s.pool.runtime.output.push("Error: Postcondition $at is false.\n")
+            }
+            return
+        }
+    }
+    for name in cfg.possible {
+        let key = string_id(mut s.pool, name)
+        if possible_counts(mut s.pool, "_CheckName", [key])? == 2 { continue }
+        let at = m.nodes[definition(m, name)?].location
+        let reason = "The _POSSIBLE predicate $name at $at was never witnessed.\nOthers may be unwitnessed too; only witnessed predicates appear with a\nnon-zero count in the record printed above.\nSee https://explain.tlapl.us/possible-conditions for additional details."
+        if s.result.exit == 0 {
+            s.result.status = "error"
+            s.result.exit = 10
+            s.result.error_code = 2780
+            s.result.message = move reason
+        } else if s.pool.runtime.capture { s.pool.runtime.output.push("Error: $reason\n") }
+        return
+    }
+}
+
+priv fn alias_text(pool: Pool, value: u64) -> str fails { Problem } {
+    let v = value_at(pool, value)
+    if v.kind != .Function { return "${pretty(render(pool, value), 80)}\n" }
+    let template = if item_count(v) > 1 { "/\\ %s = %s\n" } else { "%s = %s\n" }
+    for i in 0..item_count(v) {
+        if value_at(pool, v.keys[i]).kind != .Text { return "${render(pool, value)}\n" }
+        if raw_text(pool, v.keys[i]) == "_format" {
+            if value_at(pool, item_at(v, i)).kind != .Text {
+                fail Problem { location: "java.lang.ClassCastException", message: "the _format field of an ALIAS must be a string" }
+            }
+            template = raw_text(pool, item_at(v, i))
+        }
+    }
+    let specs = conversions(template)?
+    let out = ""
+    for i in 0..item_count(v) {
+        let name = raw_text(pool, v.keys[i])
+        if name == "_format" { continue }
+        out.push(format_strings(template, specs, [name, pretty(render(pool, item_at(v, i)), 80)])?)
+    }
+    out
+}
+
+priv fn show_alias(m: Model, cfg: Config, mut pool: Pool, mut result: ResultData) needs { Host } fails { Problem } {
+    if cfg.alias.is_empty() || result.trace.is_empty() { return }
+    let body = definition(m, cfg.alias)?
+    let last = result.trace.len() - 1
+    let start = if result.loop_to < 0 { last } else { result.loop_to.to_u64() }
+    let saved = std.mem.replace(mut pool.runtime.history, [])
+    let level = pool.runtime.level
+    let acting = pool.runtime.acting
+    let rows: Vec<u64> = []
+    if pool.runtime.tracing {
+        for item in result.trace { rows.push(record_fields(mut pool, m.vars, item.row.clone())?) }
+    }
+    for i in 0..result.trace.len() {
+        clear_contexts(mut pool.local_values)
+        pool.runtime.acting = true
+        pool.runtime.level = i + 1
+        let next = if i == last { start } else { i + 1 }
+        if pool.runtime.tracing {
+            let end = if result.status == "liveness" && result.exit == 13 && i < start { i } else { i + 1 }
+            while pool.runtime.history.len() < end {
+                let at = pool.runtime.history.len()
+                pool.runtime.history.push(rows[at])
+            }
+        }
+        let current = result.trace[i].row
+        let dest = result.trace[next].row
+        if (try eval(m, mut pool, body, current, dest, Frame {})).ok() is .Some(value) {
+            result.trace[i].alias = value
+            let shown = alias_text(pool, value) catch {
+                e => {
+                    result.trace[i].alias_error = exception_text(e.location, e.message)
+                    break
+                }
+            }
+            result.trace[i].shown = move shown
+        }
+    }
+    pool.runtime.history = move saved
+    pool.runtime.level = level
+    pool.runtime.acting = acting
+    clear_contexts(mut pool.local_values)
+}
+
+priv fn finish_behavior(m: Model, cfg: Config, mut s: Search) needs { Host } fails { Problem } {
+    if s.result.status != "invariant-init" && s.result.status != "implied-init" {
+        show_alias(m, cfg, mut s.pool, mut s.result)?
+    }
+    s.pool.runtime.acting = false
+    s.pool.runtime.history.clear()
+    postconditions(m, cfg, mut s)?
+}

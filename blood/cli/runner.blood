@@ -1,0 +1,172 @@
+namespace cli
+
+@derive(Copy)
+priv struct Run {
+    index: u64
+    start: u64
+    peak: u64 = 0
+}
+
+priv linear struct Active {
+    child: std.sys.IoChild
+    info: Run
+}
+
+priv struct Score {
+    passed: u64 = 0
+    failed: u64 = 0
+    errors: u64 = 0
+    interrupted: bool = false
+    history: str = ""
+    junit: str = ""
+}
+
+priv fn launch(binary: str, c: Check) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(binary)
+    cmd.cwd = c.dir.clone()
+    cmd.args = c.args.clone()
+    if !c.cfg.is_empty() && c.cfg != default_cfg(c.spec) {
+        cmd.args.push("-config")
+        cmd.args.push(c.cfg.clone())
+    }
+    cmd.args.push(c.spec.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: c.log.clone() }, stderr: .MergeStdout
+        own_group: true, reset_sigpipe: true
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn proc_kb(path: str, field_name: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.split("\n") {
+        if line.starts_with(field_name) {
+            for word in line.replace("\t", " ").split(" ") {
+                if (try std.num.parse_u64(word)).ok() is .Some(kb) { return kb }
+            }
+        }
+    }
+    0
+}
+
+priv fn memory_budget() -> u64 needs { std.sys.Fs } {
+    let available = proc_kb("/proc/meminfo", "MemAvailable:")
+    let max = std.sys.Fs.read_text("/sys/fs/cgroup/memory.max") ?? ""
+    let limit = (std.num.parse_u64(max.trim()) ?? 0) / 1024
+    if limit > 0 && (available == 0 || available > limit) { available = limit }
+    available - available / 4
+}
+
+priv fn plan(s: Suite) -> Vec<Check> needs { std.sys.Fs, std.sys.Stdio } fails { SuiteError } {
+    let history: Map<str, (u64, u64)> = Map.new()
+    if !s.history.is_empty() {
+        let text = std.sys.Fs.read_text(s.history) ?? ""
+        for line in text.split("\n") {
+            let fields = line.split("\t")
+            if fields.len() != 3 { continue }
+            let ms = std.num.parse_f64(fields[0]) ?? -1.0
+            if ms < 0.0 || ms > 1000000000000.0 { continue }
+            let kb = std.num.parse_u64(fields[1]) ?? 0
+            history.insert(fields[2].clone(), (ms.to_u64(), kb))
+        }
+    }
+    let all: Vec<Check> = []
+    for i in 0..s.inputs.len() {
+        let path = s.inputs[i]
+        if s.manifests[i] { manifest(s, path, mut all)? }
+        else if path.contains("*") || path.contains("?") {
+            let files: Vec<str> = []
+            let parts = path.split("/")
+            expand_paths(if path.starts_with("/") { "/" } else { "" }, parts, 0, mut files)
+            files.sort()
+            for file in files { collect_path(s, file, false, mut all)? }
+        } else { collect_path(s, path, true, mut all)? }
+    }
+    let checks: Vec<Check> = []
+    let seen: Set<str> = Set.new()
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    for c in move all {
+        let arg = if c.cfg == default_cfg(c.spec) { "" } else { c.cfg.clone() }
+        let identity: Vec<str> = [c.dir.clone(), c.spec.clone(), arg.clone(), std.json.encode(c.args)]
+        let id = std.json.encode(identity)
+        if !seen.insert(move id) { continue }
+        let base = within(cwd, if c.dir.is_empty() { "." } else { c.dir.clone() })
+        let flags = std.text.join(c.args, " ")
+        c.key = "$base|${c.spec}|$arg|$flags".replace("\t", " ").replace("\n", " ").replace("\r", " ")
+        if history.lookup(c.key) is .Some(old) {
+            c.ms = old.0
+            if old.1 > 0 && old.1 < 1000000000000 { c.kb = old.1 + old.1 / 5 }
+        }
+        c.log = std.path.join(s.out, "${checks.len() + 1}.log")
+        checks.push(move c)
+    }
+    if checks.is_empty() { fail SuiteError { reason: "no checks found" } }
+    checks
+}
+
+priv fn suite(args: Vec<str>, width: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process } fails { SuiteError } {
+    let began = std.sys.Clock.now()
+    let s = suite_options(args, width)?
+    if s.help {
+        std.sys.Stdio.write_out(SUITE_USAGE) catch { std.sys.IoError { .. } => return 2 }
+        return 0
+    }
+    if s.inputs.is_empty() {
+        std.sys.Stdio.write_err_bytes(SUITE_USAGE) catch { std.sys.IoError { .. } => return 2 }
+        return 2
+    }
+    if s.budget == 0 { s.budget = memory_budget() }
+    std.sys.Fs.make_dir_all(s.out) catch { _ => fail SuiteError { reason: "cannot create ${s.out}" } }
+    s.out = std.sys.Fs.resolve(s.out) ?? s.out.clone()
+    let checks = plan(s)?
+    let binary = std.sys.Process.self_path() catch { _ => fail SuiteError { reason: "cannot locate checker" } }
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch { _ => fail SuiteError { reason: "cannot watch for interruption" } }
+    let score = Score {}
+    let order: Vec<u64> = []
+    for i in 0..checks.len() { order.push(i) }
+    order.sort_by { a, b => checks[b].ms.cmp(checks[a].ms) }
+    let running = Vec.new_linear<Active>()
+    let used: u64 = 0
+    let cursor: u64 = 0
+    while !running.is_empty_linear() || (cursor < checks.len() && !score.interrupted) {
+        if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { score.interrupted = true }
+        while !score.interrupted && cursor < checks.len() && running.len_linear() < s.jobs {
+            let index = order[cursor]
+            let c = checks[index]
+            if s.budget > 0 && !running.is_empty_linear() && used + c.kb > s.budget { break }
+            cursor += 1
+            let start = std.sys.Clock.now()
+            let child = launch(binary, c) catch { std.sys.IoError { .. } => { score.errors += 1; continue } }
+            running.push_linear(Active { child, info: Run { index, start } })
+            used += c.kb
+        }
+        let pending = Vec.new_linear<Active>()
+        used = 0
+        while !running.is_empty_linear() {
+            let job = running.pop_linear() catch { std.NotFound { .. } => break }
+            let c = checks[job.info.index]
+            let pid = job.child.pid()
+            let peak = proc_kb("/proc/$pid/status", "VmHWM:")
+            if peak > job.info.peak { job.info.peak = peak }
+            let elapsed = std.sys.Clock.now() - job.info.start
+            let timeout = c.timeout > 0 && elapsed >= c.timeout
+            let status = job.child.try_wait() ?? .Some(std.sys.Exit.Unknown)
+            if status.is_none() && !score.interrupted && !timeout {
+                used += if c.kb > peak { c.kb } else { peak }
+                pending.push_linear(move job)
+                continue
+            }
+            let Active { child, info } = move job
+            if status.is_none() { child.abort() }
+            else { let _ = child.close_exit() ?? std.sys.Exit.Unknown }
+            let got = if score.interrupted { "interrupted" } else if timeout && status.is_none() { "timeout" } else { "" }
+            report_check(s, c, info, status, got, elapsed, mut score)
+        }
+        running.drain_with { move job => let Active { child, .. } = move job; child.abort() }
+        running = move pending
+        if !running.is_empty_linear() { std.sys.Clock.sleep(std.time.millis(3)) }
+    }
+    running.drain_with { move job => let Active { child, .. } = move job; child.abort() }
+    std.sys.Signals.close(move watcher) catch { _ => fail SuiteError { reason: "cannot close signal watcher" } }
+    suite_summary(s, checks.len(), score, (std.sys.Clock.now() - began) / 1000000)?
+}

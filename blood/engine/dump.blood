@@ -2,8 +2,27 @@ namespace engine
 
 pub enum Dump { None, States, Dot { labels: bool }, Project { name: str } }
 
-priv fn state_text(m: Model, s: Search, i: u64) -> str {
-    let row = s.states[i].candidate.row
+pub service Writer {
+    fn write(text: str) fails { Problem }
+}
+
+pub struct GraphData {
+    transitions: Transitions
+    model: Model
+    pool: Pool
+    states: StateTable
+    graph: Vec<Vec<Edge>>
+    format: Dump
+}
+
+priv fn flush(mut out: str) needs { Writer } fails { Problem } {
+    if out.len() < 65536 { return }
+    Writer.write(out)?
+    out = ""
+}
+
+priv fn state_text(m: Model, s: GraphData, i: u64) -> str {
+    let row = s.states.records[i].row
     let out = ""
     for j in 0..row.len() {
         if row.len() > 1 { out.push("/\\ ") }
@@ -12,48 +31,56 @@ priv fn state_text(m: Model, s: Search, i: u64) -> str {
     out
 }
 
-priv fn dump_states(m: Model, s: Search) -> str {
+pub fn write_graph(mut s: GraphData) needs { Host, Writer } fails { Problem } {
+    if s.format is .Dot { labels } { return dot_graph(mut s, labels)? }
     let out = ""
-    for i in 0..s.states.len() { out.push("State ${i + 1}:\n${state_text(m, s, i)}\n") }
-    out
+    for i in 0..s.states.count {
+        out.push("State ${i + 1}:\n${state_text(s.model, s, i)}\n")
+        flush(mut out)?
+    }
+    Writer.write(out)?
 }
 
-priv fn edge_name(m: Model, mut pool: Pool, c: Candidate, row: Vec<u64>) -> str {
+priv fn edge_name(m: Model, mut pool: Pool, c: Candidate, row: Vec<u64>) -> str needs { Host } {
     let label = c.action.clone()
-    if !c.args.is_empty() {
+    if !pool.runtime.legacy_names && !c.args.is_empty() {
         let params: Vec<str> = []
-        for arg in c.args {
-            let id = eval(m, mut pool, arg, row, c.row, c.scope) ?? 0
+        let seen: Set<str> = Set.new()
+        for i in 0..c.args.len() {
+            if m.defs.get_view(c.action) is .Some(d) && i < d.params.len() && !seen.insert(parameter_name(d.params[i])) { continue }
+            let id = eval(m, mut pool, c.args[i], row, c.row, c.scope) ?? 0
             params.push(render(pool, id))
         }
-        label.push("(${std.text.join(params, ", ")})")
+        label.push("(${std.text.join(params, ",")})")
     }
     label
 }
 
 // Use the exact table's indices as graph-local node IDs.
-priv fn dot_graph(m: Model, mut s: Search, labels: bool) -> str {
+priv fn dot_graph(mut s: GraphData, labels: bool) needs { Host, Writer } fails { Problem } {
     let out = "strict digraph DiskGraph {\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n"
-    let written: Vec<bool> = Vec.filled(s.states.len(), false)
-    for i in 0..s.states.len() {
-        if s.states[i].parent != 0 { break }
-        out.push("$i [label=${std.json.encode(state_text(m, s, i).trim())},style = filled]\n")
+    let written: Vec<bool> = Vec.filled(s.states.count, false)
+    for i in 0..s.states.count {
+        if s.states.records[i].parent != 0 { break }
+        out.push("$i [label=${std.json.encode(state_text(s.model, s, i).trim())},style = filled]\n")
         written[i] = true
+        flush(mut out)?
     }
     for i in 0..s.graph.len() {
         for edge in s.graph[i] {
             let dest = edge.dest
-            let label = if labels { edge_name(m, mut s.pool, edge.candidate, s.states[i].candidate.row) } else { "" }
+            let label = if labels { edge_name(s.model, mut s.pool, edge_candidate(s.transitions, s.states, edge), s.states.records[i].row) } else { "" }
             out.push("$i -> $dest [label=${std.json.encode(label)},color=\"black\",fontcolor=\"black\"];\n")
+            flush(mut out)?
             if !written[dest] {
                 written[dest] = true
-                out.push("$dest [label=${std.json.encode(state_text(m, s, dest).trim())}];\n")
+                out.push("$dest [label=${std.json.encode(state_text(s.model, s, dest).trim())}];\n")
             }
         }
     }
     let depth: u64 = 0
-    for i in 0..s.states.len() {
-        let level = s.states[i].depth
+    for i in 0..s.states.count {
+        let level = s.states.records[i].depth
         if level > 1 && s.graph[i].is_empty() { continue }
         if level != depth {
             if depth > 0 { out.push("}\n") }
@@ -61,8 +88,9 @@ priv fn dot_graph(m: Model, mut s: Search, labels: bool) -> str {
             depth = level
         }
         out.push("$i;")
+        flush(mut out)?
     }
     if depth > 0 { out.push("}\n") }
     out.push("}\n}\n")
-    out
+    Writer.write(out)?
 }

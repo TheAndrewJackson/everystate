@@ -1,29 +1,89 @@
 namespace cli
 
 test "the CLI resolves default config and respects a deadlock override" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, engine.Host.Silent, engine.Workers.Serial } {
         std.sys.write_text("/A.tla", "---- MODULE A ----\nVARIABLE x\nI == x = 0\nN == FALSE /\\ x' = x\n====")?
         std.sys.write_text("/A.cfg", "INIT I NEXT N")?
-        let (code, failure) = run(["/A"], true)?
+        let (code, failure) = run_mode(["/A"], true, false)?
         assert code == 11
         assert failure == "{\"status\":\"deadlock\",\"generated\":1,\"distinct\":1,\"queue\":0,\"depth\":1,\"trace\":[{\"action\":null,\"state\":{\"x\":\"0\"}}]}\n"
-        let (override, success) = run(["-deadlock", "/A.tla"], true)?
+        let (override, success) = run_mode(["-deadlock", "/A.tla"], true, false)?
         assert override == 0
         assert success == "{\"status\":\"ok\",\"generated\":1,\"distinct\":1,\"queue\":0,\"depth\":1}\n"
     }
 }
 
 test "an imported operator can use its private helper but the importing module cannot" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, engine.Host.Silent, engine.Workers.Serial } {
         std.sys.write_text("/Lib.tla", "---- MODULE Lib ----\nLOCAL Hidden == 7\nPublic == Hidden\n====")?
         std.sys.write_text("/Root.cfg", "INIT I NEXT N INVARIANT P")?
         std.sys.write_text("/Root.tla", "---- MODULE Root ----\nEXTENDS Lib\nVARIABLE x\nI == x = Public\nN == x' = x\nP == x = 7\n====")?
-        let (code, result) = run(["/Root"], true)?
+        let (code, result) = run_mode(["/Root"], true, false)?
         assert code == 0
         assert result == "{\"status\":\"ok\",\"generated\":2,\"distinct\":1,\"queue\":0,\"depth\":1}\n"
         std.sys.write_text("/Root.tla", "---- MODULE Root ----\nEXTENDS Lib\nVARIABLE x\nI == x = Hidden\nN == x' = x\nP == x = 7\n====")?
-        let .Err(e) = (try run(["/Root"], true)) else { fail engine.Problem { message: "Private name escaped its module" } }
+        let .Err(e) = (try run_mode(["/Root"], true, false)) else { fail engine.Problem { message: "Private name escaped its module" } }
         assert e.exit == 150
-        assert e.message == "Unknown operator: Hidden"
+        assert e.semantic
+        assert e.message == "Unknown operator: `Hidden'."
+    }
+}
+
+test "INSTANCE imports operators and EXTENDS also inherits the assumptions" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, engine.Host.Silent, engine.Workers.Serial } {
+        std.sys.write_text("/Lib.tla", "---- MODULE Lib ----\nASSUME FALSE\nA == 1\n====")?
+        std.sys.write_text("/Root.cfg", "INIT I NEXT N")?
+        std.sys.write_text("/Root.tla", "---- MODULE Root ----\nM == INSTANCE Lib\nVARIABLE x\nI == x = M!A\nN == x' = x\n====")?
+        let (code, result) = run_mode(["/Root"], true, false)?
+        assert code == 0
+        assert result == "{\"status\":\"ok\",\"generated\":2,\"distinct\":1,\"queue\":0,\"depth\":1}\n"
+        std.sys.write_text("/Root.tla", "---- MODULE Root ----\nEXTENDS Lib\nVARIABLE x\nI == x = A\nN == x' = x\n====")?
+        let (error, reason) = run_mode(["/Root"], true, false)?
+        assert error == 10
+        assert reason == "{\"status\":\"assumption\",\"message\":\"Assumption line 2, col 8 to line 2, col 12 of module Lib is false.\",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0}\n"
+    }
+}
+
+test "action composition counts the intermediate state but queues only the final state" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, engine.Host.Silent, engine.Workers.Serial } {
+        std.sys.write_text("/Steps.cfg", "INIT I NEXT N CHECK_DEADLOCK FALSE")?
+        std.sys.write_text("/Steps.tla", "---- MODULE Steps ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nFirst == x < 2 /\\ x' = x+1\nSecond == x' = x+1\nN == (First \\cdot Second) /\\ x' = x+2\n====")?
+        let (code, result) = run_mode(["-cdot", "/Steps"], true, false)?
+        assert code == 0
+        assert result == "{\"status\":\"ok\",\"generated\":3,\"distinct\":2,\"queue\":0,\"depth\":2}\n"
+    }
+}
+
+test "a Java caller can keep its config separate from a module with qualified operators" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, engine.Host.Silent, engine.Workers.Serial } {
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.write_text("/lib/Model.tla", "---- MODULE Model ----\nN == INSTANCE Naturals\nC == INSTANCE TLC\nVARIABLE x\nI == x = 0\nStep == x' = x\nBound == N!<=(C!TLCGet(\"distinct\"), 1)\n====")?
+        std.sys.write_text("/check.cfg", "INIT I NEXT Step CONSTRAINT Bound")?
+        let (status, output) = run_mode(["java", "-DTLA-Library=/missing", "-DTLA-Library=/lib", "-cp", "tools.jar", "tlc2.TLC", "-config", "/check.cfg", "Model"], true, false)?
+        assert status == 0
+        assert output == "{\"status\":\"ok\",\"generated\":2,\"distinct\":1,\"queue\":0,\"depth\":1}\n"
+    }
+}
+
+test "the initial state count includes states that the constraint discards" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, engine.Host.Silent, engine.Workers.Serial } {
+        std.sys.write_text("/Zero.tla", "---- MODULE Zero ----\nVARIABLE x\nI == x = 9\nN == x' = x\nKeep == x = 1\n====")?
+        std.sys.write_text("/Zero.cfg", "INIT I NEXT N CONSTRAINT Keep")?
+        let (status, output) = run_mode(["-tool", "/Zero"], false, false)?
+        assert status == 0
+        assert output.contains("@!@!@STARTMSG 2191:0 @!@!@\nFinished computing initial states: 1 state generated, with 0 of them distinct at ")
+        assert output.contains("1 states generated, 0 distinct states found, 0 states left on queue.")
+    }
+}
+
+test "noold and nocfg write only the translated module" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, engine.Host.Silent, engine.Workers.Serial } {
+        std.sys.write_text("/Tiny.tla", "---- MODULE Tiny ----\n(* --algorithm Tiny\nvariables x = 0;\nbegin\n  a: x := 1;\nend algorithm\n*)\n====")?
+        let (status, log) = run_mode(["pcal", "-noold", "-nocfg", "/Tiny.tla"], false, false)?
+        assert status == 0
+        assert log.ends_with("Translation completed.\nNew file /Tiny.tla written.\n")
+        assert (std.sys.Fs.read_text("/Tiny.tla")?).contains("\\* BEGIN TRANSLATION")
+        assert !std.sys.Fs.exists("/Tiny.old")?
+        assert !std.sys.Fs.exists("/Tiny.cfg")?
     }
 }

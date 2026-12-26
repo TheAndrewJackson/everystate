@@ -1,0 +1,5 @@
+[
+  ["Grid80", "blood/fixtures/Grid", "blood/fixtures/Grid80", 0, 1574641, 531441, 241],
+  ["TwoPhase6", "test/conform/TwoPhase", "blood/fixtures/TwoPhase6", 0, 402306, 50816, 20, ["TCommit"]],
+  ["RefinesSafety", "test/liveness/Refines", "blood/fixtures/RefinesSafety", 0, 4615557, 172286, 21, ["RefinesAbs"]]
+]

@@ -1,0 +1,252 @@
+namespace engine
+
+// A local definition may be evaluated under many different stacks. Keep
+// the free names in lexical order, resolve them in the current frame and
+// use their value IDs. A suspended argument is never forced to form a key.
+priv struct LocalKey {
+    values: [u64; 8] = [0; 8]
+    size: u64 = 0
+    hash: u64 = 0
+}
+
+priv struct LocalMemo {
+    slots: Vec<u64> = []
+    next: Vec<u64> = []
+    names: Vec<u64> = []
+    resolved: Vec<u64> = []
+    may_delay: bool = false
+    collisions: u64 = 0
+    // A row holds the answer, the hash for resizing and the exact key.
+    width: u64 = 0
+    stride: u64 = 0
+    answers: Vec<u64> = []
+}
+
+priv struct Locals {
+    // Zero is unplanned, one means keep the full caller key.
+    index: Vec<u32> = []
+    plans: Vec<LocalMemo> = []
+    words: u64 = 0
+    hits: u64 = 0
+    misses: u64 = 0
+}
+
+priv fn local_plan(m: Model, mut locals: Locals, body: u64, recursive: bool, frame: Frame, limit: u64) -> u64 {
+    if body < locals.index.len() && locals.index[body] != 0 { return locals.index[body].to_u64() }
+    if locals.index.len() <= body {
+        locals.index.reserve(body + 1 - locals.index.len())
+        while locals.index.len() <= body { locals.index.push(0) }
+    }
+    let deps = Dependencies { recursive: recursive || m.nodes[body].op == "[", written: !recursive }
+    // An imported operator's formal may share its name with a variable
+    // in the importing module. Resolve in the first caller's scope.
+    // append_key requires every captured binding on later calls and
+    // refuses a caller that shadows any other resolved name.
+    let end = limit
+    while end > 0 {
+        end -= 1
+        let binding = frame.locals[end]
+        if binding.source is .Outer { limit: visible } { end = visible }
+        else { deps.captures.push(binding.name) }
+    }
+    if !dependencies(m, body, mut deps, 0) || deps.slots.len() + deps.next.len() + deps.free.len() > 8 || locals.plans.len() >= 2048 {
+        locals.index[body] = 1
+        return 1
+    }
+    locals.plans.push(LocalMemo { slots: deps.slots, next: deps.next, names: deps.free, resolved: deps.resolved, may_delay: deps.creates_function })
+    let index = locals.plans.len() + 1
+    locals.index[body] = index.to_u32()
+    index
+}
+
+// Preserve argument order. XOR of the first two IDs alone sends every
+// equal pair to one bucket and aliases (a, b) with (b, a). Mix once
+// before indexing so the tag bits do not determine the bucket.
+@overflow(wrap)
+priv fn append_hash(hash: u64, word: u64) -> u64 {
+    (hash ^ word) * 1099511628211
+}
+
+priv fn key_word(mut key: LocalKey, word: u64) {
+    key.values[key.size] = word
+    key.hash = append_hash(key.hash, word)
+    key.size += 1
+}
+
+priv fn local_answer(plan: LocalMemo, key: LocalKey) -> u64 {
+    if key.size + 2 > plan.stride { return 0 }
+    let at = (key.hash & (plan.width - 1)) * plan.stride
+    let answer = plan.answers[at]
+    if answer == 0 { return 0 }
+    for i in 0..plan.stride - 2 {
+        if plan.answers[at + i + 2] != key.values[i] { return 0 }
+    }
+    answer
+}
+
+// A concrete input contributes its value ID. A suspended argument
+// contributes its site and the inputs of that site in the caller. Each
+// site fixes its arity. The top bit distinguishes sites from values.
+// Reuse a strict result if we have it, but never force an argument here.
+priv fn append_key(m: Model, mut locals: Locals, values: Vec<Value>, active: bool, lazy: bool, at: u64,
+                   cur: Vec<u64>, nxt: Vec<u64>, frame: Frame, limit: u64,
+                   mut key: LocalKey, mut budget: u64) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    let plan = locals.plans[at]
+    if shadowed(plan.resolved, frame, limit) { return false }
+    if (active && (!plan.slots.is_empty() || !plan.next.is_empty())) || (lazy && plan.may_delay) { return false }
+    for slot_id in plan.slots {
+        let row = if frame.primed { nxt } else { cur }
+        if slot_id >= row.len() || row[slot_id] == 0 || values[heap_slot(row[slot_id])].delayed { return false }
+        key_word(mut key, row[slot_id])
+    }
+    for slot_id in plan.next {
+        if frame.primed || slot_id >= nxt.len() || nxt[slot_id] == 0 || values[heap_slot(nxt[slot_id])].delayed { return false }
+        key_word(mut key, nxt[slot_id])
+    }
+    let names = plan.names.len()
+    for n in 0..names {
+        if key.size == 8 { return false }
+        let .Some(i) = lookup_binding(frame, limit, locals.plans[at].names[n]) else { return false }
+        let b = frame.locals[argument_source(m, frame, i)]
+        if b.source is .Strict { value } {
+            if value == 0 || values[heap_slot(value)].delayed { return false }
+            key_word(mut key, value)
+            continue
+        }
+        let .Argument { expr, limit: caller } = b.source else { return false }
+        if caller >= limit { return false }
+        let arg = m.nodes[expr]
+        let id = if arg.op == "local" && arg.observation == 0 { arg.args[0] } else { expr }
+        let sub = local_plan(m, mut locals, id, false, frame, caller)
+        if sub < 2 { return false }
+        let nested = LocalKey {}
+        if !append_key(m, mut locals, values, active, lazy, sub - 2, cur, nxt, frame, caller,
+                       mut nested, mut budget) { return false }
+        let known = local_answer(locals.plans[sub - 2], nested)
+        if known != 0 { key_word(mut key, known); continue }
+        if key.size + 1 + nested.size > 8 { return false }
+        key_word(mut key, id | (1u64 << 63))
+        for j in 0..nested.size { key_word(mut key, nested.values[j]) }
+    }
+    key.hash = std.hash.mix64(key.hash)
+    true
+}
+
+priv fn local_key(m: Model, mut locals: Locals, values: Vec<Value>, active: bool, lazy: bool, at: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame, limit: u64) -> Option<LocalKey> {
+    let key = LocalKey {}
+    let budget = 32u64
+    if !append_key(m, mut locals, values, active, lazy, at, cur, nxt, frame, limit, mut key, mut budget) { return .None }
+    .Some(key)
+}
+
+// A lookup can borrow the whole stack and stop at the caller's
+// boundary. Copy that prefix only when evaluating the expression.
+priv fn caller_frame(frame: Frame, limit: u64) -> Frame {
+    Frame { locals: frame.locals.slice(0, limit), primed: frame.primed, depth: frame.depth }
+}
+
+priv fn force_local(m: Model, mut pool: Pool, body: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame, limit: u64) -> Operand needs { Host } fails { Problem } {
+    if pool.optimized && memoized_local(m, mut pool, body, cur, nxt, frame, limit)? is .Some(value) { return .Value(value) }
+    if limit < frame.locals.len() {
+        return force_in_context(m, mut pool, body, cur, nxt, caller_frame(frame, limit), true)?
+    }
+    force_in_context(m, mut pool, body, cur, nxt, frame, false)?
+}
+
+// A strict argument takes a single word. A suspended argument may
+// take more words on a later call. Widen all rows together, padding
+// with zeros. Zero can never be a site or a bound value.
+priv fn store_local(mut locals: Locals, index: u64, move key: LocalKey, value: u64) {
+    insert_local(mut locals.plans[index], mut locals.words, move key, value)
+}
+
+priv fn insert_local(mut plan: LocalMemo, mut words: u64, move key: LocalKey, value: u64) {
+    let width = plan.width
+    let stride = plan.stride
+    if width == 0 { width = if key.size == 0 { 1u64 } else { 32u64 } }
+    else if width < 2048 && plan.answers[(key.hash & (width - 1)) * stride] != 0 {
+        plan.collisions += 1
+        if plan.collisions >= width && words + width * stride <= 1048576 { width *= 2 }
+    }
+    if key.size + 2 > stride { stride = key.size + 2 }
+    if stride != plan.stride || width != plan.width {
+        let count = words - plan.answers.len() + width * stride
+        if count > 1048576 { return }
+        words = count
+        let rows = Vec.filled(width * stride, 0u64)
+        let old = plan.stride
+        for i in 0..plan.width {
+            let src = i * old
+            if plan.answers[src] == 0 { continue }
+            let target = (plan.answers[src + 1] & (width - 1)) * stride
+            for j in 0..old { rows[target + j] = plan.answers[src + j] }
+        }
+        plan.width = width
+        plan.stride = stride
+        plan.collisions = 0
+        plan.answers = move rows
+    }
+    let at = (key.hash & (width - 1)) * stride
+    plan.answers[at] = value
+    plan.answers[at + 1] = key.hash
+    for j in 0..stride - 2 { plan.answers[at + j + 2] = key.values[j] }
+}
+
+// Audit a cache hit with a fresh set of activations. A failed plan can
+// fall back to the interpreter, so save discrepancies outside that plan.
+priv fn audit_value(m: Model, mut pool: Pool, body: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame, expected: u64) needs { Host } {
+    if !pool.mismatch.is_empty() { return }
+    let contexts = std.mem.replace(mut pool.local_values, Contexts {})
+    let optimized = std.mem.replace(mut pool.optimized, false)
+    let tables = std.mem.replace(mut pool.tables.enabled, false)
+    let guards = std.mem.replace(mut pool.guards.enabled, false)
+    let active = std.mem.replace(mut pool.guards.active, false)
+    let actual = try eval(m, mut pool, body, cur, nxt, frame)
+    pool.guards.active = active
+    pool.guards.enabled = guards
+    pool.tables.enabled = tables
+    pool.optimized = optimized
+    pool.local_values = move contexts
+    if actual is .Ok(value) && value == expected { return }
+    let detail = match move actual { .Ok(v) => render(pool, v), .Err(e) => e.message }
+    pool.mismatch = "Cached ${m.nodes[body].op} at ${m.nodes[body].location} returned ${render(pool, expected)}, interpreter returned $detail"
+}
+
+priv fn require_agreement(pool: Pool) fails { Problem } {
+    if !pool.mismatch.is_empty() { fail evaluation(pool.mismatch) }
+}
+
+priv fn memoized_local(m: Model, mut pool: Pool, body: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame, limit: u64) -> Option<u64> needs { Host } fails { Problem } {
+    if !pool.observing {
+        let index = local_plan(m, mut pool.locals, body, false, frame, limit)
+        if pool.lazy && index > 1 && pool.locals.plans[index - 2].may_delay {
+            // A later DOMAIN or Len must see the same unforced object
+            // chosen by an earlier application in this activation.
+            pool.locals.index[body] = 1
+            return .None
+        }
+        if index > 1 && local_key(m, mut pool.locals, pool.heap, pool.guards.active, pool.lazy, index - 2, cur, nxt, frame, limit) is .Some(key) {
+            let known = local_answer(pool.locals.plans[index - 2], key)
+            if known != 0 {
+                pool.locals.hits += 1
+                if pool.audit { audit_value(m, mut pool, body, cur, nxt, caller_frame(frame, limit), known) }
+                return .Some(known)
+            }
+            pool.locals.misses += 1
+            let value = if limit == frame.locals.len() { eval_operand(m, mut pool, body, cur, nxt, frame)? }
+                else { eval_operand(m, mut pool, body, cur, nxt, caller_frame(frame, limit))? }
+            // A suspended result needs the identity of this activation.
+            // Only pure expressions reach this path. Stop probing the value
+            // cache and let the caller install the argument in its context.
+            let .Value(id) = value else { pool.locals.index[body] = 1; return .None }
+            if !value_at(pool, id).delayed {
+                store_local(mut pool.locals, index - 2, move key, id)
+                pool.retained = next_id(pool)
+            }
+            return .Some(id)
+        }
+    }
+    .None
+}

@@ -1,0 +1,86 @@
+namespace engine
+
+// A negated property built from state predicates and eventualities can
+// be witnessed by a finite prefix. Fairness still needs an infinite suffix.
+priv fn finite_formula(m: Model, f: Formula, id: u64, partial: bool) -> bool fails { Problem } {
+    let t = f.terms[id]
+    match t.rule {
+        .Yes | .No => true
+        .Atom => level_number(expression_level(m, t.left)?) <= 1
+        .Both => finite_formula(m, f, t.left, partial)? && finite_formula(m, f, t.right, partial)?
+        .Either => {
+            let a = finite_formula(m, f, t.left, partial)?
+            let b = finite_formula(m, f, t.right, partial)?
+            if partial { a || b } else { a && b }
+        }
+        .Eventually => finite_formula(m, f, t.left, partial)?
+        _ => false
+    }
+}
+
+priv struct Monitor {
+    unseen: Map<Vec<u8>, Vec<UnseenView>> = Map.new()
+    graph: ProductGraph = ProductGraph {}
+    waiting: Vec<Vec<u64>> = []
+}
+
+// A state may be reached again with new obligations. Resume those
+// paths immediately if we already know the state's successors.
+priv fn advance_monitor(m: Model, cfg: Config, mut s: Search, mut monitor: Monitor, f: Formula, parent: u64) -> bool needs { Host } fails { Problem } {
+    if monitor.waiting.len() < s.states.count {
+        monitor.waiting.reserve(s.states.count - monitor.waiting.len())
+        while monitor.waiting.len() < s.states.count { monitor.waiting.push([]) }
+    }
+    if s.projected { return view_step(m, cfg, mut s, mut monitor, f, parent, true)? }
+    if parent == 0 {
+        for state in 0..s.result.initial {
+            s.pool.runtime.level = 1
+            let row = state_row(s.states, state)
+            let options = progress_formula(m, mut s.pool, f, [f.first], row, row, .Prefix)?
+            for option in move options {
+                let v = vertex(mut monitor.graph, Vertex { state, obligations: option.future, parent: 0 })
+                monitor.waiting[state].push(v)
+            }
+        }
+        return false
+    }
+    let ready = std.mem.replace(mut monitor.waiting[parent - 1], [])
+    let cursor: u64 = 0
+    while cursor < ready.len() {
+        let index = ready[cursor]
+        cursor += 1
+        let src = monitor.graph.vertices[index].state
+        history(m, mut s, src + 1)?
+        s.pool.runtime.level = state_depth(s.states, src)
+        if monitor.graph.vertices[index].obligations.is_empty() {
+            let prior = std.mem.replace(mut s.result.trace, [])
+            product_prefix(m, mut s, monitor.graph, index)
+            if s.result.exit == 11 { s.result.counterexample = std.mem.replace(mut s.result.trace, move prior) }
+            return true
+        }
+        for k in 0..outdegree(s, src) {
+            let state = edge_at(s, src, k).dest
+            s.pool.runtime.level = state_depth(s.states, state)
+            let row = state_row(s.states, state)
+            let options = progress_formula(m, mut s.pool, f, monitor.graph.vertices[index].obligations, row, row, .Prefix)?
+            for option in move options {
+                let before = monitor.graph.vertices.len()
+                let id = vertex(mut monitor.graph, Vertex { state, obligations: option.future, parent: index + 1, edge: k })
+                if id < before { continue }
+                if state < parent { ready.push(id) }
+                else { monitor.waiting[state].push(id) }
+            }
+        }
+    }
+    false
+}
+
+test "finite temporal violations stop unbounded searches even with cycle checks off" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nSafe == [](x = 1 => [](x # 3))\n===="
+    let r = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+        check_with_graph(spec, "INIT Init NEXT Next PROPERTY Safe", true, .None, CheckOptions { skip_liveness: true })?
+    }
+    assert r.exit == 12 && r.generated == 5 && r.distinct == 5 && r.queue == 1
+    assert r.trace.len() == 4 && r.trace[3].state[0] == "3"
+    assert r.loop_to == -1 && r.final_states == 0
+}

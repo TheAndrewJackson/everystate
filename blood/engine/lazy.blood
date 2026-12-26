@@ -1,0 +1,121 @@
+namespace engine
+
+// Application evaluates a container before selecting an element. A
+// function inside the container captures its environment. Its range is
+// only evaluated if the element is used.
+priv struct Closure {
+    node: u64
+    frame: Frame
+    cur: Vec<u64>
+    nxt: Vec<u64>
+}
+
+// A search expansion owns its pending branches. When they are gone,
+// closures reachable only through the local memo can go with them. Pin
+// the batch if an interned container, constant, label or runtime effect
+// can expose a closure after that boundary. Strict state IDs never move.
+priv struct LazyScope {
+    active: bool = false
+    escaped: bool = false
+    base: u64 = 0
+    temporary: Vec<u64> = []
+    free: Vec<u64> = []
+    recycled: u64 = 0
+}
+
+priv fn begin_scope(mut pool: Pool) {
+    pool.scope.active = !pool.runtime.contextual && pool.runtime.effects == 0
+    pool.scope.escaped = false
+    pool.scope.base = pool.closures.len()
+}
+
+priv fn end_scope(mut pool: Pool) {
+    pool.scope.active = false
+    if pool.scope.temporary.is_empty() { return }
+    if !pool.scope.escaped && !pool.runtime.contextual && pool.runtime.effects == 0 {
+        clear_contexts(mut pool.local_values)
+        pool.closures.truncate(pool.scope.base)
+        for id in pool.scope.temporary {
+            pool.heap[heap_slot(id)] = Value { kind: .Unbound }
+            pool.scope.free.push(id)
+        }
+        pool.scope.recycled += pool.scope.temporary.len()
+    }
+    pool.scope.temporary.clear()
+}
+
+priv fn delay(mut pool: Pool, node: u64, set: u64, frame: Frame, cur: Vec<u64>, nxt: Vec<u64>) -> u64 {
+    let index = pool.closures.len()
+    pool.closures.push(Closure { node, frame: frame.clone(), cur: cur.clone(), nxt: nxt.clone() })
+    let value = Value { kind: .Lazy, backing: .Closure { index }, items: [set], delayed: true }
+    let id = pool.scope.free.pop() ?? next_id(pool)
+    if id == next_id(pool) { pool.heap.push(move value) }
+    else { pool.heap[heap_slot(id)] = move value }
+    if pool.scope.active { pool.scope.temporary.push(id) }
+    pool.retained = next_id(pool)
+    id
+}
+
+
+priv fn lazy_eval(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let previous = pool.lazy
+    pool.lazy = true
+    let value = eval(m, mut pool, id, cur, nxt, frame) catch { e => { pool.lazy = previous; fail e } }
+    pool.lazy = previous
+    value
+}
+
+priv fn strict_value(m: Model, mut pool: Pool, value: u64, nested: bool) -> u64 needs { Host } fails { Problem } {
+    if !value_at(pool, value).delayed { return value }
+    let v = expanded_value(value_at(pool, value))
+    if v.kind == .Lazy {
+        let .Closure { index } = v.backing else { fail evaluation("Missing closure") }
+        let c = pool.closures[index].clone()
+        let previous = pool.lazy
+        pool.lazy = false
+        let result = eval(m, mut pool, c.node, c.cur, c.nxt, c.frame) catch {
+            e => { pool.lazy = previous; e.in_function = nested; fail e }
+        }
+        pool.lazy = previous
+        if value_at(pool, result).kind == .Lazy { fail evaluation("Expected an enumerable set") }
+        return result
+    }
+    for x in mut v.items { let old = x; x = strict_value(m, mut pool, old, true)? }
+    for x in mut v.keys { let old = x; x = strict_value(m, mut pool, old, true)? }
+    if v.kind == .Set { return set_value(mut pool, move v.items)? }
+    if v.kind == .Function { return function_value(mut pool, move v.keys, move v.items)? }
+    v.delayed = false
+    intern(mut pool, move v)
+}
+
+priv fn apply_value(m: Model, mut pool: Pool, v: u64, key: u64) -> u64 needs { Host } fails { Problem } {
+    if value_at(pool, v).kind != .Lazy { return binary(mut pool, "[", v, key)? }
+    let .Closure { index } = value_at(pool, v).backing else { fail evaluation("Missing closure") }
+    let c = pool.closures[index].clone()
+    let n = m.nodes[c.node]
+    let set = item_at(value_at(pool, v), 0)
+    if (!n.widths.is_empty() && value_at(pool, key).kind != .Tuple) || !member(mut pool, key, set)? { fail outside_domain(m, mut pool, c.node, key, c.cur, c.nxt, c.frame) }
+    let capture = recursive_scope(m, n, c.node, c.frame)?
+    let scope = bind_pattern(m, pool, capture, n, key)?
+    eval(m, mut pool, n.args[1], c.cur, c.nxt, scope)?
+}
+
+priv fn recursive_scope(m: Model, n: Node, id: u64, frame: Frame) -> Frame fails { Problem } {
+    if n.recursive.is_empty() { return frame.clone() }
+    if frame.depth >= 100 { fail Problem { exit: 255, message: "Stack overflow" } }
+    let nested = frame.clone()
+    nested.depth += 1
+    nested.locals.push(Binding { name: binding_id(m, n.recursive)?, source: .Argument { expr: id, limit: frame.locals.len() } })
+    nested
+}
+
+// A local name first demanded as a function keeps that lazy value. A
+// later DOMAIN or Len on the same binding can reuse its shape.
+priv fn selected_local(m: Model, mut pool: Pool, body: u64, key: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame, limit: u64) -> u64 needs { Host } fails { Problem } {
+    let previous = pool.lazy
+    pool.lazy = true
+    let value = force_local(m, mut pool, body, cur, nxt, frame, limit) catch { e => { pool.lazy = previous; fail e } }
+    pool.lazy = previous
+    let selected = force_set(m, mut pool, value, cur, nxt)?
+    apply_value(m, mut pool, selected, key)?
+}

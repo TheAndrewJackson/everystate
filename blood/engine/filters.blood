@@ -1,0 +1,337 @@
+namespace engine
+
+// The expression that consumes a set owns its unevaluated predicates.
+// LETs and arguments can keep copies keyed by both state rows.
+// Closed definitions have an identity independent of the calling frame.
+// A pending set cannot enter the value interner or a state table.
+priv enum Operand {
+    Value(u64)
+    Pending(Box<PredicateSet>)
+}
+
+@derive(Copy, Eq)
+priv enum SetOrigin { Fresh, Argument(u64), Definition(u64) }
+
+priv fn identify_set(move value: Operand, site: SetOrigin) -> Operand {
+    match move value {
+        .Value(id) => .Value(id)
+        .Pending(expr) => {
+            let target = expr.view_of_mut()
+            // A definition can outlive the argument which returned its set.
+            // Keep an existing definition's identity when following an alias.
+            if target[0].origin == .Fresh || (site is .Definition(_) && target[0].origin is .Argument(_)) {
+                target[0].origin = site
+            }
+            .Pending(expr)
+        }
+    }
+}
+
+priv struct PredicateSet {
+    formula: PendingSet
+    origin: SetOrigin = .Fresh
+}
+
+priv fn suspended_set(move formula: PendingSet) -> Operand {
+    .Pending(Box.new(PredicateSet { formula }))
+}
+
+priv enum PendingSet {
+    Filter { source: Operand, node: u64, frame: Frame }
+    Pair { kind: Kind, left: Operand, right: Operand }
+    Power(Operand)
+    Space { domain_id: u64, range: Operand }
+}
+
+priv fn set_operand(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> Operand needs { Host } fails { Problem } {
+    let operand = eval_operand(m, mut pool, id, cur, nxt, frame)?
+    if operand is .Value(value) { require_set(pool, value, m.nodes[id].location)? }
+    operand
+}
+
+priv fn contains(m: Model, mut pool: Pool, key: u64, set: Operand, cur: Vec<u64>, nxt: Vec<u64>) -> bool needs { Host } fails { Problem } {
+    if set is .Pending(expr) && forced_argument(pool.local_values, expr.view().origin) is .Some(value) {
+        return member(mut pool, key, value)?
+    }
+    match set {
+        .Value(id) => member(mut pool, key, id)?
+        .Pending(expr) => match expr.view().formula {
+            .Filter { source, node, frame } => {
+                if !contains(m, mut pool, key, source, cur, nxt)? { return false }
+                let n = m.nodes[node]
+                let nested = bind_pattern(m, pool, frame, n, key)?
+                let answer = eval(m, mut pool, n.args[1], cur, nxt, nested)?
+                predicate_value(pool, answer, m.nodes[n.args[1]].location)?
+            }
+            .Space { domain_id, range } => {
+                // Compare the keys first. A range predicate may have effects,
+                // may fail, or may be defined over an infinite set.
+                if range is .Value(id) {
+                    let raw = intern(mut pool, Value { kind: .Space, items: [domain_id, id] })
+                    return member(mut pool, key, raw)?
+                }
+                let candidate = value_at(pool, key)
+                if candidate.kind == .Atom {
+                    if candidate.atom == 0 { return false }
+                    fail evaluation("Attempted to check if the typed model value ${render(pool, key)} is an element of\n${describe_operand(pool, set)}")
+                }
+                if candidate.kind != .Tuple && candidate.kind != .Function {
+                    fail non_function(pool, key, describe_operand(pool, set))
+                }
+                if !same_domain(mut pool, key, domain_id)? { return false }
+                for i in 0..item_count(value_at(pool, key)) {
+                    let x = item_at(value_at(pool, key), i)
+                    if !contains(m, mut pool, x, range, cur, nxt)? { return false }
+                }
+                true
+            }
+            .Power(base) => {
+                let k = value_at(pool, key).kind
+                if !set_kind(k) {
+                    fail evaluation("Attempted to check if the non-set value:\n${render(pool, key)}\nis in ${describe_operand(pool, set)}")
+                }
+                if infinite_builtin(pool, key) {
+                    fail evaluation("Attempted to check if a non-enumerable set is an element of SUBSET")
+                }
+                contained_in(m, mut pool, key, base, cur, nxt)?
+            }
+            .Pair { kind, left, right } => {
+                let hit = contains(m, mut pool, key, left, cur, nxt)?
+                if kind == .Union { return hit || contains(m, mut pool, key, right, cur, nxt)? }
+                hit && contains(m, mut pool, key, right, cur, nxt)? == (kind == .Intersection)
+            }
+        }
+    }
+}
+
+priv fn infinite_builtin(pool: Pool, id: u64) -> bool {
+    let v = value_at(pool, id)
+    v.kind == .Naturals || v.kind == .Integers || v.kind == .Reals || v.kind == .Anything ||
+        v.kind == .Strings || (v.kind == .Sequence && v.items.len() == 1)
+}
+
+priv fn describe_operand(pool: Pool, operand: Operand) -> str {
+    match operand {
+        .Value(id) => render(pool, id)
+        .Pending(expr) => match expr.view().formula {
+            .Power(base) => "SUBSET ${describe_operand(pool, base)}"
+            .Space { domain_id, range } => if empty_literal(pool, domain_id) { "{<<>>}" }
+                else { "[${render(pool, domain_id)} -> ${describe_operand(pool, range)}]" }
+            .Filter { source, .. } => "{x \\in ${describe_operand(pool, source)} : ...}"
+            .Pair { kind, left, right } => {
+                let op = if kind == .Union { "\\cup" } else if kind == .Intersection { "\\cap" } else { "\\" }
+                "${describe_operand(pool, left)} $op ${describe_operand(pool, right)}"
+            }
+        }
+    }
+}
+
+priv fn power_base(pool: Pool, operand: Operand) -> Option<Operand> {
+    match operand {
+        .Value(id) => {
+            if value_at(pool, id).kind == .Power { return .Some(.Value(value_at(pool, id).items[0])) }
+            .None
+        }
+        .Pending(expr) => if expr.view().formula is .Power(base) { .Some(base.clone()) } else { .None }
+    }
+}
+
+// SUBSET A is contained in SUBSET B exactly when A is contained in B.
+// Peel matching constructors only after validating both operands.
+priv fn subset_of(m: Model, mut pool: Pool, left: Operand, right: Operand, cur: Vec<u64>, nxt: Vec<u64>, location: str) -> bool needs { Host } fails { Problem } {
+    if power_base(pool, left) is .Some(a) && power_base(pool, right) is .Some(b) {
+        return subset_of(m, mut pool, a, b, cur, nxt, location)?
+    }
+    let source = force_set(m, mut pool, left, cur, nxt) catch {
+        e => { if e.location.is_empty() && e.message.starts_with("Attempted to enumerate") { e.location = location.clone() }; fail e }
+    }
+    if infinite_builtin(pool, source) {
+        fail evaluation("Attempted to evaluate an expression of form S \\subseteq T, but S was not enumerable.\n$location")
+    }
+    if value_at(pool, source).kind == .Interval && right is .Value(id) && value_at(pool, id).kind == .Interval {
+        let x = value_at(pool, source).items
+        let y = value_at(pool, id).items
+        return int_value(x[0]) >= int_value(y[0]) && int_value(x[1]) <= int_value(y[1])
+    }
+    contained_in(m, mut pool, source, right, cur, nxt)?
+}
+
+priv fn contained_in(m: Model, mut pool: Pool, a: u64, b: Operand, cur: Vec<u64>, nxt: Vec<u64>) -> bool needs { Host } fails { Problem } {
+    let set = enumerable(mut pool, a)?
+    for i in 0..item_count(value_at(pool, set)) {
+        let key = item_at(value_at(pool, set), i)
+        if !contains(m, mut pool, key, b, cur, nxt)? { return false }
+    }
+    true
+}
+
+priv fn select_members(m: Model, mut pool: Pool, a: u64, b: Operand, keep: bool, cur: Vec<u64>, nxt: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    if b is .Value(set) { return keep_members(mut pool, a, set, keep)? }
+    let raw = value_at(pool, a).kind == .Unsorted
+    let source = if raw { a } else { enumerable(mut pool, a)? }
+    let result: Vec<u64> = []
+    for i in 0..item_count(value_at(pool, source)) {
+        let x = item_at(value_at(pool, source), i)
+        if contains(m, mut pool, x, b, cur, nxt)? == keep { result.push(x) }
+    }
+    if raw { return written_set(mut pool, move result)? }
+    intern(mut pool, Value { kind: .Set, items: result })
+}
+
+priv fn explicit_operand(pool: Pool, op: Operand) -> bool {
+    op is .Value(id) && reducible(value_at(pool, id).kind)
+}
+
+priv fn empty_literal(pool: Pool, id: u64) -> bool {
+    value_at(pool, id).kind == .Set && item_count(value_at(pool, id)) == 0
+}
+
+priv fn finite_operand(mut pool: Pool, op: Operand) -> bool fails { Problem } {
+    match op {
+        .Value(id) => finite_set(mut pool, id)?
+        .Pending(expr) => match expr.view().formula {
+            .Filter { source, .. } => finite_operand(mut pool, source)?
+            .Power(source) => finite_operand(mut pool, source)?
+            .Space { domain_id, range } => empty_literal(pool, domain_id) ||
+                (range is .Value(id) && empty_literal(pool, id)) ||
+                (finite_set(mut pool, domain_id)? && finite_operand(mut pool, range)?)
+            .Pair { kind, left, right } => {
+                let a = finite_operand(mut pool, left)?
+                if kind == .Union { return a && finite_operand(mut pool, right)? }
+                a || (kind == .Intersection && finite_operand(mut pool, right)?)
+            }
+        }
+    }
+}
+
+// All uses of a suspended argument share one set. Materializing it
+// answers later membership queries without replaying effects. A LET
+// definition which captures a predicate is evaluated afresh instead.
+priv fn forced_argument(memo: Contexts, origin: SetOrigin) -> Option<u64> {
+    if origin is .Argument(cell) && cell >= memo.first && cell - memo.first < memo.entries.len() &&
+        memo.entries[cell - memo.first].answer is .Value(value) { return .Some(value) }
+    .None
+}
+
+priv fn force_set(m: Model, mut pool: Pool, operand: Operand, cur: Vec<u64>, nxt: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    let origin = match operand { .Value(value) => return value, .Pending(expr) => expr.view().origin }
+    if forced_argument(pool.local_values, origin) is .Some(value) { return value }
+    let value = materialize(m, mut pool, operand, cur, nxt)?
+    if origin is .Argument(cell) && cell >= pool.local_values.first && cell - pool.local_values.first < pool.local_values.entries.len() {
+        pool.local_values.entries[cell - pool.local_values.first].answer = .Value(value)
+        pool.retained = next_id(pool)
+    }
+    value
+}
+
+priv fn same_operand(a: Operand, b: Operand) -> bool {
+    if a is .Pending(x) && b is .Pending(y) {
+        if x.view().origin != .Fresh && x.view().origin == y.view().origin { return true }
+        if x.view().formula is .Power(s) && y.view().formula is .Power(t) { return same_operand(s, t) }
+    }
+    false
+}
+
+priv fn materialize(m: Model, mut pool: Pool, operand: Operand, cur: Vec<u64>, nxt: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    match operand {
+        .Value(id) => id
+        .Pending(expr) => match expr.view().formula {
+            .Filter { source, node, frame } => {
+                let base = force_set(m, mut pool, source, cur, nxt)?
+                if infinite_builtin(pool, base) {
+                    fail evaluation("Attempted to enumerate { x \\in S : p(x) } when S:\n${render(pool, base)}\nis not enumerable")
+                }
+                eval_bound(m, mut pool, node, cur, nxt, frame, base)?
+            }
+            .Space { domain_id, range } => {
+                // The empty function exists even when the range cannot be enumerated.
+                if empty_literal(pool, domain_id) {
+                    let unit = tuple(mut pool, [])
+                    return set_value(mut pool, [unit])?
+                }
+                let rhs = force_set(m, mut pool, range, cur, nxt)?
+                if empty_literal(pool, rhs) && nonempty_domain(pool, domain_id) { return rhs }
+                intern(mut pool, Value { kind: .Space, items: [domain_id, rhs] })
+            }
+            .Power(source) => {
+                let base = force_set(m, mut pool, source, cur, nxt)?
+                intern(mut pool, Value { kind: .Power, items: [base] })
+            }
+            .Pair { kind, left, right } => {
+                if kind == .Union {
+                    let a = force_set(m, mut pool, left, cur, nxt)?
+                    let b = force_set(m, mut pool, right, cur, nxt)?
+                    return combine_sets(mut pool, "\\cup", a, b)?
+                }
+                if kind == .Intersection && (explicit_operand(pool, right) || !finite_operand(mut pool, left)?) {
+                    let source = force_set(m, mut pool, right, cur, nxt)?
+                    return select_members(m, mut pool, source, left, true, cur, nxt)?
+                }
+                let source = force_set(m, mut pool, left, cur, nxt)?
+                select_members(m, mut pool, source, right, kind == .Intersection, cur, nxt)?
+            }
+        }
+    }
+}
+
+priv fn eval_sets(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> Operand needs { Host } fails { Problem } {
+    let left = set_operand(m, mut pool, n.args[0], cur, nxt, frame)?
+    let right = set_operand(m, mut pool, n.args[1], cur, nxt, frame)?
+    if n.op == "\\subseteq" {
+        return .Value(boolean(subset_of(m, mut pool, left, right, cur, nxt, n.location)?))
+    }
+    if left is .Value(a) && right is .Value(b) {
+        let x = strict_value(m, mut pool, a, true)?
+        let y = strict_value(m, mut pool, b, true)?
+        return .Value(combine_sets(mut pool, n.op, x, y)?)
+    }
+    // Symbolic members can still form an ordered enumeration.
+    // Try to normalize before applying the source-order rule.
+    if left is .Value(id) && value_at(pool, id).kind == .Unsorted {
+        left = .Value(enumerable(mut pool, id) ?? id)
+    }
+    if right is .Value(id) && value_at(pool, id).kind == .Unsorted {
+        right = .Value(enumerable(mut pool, id) ?? id)
+    }
+    let kind: Kind = if n.op == "\\cup" { .Union } else if n.op == "\\cap" { .Intersection } else { .Difference }
+    if kind == .Union && explicit_operand(pool, right) {
+        return suspended_set(PendingSet.Pair { kind, left: right, right: left })
+    }
+    if kind == .Intersection && right is .Value(b) && value_at(pool, b).kind == .Unsorted {
+        return .Value(select_members(m, mut pool, b, left, true, cur, nxt)?)
+    }
+    if kind != .Union && left is .Value(a) && (value_at(pool, a).kind == .Unsorted ||
+        (kind == .Difference && reducible(value_at(pool, a).kind))) {
+        return .Value(select_members(m, mut pool, a, right, kind == .Intersection, cur, nxt)?)
+    }
+    suspended_set(PendingSet.Pair { kind, left, right })
+}
+
+priv fn contains_expr(m: Model, mut pool: Pool, source: u64, key: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> bool needs { Host } fails { Problem } {
+    let n = m.nodes[source]
+    if n.op == "{" {
+        // Evaluate every element before testing any of them. A direct
+        // enumeration uses equality in source order, even for mixed kinds.
+        let items: Vec<u64> = []
+        for arg in n.args { items.push(eval(m, mut pool, arg, cur, nxt, frame)?) }
+        for item in items {
+            if binary(mut pool, "=", item, key)? == 2 { return true }
+        }
+        return false
+    }
+    if n.op == ".." {
+        let low = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+        let high = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+        let first = number(low)?
+        let last = number(high)?
+        if first > last { return false }
+        let key_value = value_at(pool, key)
+        if key_value.kind == .Atom && key_value.atom == 0 { return false }
+        if key_value.kind != .Int {
+            fail evaluation("Attempted to check if the value:\n${render(pool, key)}\nis in the integer interval $first..$last")
+        }
+        return int_value(key) >= first && int_value(key) <= last
+    }
+    let set = eval_operand(m, mut pool, source, cur, nxt, frame)?
+    contains(m, mut pool, key, set, cur, nxt)?
+}

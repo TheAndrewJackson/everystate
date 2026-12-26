@@ -1,6 +1,23 @@
 namespace engine
 
+@derive(Copy)
+priv struct Minimum {
+    value: u64
+    subset: u64
+}
+
 priv struct Group {
+    minima: Map<u64, Minimum> = Map.new()
+    subsets: Vec<Vec<u64>> = []
+    words: u64 = 0
+    cache: Map<u64, u64> = Map.new()
+    homogeneous: bool = false
+    safe: Vec<u8> = []
+    refine: bool = false
+    active: Vec<u64> = []
+    audit: bool = false
+    original: Map<Vec<u8>, Vec<u8>> = Map.new()
+    reduced: Map<Vec<u8>, Vec<u8>> = Map.new()
     domain: Vec<u64> = []
     images: Vec<Vec<u64>> = []
 }
@@ -17,53 +34,336 @@ priv fn permutations(mut images: Vec<Vec<u64>>, mut items: Vec<u64>, offset: u64
     }
 }
 
-priv fn group(m: Model, mut pool: Pool, name: str) -> Group fails { Problem } {
+priv fn group(m: Model, mut pool: Pool, name: str) -> Group needs { Host } fails { Problem } {
     if name.is_empty() { return Group {} }
-    let n = m.nodes[definition(m, name)?]
-    if n.op != "ref" || n.name != "Permutations" || n.args.len() != 1 { fail config_error("Expected a permutation group") }
+    let id = named_predicate(m, name, "symmetry function")?
     let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
+    for _ in 0..m.defs.len() {
+        let node = m.nodes[id]
+        if node.op != "ref" || !node.args.is_empty() { break }
+        let .Some(d) = m.defs.get_view(node.name) else { break }
+        id = d.body
+    }
+    let n = m.nodes[id]
+    if n.op != "ref" || n.name != "Permutations" || n.args.len() != 1 || m.defs.contains(n.name) {
+        let set = eval(m, mut pool, id, empty, empty, Frame {})?
+        return generated_group(mut pool, set, name)?
+    }
     let set = eval(m, mut pool, n.args[0], empty, empty, Frame {})?
     let items = elements(mut pool, set)?
     if items.len() > 8 { fail config_error("Permutation group too large") }
     for v in items {
-        if pool.values[v].kind != .Atom { fail config_error("Expected model values in the symmetry set") }
+        if value_at(pool, v).kind != .Atom { fail config_error("Expected model values in the symmetry set") }
     }
     let images: Vec<Vec<u64>> = []
     permutations(mut images, mut items, 0)
     Group { domain: items, images }
 }
 
-priv fn image(mut pool: Pool, id: u64, from_ids: Vec<u64>, to_ids: Vec<u64>) -> u64 fails { Problem } {
-    let kind = pool.values[id].kind
-    if kind == .Atom {
-        for i in 0..from_ids.len() { if from_ids[i] == id { return to_ids[i] } }
-        return id
-    }
+// Cache by the requested value and permutation. An ID can be large
+// even when very few values have been permuted. A set used as an
+// equality key has a different representation from a TLA+ set.
+priv fn image_key(id: u64, permutation: u64, set_key: bool) -> u64 {
+    // Groups have at most 40320 members. A zero key is never cached.
+    if id >= (1u64 << 47) { return 0 }
+    (id << 17) | (permutation << 1) | (if set_key { 1u64 } else { 0u64 })
+}
+
+priv fn cache_image(mut pool: Pool, mut sym: Group, key: u64, result: u64) {
+    if key == 0 || sym.cache.len() >= 262144 { return }
+    sym.cache.insert(key, result)
+    pool.retained = next_id(pool)
+}
+
+priv fn image(mut pool: Pool, mut sym: Group, id: u64, permutation: u64) -> u64 fails { Problem } {
+    // Both group constructors put the identity permutation first.
+    if permutation == 0 { return id }
+    let kind = value_at(pool, id).kind
     if kind == .Int || kind == .Bool || kind == .Text { return id }
-    let v = pool.values[id].clone()
-    for item in mut v.items { let old = item; item = image(mut pool, old, from_ids, to_ids)? }
-    for key in mut v.keys { let old = key; key = image(mut pool, old, from_ids, to_ids)? }
-    if kind == .Set { return set_value(mut pool, move v.items)? }
-    if kind == .Function { return function_value(mut pool, move v.keys, move v.items)? }
-    intern(mut pool, move v)
+    let key = image_key(id, permutation, false)
+    if sym.cache.lookup(key) is .Some(hit) { return hit }
+    let result = if kind == .Atom {
+        for i in 0..sym.domain.len() {
+            if sym.domain[i] == id { break sym.images[permutation][i] }
+        } else { id }
+    } else {
+        let v = expanded_value(value_at(pool, id))
+        let changed = false
+        for item in mut v.items {
+            let old = item
+            item = image(mut pool, mut sym, old, permutation)?
+            if item != old { changed = true }
+        }
+        let reordered = false
+        for field in mut v.keys {
+            let old = field
+            field = image(mut pool, mut sym, old, permutation)?
+            if field != old { reordered = true }
+        }
+        if !changed && !reordered { id }
+        else if kind == .Set { set_value(mut pool, move v.items)? }
+        else if kind == .Function && reordered { function_value(mut pool, move v.keys, move v.items)? }
+        else { intern(mut pool, move v) }
+    }
+    cache_image(mut pool, mut sym, key, result)
+    result
+}
+
+// A top-level set is used only for equality here. Sort its permuted
+// element IDs directly, without comparing record fields. The resulting
+// tuple is a private key. The low bit in the identity row distinguishes
+// this key from a tuple with exactly the same elements.
+priv fn set_image(mut pool: Pool, mut sym: Group, id: u64, permutation: u64) -> u64 fails { Problem } {
+    let key = image_key(id, permutation, true)
+    if sym.cache.lookup(key) is .Some(hit) { return hit }
+    let items = value_at(pool, id).items.clone()
+    if permutation != 0 {
+        for item in mut items { item = image(mut pool, mut sym, item, permutation)? }
+    }
+    items.sort_by { a, b => a.cmp(b) }
+    let result = tuple(mut pool, move items)
+    cache_image(mut pool, mut sym, key, result)
+    result
+}
+
+// A column order based on the kind of each value is constant throughout
+// an orbit. Resolve atoms and functions first. Only permutations tied on
+// all earlier columns can affect the minimum of a large set of records.
+// A value ID is an exact total order for this check. VIEW still requires
+// the language's specific representative and uses the source order.
+priv fn orbit_key(mut pool: Pool, mut sym: Group, row: Vec<u64>) -> Vec<u64> fails { Problem } {
+    let best = row.clone()
+    for v in mut best { v = v << 1 }
+    let active = std.mem.replace(mut sym.active, [])
+    if sym.subsets.is_empty() {
+        let all: Vec<u64> = Vec.with_capacity(sym.images.len())
+        for i in 0..sym.images.len() { all.push(i) }
+        sym.subsets.push(move all)
+    }
+    let subset = 0u64
+    for stage in 0..3 {
+        for i in 0..row.len() {
+            let kind = value_at(pool, row[i]).kind
+            if kind == .Int || kind == .Bool || kind == .Text { continue }
+            let rank = if kind == .Atom { 0u64 } else if kind == .Set { 2u64 } else { 1u64 }
+            if rank != stage { continue }
+            // States often agree on several columns. A minimum depends
+            // only on this value and the permutations still tied. Save
+            // narrowed subsets once and refer to them by index.
+            let saved = subset < sym.subsets.len()
+            let size = if saved { sym.subsets[subset].len() } else { active.len() }
+            let cache = saved && size >= 4 && row[i] <= 4294967295
+            let key = (subset << 32) | row[i]
+            if cache && sym.minima.lookup(key) is .Some(entry) {
+                best[i] = (entry.value << 1) | (if kind == .Set { 1u64 } else { 0u64 })
+                subset = entry.subset
+                continue
+            }
+            let count = 0u64
+            let low = 0u64
+            for at in 0..size {
+                let j = if saved { sym.subsets[subset][at] } else { active[at] }
+                let value = if kind == .Set { set_image(mut pool, mut sym, row[i], j)? }
+                    else if j == 0 { row[i] } else { image(mut pool, mut sym, row[i], j)? }
+                if low == 0 || value < low { low = value; count = 0 }
+                if value == low {
+                    if count < active.len() { active[count] = j } else { active.push(j) }
+                    count += 1
+                }
+            }
+            active.truncate(count)
+            if saved && size != count {
+                subset = sym.subsets.len()
+                if cache && sym.words + count <= 65536 && sym.minima.len() < 8192 {
+                    sym.words += count
+                    sym.subsets.push(active.clone())
+                }
+            }
+            if cache && subset < sym.subsets.len() && sym.minima.len() < 8192 {
+                sym.minima.insert(key, Minimum { value: low, subset })
+                pool.retained = next_id(pool)
+            }
+            best[i] = (low << 1) | (if kind == .Set { 1u64 } else { 0u64 })
+        }
+    }
+    sym.active = move active
+    best
+}
+
+priv fn permutation_group(sym: Group) -> bool {
+    if !sym.homogeneous || sym.domain.len() > 32 || sym.images[0] != sym.domain { return false }
+    for items in sym.images {
+        if items.len() != sym.domain.len() { return false }
+        for atom in sym.domain { if !items.contains(atom) { return false } }
+    }
+    true
+}
+
+// Permuting homogeneous names can still make a comparison fail. For
+// example, swapping two keys of [a |-> 0, b |-> "s"] compares 0 with
+// "s". Prove comparability for flat scalar maps and sets of records.
+// More complicated shapes keep the original order and diagnostics.
+priv fn scalar_shape(pool: Pool, a: u64, b: u64) -> bool {
+    let v = value_at(pool, a)
+    let w = value_at(pool, b)
+    if v.kind != w.kind { return false }
+    v.kind == .Int || v.kind == .Bool || v.kind == .Text || (v.kind == .Atom && v.atom == w.atom)
+}
+
+priv fn record_shape(pool: Pool, a: u64, b: u64) -> bool {
+    let v = value_at(pool, a)
+    let w = value_at(pool, b)
+    if v.kind != w.kind || v.keys != w.keys || v.items.len() != w.items.len() { return false }
+    if v.packed || w.packed || (v.kind != .Tuple && v.kind != .Function) { return false }
+    for k in v.keys { if value_at(pool, k).kind != .Text { return false } }
+    for i in 0..v.items.len() {
+        if !scalar_shape(pool, v.items[i], w.items[i]) { return false }
+    }
+    true
+}
+
+priv fn comparable_images(pool: Pool, id: u64) -> bool {
+    let v = value_at(pool, id)
+    if v.kind == .Function && !v.keys.is_empty() && value_at(pool, v.keys[0]).kind == .Atom {
+        for k in v.keys { if !scalar_shape(pool, v.keys[0], k) { return false } }
+        for item in v.items { if !scalar_shape(pool, v.items[0], item) { return false } }
+        return true
+    }
+    if v.kind != .Set { return scalar_shape(pool, id, id) || record_shape(pool, id, id) }
+    if v.items.is_empty() { return true }
+    let first = v.items[0]
+    if scalar_shape(pool, first, first) { return v.items.all { x => scalar_shape(pool, first, x) } }
+    // Records of different arities compare by size before any fields.
+    // Check each arity against an example of the same arity.
+    let samples: [u64; 17] = [0; 17]
+    for item in v.items {
+        if value_at(pool, item).kind != value_at(pool, first).kind { return false }
+        let size = item_count(value_at(pool, item))
+        if size >= 17 { return false }
+        if samples[size] == 0 { samples[size] = item }
+        if !record_shape(pool, samples[size], item) { return false }
+    }
+    true
+}
+
+priv fn can_refine(pool: Pool, mut sym: Group, row: Vec<u64>) -> bool {
+    for id in row {
+        if id >= 131072 {
+            if !comparable_images(pool, id) { return false }
+            continue
+        }
+        if sym.safe.len() <= id { sym.safe.resize_u8(id + 1, 0) }
+        if sym.safe[id] == 0 { sym.safe[id] = boolean(comparable_images(pool, id)).to_u8() }
+        if sym.safe[id] == 1 { return false }
+    }
+    true
 }
 
 // Keep the original witness. Only the visited table gets the representative.
-priv fn identity(m: Model, cfg: Config, mut pool: Pool, sym: Group, row: Vec<u64>) -> Vec<u8> fails { Problem } {
-    if !cfg.view_name.is_empty() {
-        let value = projection(m, mut pool, cfg.view_name, row)?
-        return row_bytes([value])
+priv fn identity(m: Model, cfg: Config, mut pool: Pool, mut sym: Group, values: Vec<u64>) -> Vec<u64> needs { Host } fails { Problem } {
+    if !cfg.view_name.is_empty() && sym.images.is_empty() {
+        let value = projection(m, mut pool, cfg.view_name, values)?
+        return [state_value(mut pool, value)?]
     }
-    if sym.images.is_empty() { return row_bytes(row) }
+    if !(values.any { v => value_at(pool, v).symbolic }) { return canonical_identity(m, cfg, mut pool, mut sym, values)? }
+    let row = values.clone()
+    for i in 0..row.len() { row[i] = state_value(mut pool, values[i])? }
+    canonical_identity(m, cfg, mut pool, mut sym, row)?
+}
+
+priv fn canonical_identity(m: Model, cfg: Config, mut pool: Pool, mut sym: Group, row: Vec<u64>) -> Vec<u64> needs { Host } fails { Problem } {
+    if sym.images.is_empty() { return row.clone() }
+    let key: Vec<u64> = []
+    let reduced = sym.refine && can_refine(pool, mut sym, row)
+    if reduced {
+        key = orbit_key(mut pool, mut sym, row)?
+        if !sym.audit { return key }
+    }
+    // Materialize the complete image before comparing it. An ill-typed
+    // image can fail even if an earlier column would lose the comparison.
     let best = row.clone()
-    for mapping in sym.images {
-        let ids: Vec<u64> = []
-        for x in row { ids.push(image(mut pool, x, sym.domain, mapping)?) }
-        for i in 0..ids.len() {
-            if ids[i] == best[i] { continue }
-            if ids[i] < best[i] { best = ids }
+    let candidate: Vec<u64> = Vec.with_capacity(row.len())
+    for j in 1..sym.images.len() {
+        candidate.clear()
+        for value in row { candidate.push(image(mut pool, mut sym, value, j)?) }
+        for i in 0..row.len() {
+            if candidate[i] == best[i] { continue }
+            if checked_order(pool, candidate[i], best[i])? is .Less {
+                candidate = std.mem.replace(mut best, move candidate)
+            }
             break
         }
     }
-    row_bytes(best)
+    if !cfg.view_name.is_empty() {
+        let value = projection(m, mut pool, cfg.view_name, best)?
+        return [state_value(mut pool, value)?]
+    }
+    if reduced && sym.audit {
+        let original = row_bytes(best)
+        let encoded = row_bytes(key)
+        // Each partition must refine the other. Comparing representative
+        // bytes alone would incorrectly reject a change of total order.
+        if sym.original.get_view(original) is .Some(saved) && saved.to_owned() != encoded {
+            fail evaluation("Permutation search split an orbit")
+        }
+        if sym.reduced.get_view(encoded) is .Some(saved) && saved.to_owned() != original {
+            fail evaluation("Permutation search joined distinct orbits")
+        }
+        sym.original.insert(original.clone(), encoded.clone())
+        sym.reduced.insert(move encoded, move original)
+        return key
+    }
+    if sym.refine { for v in mut best { v = v << 1 } }
+    best
+}
+
+priv fn all_permutations(mut pool: Pool, set: u64) -> u64 fails { Problem } {
+    let items = elements(mut pool, set)?
+    if items.len() > 8 { fail config_error("Permutation group too large") }
+    let images: Vec<Vec<u64>> = []
+    permutations(mut images, mut items, 0)
+    let result: Vec<u64> = []
+    for row in move images {
+        result.push(function_value(mut pool, items.clone(), move row)?)
+    }
+    set_value(mut pool, move result)?
+}
+
+priv fn generated_group(mut pool: Pool, set: u64, name: str) -> Group fails { Problem } {
+    let generators = elements(mut pool, set) catch {
+        _ => fail config_error("The symmetry operator $name must evaluate to a set of permutations.")
+    }
+    let atoms: Vec<u64> = []
+    for g in generators {
+        let keys = domain(mut pool, g) catch {
+            _ => fail config_error("Symmetry function must have model values as domain and range.")
+        }
+        for i in 0..keys.len() {
+            let v = item_at(value_at(pool, g), i)
+            if value_at(pool, keys[i]).kind != .Atom || value_at(pool, v).kind != .Atom {
+                fail config_error("Symmetry function must have model values as domain and range.")
+            }
+            if !atoms.contains(keys[i]) { atoms.push(keys[i]) }
+        }
+    }
+    // A generator fixes every model value outside its explicit domain.
+    // Compose each new mapping with the original generators until closed.
+    let seen: Set<Vec<u8>> = Set.new()
+    seen.insert(row_bytes(atoms))
+    let images: Vec<Vec<u64>> = [atoms.clone()]
+    let head: u64 = 0
+    while head < images.len() {
+        for g in generators {
+            let row: Vec<u64> = []
+            for key in images[head] {
+                row.push(if probe_position(pool, g, key) is .Some(i) { item_at(value_at(pool, g), i) } else { key })
+            }
+            if seen.insert(row_bytes(row)) {
+                if images.len() >= 40320 { fail config_error("Permutation group too large") }
+                images.push(move row)
+            }
+        }
+        head += 1
+    }
+    Group { domain: atoms, images }
 }

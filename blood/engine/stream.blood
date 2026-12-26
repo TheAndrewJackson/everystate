@@ -1,0 +1,190 @@
+namespace engine
+
+// TLC's ValueOutputStream stores signed integers in network byte order.
+// Short nonnegative lengths use two bytes, longer ones use four, negated.
+priv fn stream_int(mut out: Vec<u8>, value: i64) {
+    let bits = if value < 0 { (4294967296 + value).to_u64() } else { value.to_u64() }
+    for i in 0..4 { out.push(((bits >> (24 - 8 * i)) & 255).to_u8()) }
+}
+
+priv fn stream_nat(mut out: Vec<u8>, count: u64) {
+    if count > 32767 { stream_int(mut out, -count.to_i64()); return }
+    out.push((count >> 8).to_u8())
+    out.push((count & 255).to_u8())
+}
+
+priv fn stream_text(mut out: Vec<u8>, text: str) {
+    out.push(3)
+    stream_int(mut out, 0)
+    stream_int(mut out, -1)
+    let count: i64 = 0
+    for c in text.chars() { count += if c > 65535 { 2i64 } else { 1i64 } }
+    stream_int(mut out, count)
+    // The format keeps only the low byte of each Java char.
+    for c in text.chars() {
+        if c > 65535 { out.push((((c - 65536) >> 10) & 255).to_u8()) }
+        out.push((c & 255).to_u8())
+    }
+}
+
+priv fn stream_write(mut pool: Pool, id: u64, mut out: Vec<u8>) fails { Problem } {
+    let v = value_at(pool, id).to_owned()
+    match v.kind {
+        .Bool => { out.push(0); out.push(if id == 2 { 1u8 } else { 0u8 }) }
+        .Int => { out.push(1); stream_int(mut out, int_value(id)) }
+        .Text => stream_text(mut out, raw_text(pool, id))
+        .Tuple => {
+            out.push(7)
+            stream_nat(mut out, item_count(v))
+            for value in contents(v) { stream_write(mut pool, value, mut out)? }
+        }
+        .Function => {
+            let record = v.keys.all { key => value_at(pool, key).kind == .Text }
+            if record {
+                out.push(4)
+                stream_int(mut out, -v.keys.len().to_i64())
+            } else {
+                out.push(9)
+                stream_nat(mut out, v.keys.len())
+                out.push(2)
+            }
+            for i in 0..v.keys.len() {
+                stream_write(mut pool, v.keys[i], mut out)?
+                stream_write(mut pool, item_at(v, i), mut out)?
+            }
+        }
+        .Interval => {
+            out.push(23)
+            for key in contents(v) { stream_int(mut out, int_value(key)) }
+        }
+        _ => {
+            let values = elements(mut pool, id) catch { _ => fail evaluation("IOSerialize cannot serialize the value:\n${render(pool, id)}") }
+            out.push(5)
+            stream_int(mut out, -values.len().to_i64())
+            for value in values { stream_write(mut pool, value, mut out)? }
+        }
+    }
+}
+
+priv struct ValueInput {
+    bytes: Vec<u8>
+    at: u64 = 0
+    handles: Vec<u64> = []
+}
+
+priv fn stream_byte(mut input: ValueInput) -> u64 fails { Problem } {
+    if input.at >= input.bytes.len() { fail evaluation("IODeserialize: unexpected end of file.") }
+    input.at += 1
+    input.bytes[input.at - 1].to_u64()
+}
+
+priv fn stream_number(mut input: ValueInput, short: bool) -> i64 fails { Problem } {
+    let bits = stream_byte(mut input)? * 256 + stream_byte(mut input)?
+    if short && bits <= 32767 { return bits.to_i64() }
+    bits = bits * 65536 + stream_byte(mut input)? * 256 + stream_byte(mut input)?
+    if bits < 2147483648 { return bits.to_i64() }
+    bits.to_i64() - 4294967296
+}
+
+priv fn stream_size(mut input: ValueInput, short: bool) -> u64 fails { Problem } {
+    let length = stream_number(mut input, short)?
+    if length < 0 { (-length).to_u64() } else { length.to_u64() }
+}
+
+priv fn stream_read(mut pool: Pool, mut input: ValueInput, depth: u64) -> u64 fails { Problem } {
+    if depth > 256 { fail evaluation("IODeserialize: value nested too deeply.") }
+    let tag = stream_byte(mut input)?
+    match tag {
+        0 => return boolean(stream_byte(mut input)? != 0)
+        1 => return integer(stream_number(mut input, false)?)?
+        23 => {
+            let lo = integer(stream_number(mut input, false)?)?
+            let hi = integer(stream_number(mut input, false)?)?
+            return binary(mut pool, "..", lo, hi)?
+        }
+        26 => {
+            let index = stream_size(mut input, true)?
+            if index >= input.handles.len() || input.handles[index] == 0 { fail evaluation("IODeserialize: dangling back reference.") }
+            return input.handles[index]
+        }
+        21 => fail evaluation("IODeserialize: model values cannot be deserialized.")
+        3 | 4 | 5 | 7 | 9 => {}
+        _ => fail evaluation("ValueInputStream: Can not unpickle a value of kind $tag")
+    }
+    let slot = input.handles.len()
+    input.handles.push(0)
+    if tag == 3 {
+        let _ = stream_number(mut input, false)?
+        let _ = stream_number(mut input, false)?
+        let length = stream_number(mut input, false)?
+        let text = ""
+        if length > 0 {
+            for _ in 0..length.to_u64() { std.text.push_scalar(mut text, stream_byte(mut input)?.to_u32()) }
+        }
+        let value = string_id(mut pool, text)
+        input.handles[slot] = value
+        return value
+    }
+    let count = stream_size(mut input, tag == 7 || tag == 9)?
+    let keys: Vec<u64> = []
+    let items: Vec<u64> = []
+    let interval = tag == 9 && stream_byte(mut input)? == 0
+    let lo = 0i64
+    if interval {
+        lo = stream_number(mut input, false)?
+        let _ = stream_number(mut input, false)?
+    }
+    for i in 0..count {
+        if interval { keys.push(integer(lo + i.to_i64())?) }
+        else if tag == 4 || tag == 9 { keys.push(stream_read(mut pool, mut input, depth + 1)?) }
+        items.push(stream_read(mut pool, mut input, depth + 1)?)
+    }
+    let value = match tag {
+        5 => set_value(mut pool, move items)?
+        7 => tuple(mut pool, move items)
+        _ => function_value(mut pool, move keys, move items)?
+    }
+    input.handles[slot] = value
+    value
+}
+
+priv fn io_stream(mut pool: Pool, name: str, args: Vec<u64>) -> u64 needs { Host } fails { Problem } {
+    pool.runtime.contextual = true
+    pool.runtime.effects += 1
+    if name == "IOSerialize" {
+        let path = path_arg(pool, name, args[1])?
+        let bytes: Vec<u8> = []
+        stream_write(mut pool, args[0], mut bytes)?
+        if args[2] != 1 { bytes = std.compress.gzip.compress(bytes.view_of()) }
+        Host.save_file(path, bytes, false) catch {
+            e => fail evaluation("Attempted to apply the operator overridden by the Java method\npublic static final tlc2.value.IValue tlc2.overrides.IOUtils.ioSerialize(tlc2.value.IValue,tlc2.value.impl.StringValue,tlc2.value.impl.BoolValue) throws java.io.IOException,\nbut it produced the following error:\n${e.message}")
+        }
+        return 2
+    }
+    let path = path_arg(pool, name, args[0])?
+    let .Some(bytes) = Host.load_file(path) else { fail evaluation("$path (No such file or directory)") }
+    if args[1] != 1 {
+        bytes = read_gzip(bytes, path)?
+    }
+    let input = ValueInput { bytes }
+    stream_read(mut pool, mut input, 0)?
+}
+
+priv fn read_gzip(source: Vec<u8>, path: str) -> Vec<u8> fails { Problem } {
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 536870912 })
+    let out: Vec<u8> = []
+    // GZIPInputStream stops after the last complete member when trailing
+    // bytes are not a gzip header. A truncated member is still an error.
+    let result = try {
+        let _ = decoder.push_bounded(source.view_of(), 536870912, mut out)?
+        let _ = decoder.finish(mut out)?
+    }
+    if result is .Err(reason) {
+        match reason {
+            .BadMagic => if decoder.members() == 0 { fail evaluation("IODeserialize: $path: Not in GZIP format") }
+            .Truncated => fail evaluation("IODeserialize: $path: Unexpected end of ZLIB input stream")
+            _ => fail evaluation("IODeserialize: $path: Corrupt GZIP trailer")
+        }
+    }
+    out
+}

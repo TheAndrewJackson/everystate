@@ -1,0 +1,157 @@
+namespace engine
+
+// Normalize the brace form at statement boundaries. Braces inside TLA+
+// expressions still mean sets. Keep source positions for assertions.
+priv fn keyword_at(t: Token, text: str) -> Token {
+    Token { line: t.line, col: t.col, text: text.clone() }
+}
+
+priv fn c_expression(mut p: Parser, mut out: Vec<Token>, until: str, bindings: bool) fails { Problem } {
+    let level: u64 = 0
+    while true {
+        let t = p.tokens[p.at]
+        if t.text.is_empty() { fail pcal_expected(t, until) }
+        if level == 0 && (t.text == until || (until == ";" && (t.text == "}" || t.text == "or" || t.text == "else"))) { return }
+        if t.text == "(" || t.text == "{" || t.text == "[" || t.text == "<<" { level += 1 }
+        if t.text == ")" || t.text == "}" || t.text == "]" || t.text == ">>" {
+            if level == 0 { fail pcal_expected(t, until) }
+            level -= 1
+        }
+        if bindings && level == 0 && t.text == ";" { out.push(keyword_at(t, ",")) }
+        else { out.push(t.clone()) }
+        p.at += 1
+    }
+}
+
+priv fn c_statement(mut p: Parser, mut out: Vec<Token>, depth: u64) fails { Problem } {
+    if depth >= 48 { fail syntax(p, "Algorithm nested too deeply") }
+    let labelled = p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == ":"
+    if labelled {
+        out.push(p.tokens[p.at].clone())
+        out.push(p.tokens[p.at + 1].clone())
+        p.at += 2
+        if peek(p) == "+" || peek(p) == "-" { out.push(p.tokens[p.at].clone()); p.at += 1 }
+    }
+    let t = p.tokens[p.at].clone()
+    if eat(mut p, "{") {
+        if peek(p) == "}" { fail pcal_location(t, "Empty statement list") }
+        if labelled && p.at + 2 < p.tokens.len() && p.tokens[p.at + 1].text == ":" {
+            fail at_statement(p.tokens[p.at + 2], "Duplicate labeling of statement")
+        }
+        while !eat(mut p, "}") { c_statement(mut p, mut out, depth + 1)? }
+    } else if t.text == "while" || t.text == "if" || t.text == "with" || t.text == "either" {
+        p.at += 1
+        out.push(t.clone())
+        if t.text != "either" {
+            expect_token(mut p, "(")?
+            c_expression(mut p, mut out, ")", t.text == "with")?
+            expect_token(mut p, ")")?
+            out.push(keyword_at(t, if t.text == "if" { "then" } else { "do" }))
+        }
+        c_statement(mut p, mut out, depth + 1)?
+        if t.text == "if" && eat(mut p, "else") {
+            out.push(keyword_at(t, "else"))
+            c_statement(mut p, mut out, depth + 1)?
+        }
+        while t.text == "either" && eat(mut p, "or") {
+            out.push(keyword_at(t, "or"))
+            c_statement(mut p, mut out, depth + 1)?
+        }
+        out.push(keyword_at(t, "end"))
+        out.push(t.clone())
+        out.push(keyword_at(t, ";"))
+    } else {
+        if t.text == "}" || t.text == "or" || t.text == "else" { fail pcal_location(t, "Empty statement list") }
+        c_expression(mut p, mut out, ";", false)?
+        out.push(keyword_at(p.tokens[p.at], ";"))
+    }
+    let _ = eat(mut p, ";")
+}
+
+priv fn c_variables(mut p: Parser, mut out: Vec<Token>) fails { Problem } {
+    while true {
+        let level: u64 = 0
+        let start = p.at
+        while true {
+            let t = p.tokens[p.at]
+            if t.text.is_empty() { fail pcal_expected(t, ";") }
+            if level == 0 && p.at > start {
+                if t.text == ";" || ends_declarations(t.text) { break }
+                let prev = p.tokens[p.at - 1].text
+                if t.text == "{" && prev != "=" && prev != "\\in" && prev != "\\cup" && prev != "\\" { break }
+            }
+            if t.text == "(" || t.text == "[" || t.text == "{" || t.text == "<<" { level += 1 }
+            if t.text == ")" || t.text == "]" || t.text == "}" || t.text == ">>" {
+                if level == 0 { fail pcal_expected(t, ";") }
+                level -= 1
+            }
+            out.push(t.clone())
+            p.at += 1
+        }
+        out.push(keyword_at(p.tokens[p.at], ";"))
+        if !eat(mut p, ";") || peek(p) == "{" || ends_declarations(peek(p)) { break }
+    }
+}
+
+priv fn c_algorithm(mut p: Parser) fails { Problem } {
+    let out: Vec<Token> = [p.tokens[0].clone()]
+    p.at = 2
+    while !eat(mut p, "}") {
+        let t = p.tokens[p.at].clone()
+        if t.text == "variable" || t.text == "variables" {
+            c_variables(mut p, mut out)?
+            continue
+        }
+        if eat(mut p, "define") {
+            out.push(t.clone())
+            expect_token(mut p, "{")?
+            c_expression(mut p, mut out, "}", false)?
+            expect_token(mut p, "}")?
+            out.push(keyword_at(t, "end"))
+            out.push(t.clone())
+            out.push(keyword_at(t, ";"))
+            let _ = eat(mut p, ";")
+            continue
+        }
+        if eat(mut p, "fair") {
+            out.push(t.clone())
+            if eat(mut p, "+") { out.push(keyword_at(t, "+")) }
+        }
+        let word = peek(p)
+        let sequential = word == "{"
+        if !sequential {
+            if word != "macro" && word != "procedure" && word != "process" { fail pcal_expected(p.tokens[p.at], "{") }
+            out.push(p.tokens[p.at].clone())
+            p.at += 1
+            if word == "process" {
+                expect_token(mut p, "(")?
+                c_expression(mut p, mut out, ")", false)?
+                expect_token(mut p, ")")?
+            } else {
+                out.push(p.tokens[p.at].clone())
+                let _ = ident(mut p)?
+                out.push(p.tokens[p.at].clone())
+                expect_token(mut p, "(")?
+                c_expression(mut p, mut out, ")", false)?
+                expect_token(mut p, ")")?
+                out.push(keyword_at(t, ")"))
+            }
+            if peek(p) == "variables" || peek(p) == "variable" {
+                c_variables(mut p, mut out)?
+            }
+        }
+        out.push(keyword_at(t, "begin"))
+        c_statement(mut p, mut out, 0)?
+        if !sequential {
+            out.push(keyword_at(t, "end"))
+            out.push(keyword_at(t, word))
+            out.push(keyword_at(t, ";"))
+        }
+    }
+    let end = p.tokens[p.at - 1]
+    out.push(keyword_at(end, "end"))
+    out.push(keyword_at(end, "algorithm"))
+    out.push(keyword_at(end, ""))
+    p.tokens = move out
+    p.at = 0
+}

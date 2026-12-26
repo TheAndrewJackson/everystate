@@ -3,6 +3,21 @@ namespace engine
 // Children are indices in a single postorder table. A node can be shared
 // by several parents, for example the domain of a grouped quantifier.
 priv struct Node {
+    declaration: Option<u64> = .None
+    binding: u64 = 0
+    cache_level: Option<Level> = .None
+    imported: bool = false
+    // Original expression substituted for an instance variable, plus one.
+    observation: u64 = 0
+    labelled: bool = false
+    boundary: u64 = 0
+    shadow: u64 = 0
+    recursive: str = ""
+    field: bool = false
+    case_branch: bool = false
+    grouped: bool = false
+    infix: bool = false
+    widths: Vec<u64> = []
     unpack: Vec<str> = []
     location: str = ""
     op: str
@@ -11,6 +26,14 @@ priv struct Node {
 }
 
 priv struct Definition {
+    bindings: Vec<u64> = []
+    visible_at: u64 = 0
+    checked: bool = false
+    resolved: str = ""
+    heading: str = ""
+    rank: u64 = 0
+    overridden: bool = false
+    signature: Vec<u64> = []
     owner: str = ""
     instance: bool = false
     body: u64
@@ -18,21 +41,47 @@ priv struct Definition {
     location: str = ""
 }
 
-priv struct Model {
+// An instance exports the original operator body. Calls made inside that
+// body still resolve through the declaring module's configuration.
+priv struct InstanceCall {
+    site: u64
+    owner: str
+    declaration: str
+    scope: str
+}
+
+pub struct Model {
+    bindings: Map<str, u64> = Map.new()
+    siblings: Map<str, Vec<Token>> = Map.new()
+    declarations: Map<str, str> = Map.new()
+    pending_numeral: str = ""
+    selectors: Map<u64, Vec<Selector>> = Map.new()
+    locals: Map<u64, Definition> = Map.new()
+    shadows: u64 = 0
+    instance_calls: Vec<InstanceCall> = []
     tokens: Vec<str> = []
+    parsed: Vec<str> = []
     loaded: Vec<str> = []
     loading: Vec<str> = []
     symbols: u64 = 72
     nodes: Vec<Node> = []
+    var_positions: Vec<u64> = []
     vars: Vec<str> = []
     defs: Map<str, Definition> = Map.new()
     constants: Vec<str> = []
     arities: Map<str, u64> = Map.new()
     assumptions: Vec<u64> = []
+    assumption_locations: Vec<str> = []
     module_name: str = ""
 }
 
 priv struct Parser {
+    issues: Vec<str> = []
+    parameters: Map<str, str> = Map.new()
+    nested: Map<str, Vec<Token>> = Map.new()
+    standard_instances: Map<str, str> = Map.new()
+    instances: Vec<str> = []
+    prefixes: Vec<str> = []
     private_names: Map<str, str> = Map.new()
     aliases: Vec<str> = []
     bodies: Vec<u64> = []
@@ -47,7 +96,7 @@ priv fn peek(p: Parser) -> str { p.tokens[p.at].text.clone() }
 
 priv fn syntax(p: Parser, message: str) -> Problem {
     let t = p.tokens[p.at].clone()
-    Problem { message: "$message at line ${t.line}, column ${t.col} near '${t.text}'" }
+    Problem { location: "line ${t.line}, col ${t.col} of module ${p.model.module_name}", message: "$message at line ${t.line}, column ${t.col} near '${t.text}'" }
 }
 
 priv fn take(mut p: Parser) -> str fails { Problem } {
@@ -64,14 +113,30 @@ priv fn eat(mut p: Parser, text: str) -> bool {
 }
 
 priv fn expect_token(mut p: Parser, text: str) fails { Problem } {
-    if !eat(mut p, text) { fail syntax(p, "Expected $text") }
+    if eat(mut p, text) { return }
+    let token = p.tokens[p.at]
+    let found = token.text.clone()
+    if proof_step(p) {
+        let i = p.at + 1
+        while i < p.tokens.len() && p.tokens[i].line == token.line && p.tokens[i].col == token.col + found.len() {
+            found.push(p.tokens[i].text)
+            i += 1
+        }
+    }
+    if found == "]" && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text.starts_with("_") { found.push("_") }
+    fail Problem { message: "Expected '$text' but found '$found' at line ${token.line}, col ${token.col} of module ${p.model.module_name}" }
+}
+
+priv fn name_token(name: str) -> bool {
+    let i: u64 = 0
+    while i < name.len() && digit(name.byte(i)) { i += 1 }
+    i < name.len() && letter(name.byte(i))
 }
 
 priv fn ident(mut p: Parser) -> str fails { Problem } {
     let name = peek(p)
-    let i: u64 = 0
-    while i < name.len() && digit(name.byte(i)) { i += 1 }
-    if i == name.len() || !letter(name.byte(i)) { fail syntax(p, "Expected a name") }
+    if name.is_empty() { fail Problem { message: "Unexpected end of file but found '<EOF>' at line ${p.tokens[p.at].line}, col 0 of module ${p.model.module_name}" } }
+    if !name_token(name) { fail syntax(p, "Expected a name") }
     take(mut p)?
 }
 
@@ -79,6 +144,35 @@ priv fn names(mut p: Parser) -> Vec<str> fails { Problem } {
     let out: Vec<str> = [ident(mut p)?]
     while eat(mut p, ",") { out.push(ident(mut p)?) }
     out
+}
+
+priv fn parameters(mut p: Parser, mut signature: Vec<u64>) -> Vec<str> fails { Problem } {
+    let params: Vec<str> = []
+    while true {
+        if peek(p) == "_" && p.at + 2 < p.tokens.len() && p.tokens[p.at + 2].text == "_" {
+            p.at += 1
+            params.push(take(mut p)?)
+            expect_token(mut p, "_")?
+            signature.push(2)
+            if !eat(mut p, ",") { break }
+            continue
+        }
+        check_binder(mut p, p.at)
+        let t = p.tokens[p.at]
+        p.parameters.insert(t.text.clone(), source_span(t, t, p.model.module_name))
+        params.push(ident(mut p)?)
+        let arity: u64 = 0
+        if eat(mut p, "(") {
+            expect_token(mut p, "_")?
+            arity = 1
+            while eat(mut p, ",") { expect_token(mut p, "_")?; arity += 1 }
+            expect_token(mut p, ")")?
+        }
+        signature.push(arity)
+        if !eat(mut p, ",") { break }
+    }
+    expect_token(mut p, ")")?
+    params
 }
 
 priv fn add(mut p: Parser, move n: Node) -> u64 {
@@ -92,15 +186,15 @@ priv fn prec(op: str) -> u64 {
         "=>" => 1
         "<=>" | "~>" => 2
         "/\\" | "\\/" => 3
-        "=" | "/=" | "<" | "<=" | ">" | ">=" | "\\in" | "\\notin" | "\\subseteq" => 5
+        "\\cdot" | "\\preceq" | "\\prec" | "\\doteq" | "=" | "/=" | "<" | "<=" | ">" | ">=" | "\\in" | "\\notin" | "\\subseteq" | "\\sqsubseteq" => 5
         "@@" => 6
         ":>" => 7
         "\\cup" | "\\cap" | "\\" => 8
         ".." => 9
-        "+" | "%" | "\\X" => 10
+        "(+)" | "(-)" | "++" | "+" | "%" | "\\X" => 10
         "-" => 11
-        "*" | "/" | "\\div" | "\\o" => 13
-        "^" => 14
+        "\\otimes" | "|" | "&" | "**" | "*" | "/" | "\\div" | "\\o" => 13
+        "^" | "^^" => 14
         "'" | "[" | "." => 16
         _ => 0
     }
@@ -126,12 +220,12 @@ priv fn conflict(p: Parser, index: u64, a: str, b: str) -> Problem {
 
 priv fn associative(op: str) -> bool {
     match op {
-        "/\\" | "\\/" | "@@" | "\\cap" | "\\cup" | "+" | "-" | "*" | "\\o" | "\\X" => true
+        "/\\" | "\\/" | "@@" | "\\cap" | "\\cup" | "(+)" | "(-)" | "+" | "-" | "*" | "\\o" | "\\X" => true
         _ => false
     }
 }
 
-priv fn sequence(mut p: Parser, end: str) -> Vec<u64> fails { Problem } {
+priv fn sequence(mut p: Parser, end: str) -> Vec<u64> needs { Sources } fails { Problem } {
     let args: Vec<u64> = []
     if !eat(mut p, end) {
         args.push(expr(mut p, 1)?)
@@ -143,14 +237,16 @@ priv fn sequence(mut p: Parser, end: str) -> Vec<u64> fails { Problem } {
 
 // A group "x, y \in S" makes two choices. A tuple pattern makes
 // one choice and binds its components together.
-priv fn bounds(mut p: Parser, op: str) -> Vec<Node> fails { Problem } {
+priv fn bounds(mut p: Parser, op: str) -> Vec<Node> needs { Sources } fails { Problem } {
     let result: Vec<Node> = []
     while true {
         let destructure = eat(mut p, "<<")
+        let start = p.at
         let group = names(mut p)?
+        check_bindings(mut p, start, group.len())
         if destructure { expect_token(mut p, ">>")? }
         if !destructure && result.is_empty() && peek(p) == ":" && (op == "\\A" || op == "\\E" || op == "CHOOSE") {
-            for name in move group { result.push(Node { op: "unbounded", name }) }
+            for name in move group { result.push(Node { op: "unbounded", name, unpack: [op.clone()] }) }
             break
         }
         expect_token(mut p, "\\in")?
@@ -164,9 +260,13 @@ priv fn bounds(mut p: Parser, op: str) -> Vec<Node> fails { Problem } {
 
 priv fn wrap_bounds(mut p: Parser, move groups: Vec<Node>, head: u64) -> u64 {
     let body = head
+    // TLC increments the first bound first. Nest the last bound
+    // outermost without changing the order of separate quantifiers.
+    if groups.len() > 1 && groups[0].op != "unbounded" { groups.reverse() }
     let flatten = false
     while !groups.is_empty() {
         let .Some(n) = (try groups.pop()).ok() else { break }
+        n.grouped = body != head
         n.args.push(body)
         let image = n.op == "image"
         body = add(mut p, move n)
@@ -176,28 +276,37 @@ priv fn wrap_bounds(mut p: Parser, move groups: Vec<Node>, head: u64) -> u64 {
     body
 }
 
-priv fn quantified(mut p: Parser, op: str) -> u64 fails { Problem } {
+priv fn quantified(mut p: Parser, op: str) -> u64 needs { Sources } fails { Problem } {
     let groups = bounds(mut p, op)?
     expect_token(mut p, ":")?
     let body = expr(mut p, 1)?
     wrap_bounds(mut p, move groups, body)
 }
 
-priv fn function_header(mut p: Parser) -> Node fails { Problem } {
+priv fn function_header(mut p: Parser) -> Node needs { Sources } fails { Problem } {
     let groups = bounds(mut p, "function")?
     if groups.len() == 1 { return groups[0].clone() }
     let params: Vec<str> = []
     let factors: Vec<u64> = []
+    let widths: Vec<u64> = []
     for group in move groups {
-        if !group.unpack.is_empty() { fail syntax(p, "Nested argument patterns are unsupported") }
-        params.push(group.name)
+        widths.push(group.unpack.len())
+        if group.unpack.is_empty() { params.push(group.name) }
+        else { for item in move group.unpack { params.push(move item) } }
         factors.push(group.args[0])
     }
     let domain = add(mut p, Node { op: "\\X", args: factors })
-    Node { op: "function", unpack: params, args: [domain] }
+    Node { op: "function", widths, unpack: params, args: [domain] }
 }
 
-priv fn square(mut p: Parser) -> u64 fails { Problem } {
+// A multi-argument application has one tuple key, including inside EXCEPT.
+priv fn application_key(mut p: Parser) -> u64 needs { Sources } fails { Problem } {
+    let keys = sequence(mut p, "]")?
+    if keys.is_empty() { fail syntax(p, "Missing function argument") }
+    if keys.len() == 1 { keys[0] } else { add(mut p, Node { op: "<<", args: keys }) }
+}
+
+priv fn square(mut p: Parser) -> u64 needs { Sources } fails { Problem } {
     if p.at + 1 < p.tokens.len() && (p.tokens[p.at + 1].text == "\\in" || p.tokens[p.at + 1].text == "," || peek(p) == "<<") {
         let function = function_header(mut p)?
         expect_token(mut p, "|->")?
@@ -234,8 +343,7 @@ priv fn square(mut p: Parser) -> u64 fails { Problem } {
                     let field = ident(mut p)?
                     path.push(add(mut p, Node { op: "literal", name: "\"$field\"" }))
                 } else if eat(mut p, "[") {
-                    path.push(expr(mut p, 1)?)
-                    expect_token(mut p, "]")?
+                    path.push(application_key(mut p)?)
                 } else { break }
             }
             if path.len() == 1 { fail syntax(p, "Missing EXCEPT path") }
@@ -250,13 +358,30 @@ priv fn square(mut p: Parser) -> u64 fails { Problem } {
     expect_token(mut p, "]")?
     let sub = take(mut p)?
     if !sub.starts_with("_") { fail syntax(p, "Expected an action subscript") }
-    let vars = if sub == "_" { expr(mut p, 16)? } else { add(mut p, Node { op: "ref", name: sub[1..sub.len()].clone() }) }
+    let vars = subscript(mut p, sub, 1)?
     add(mut p, Node { op: "box", args: [base, vars] })
 }
 
-priv fn prefix(mut p: Parser) -> u64 fails { Problem } {
+priv fn subscript(mut p: Parser, token: str, start: u64) -> u64 needs { Sources } fails { Problem } {
+    if token.len() == start { return expr(mut p, 16)? }
+    let name = token[start..token.len()].clone()
+    let at = p.tokens[p.at - 1]
+    let location = "line ${at.line}, col ${at.col + start} to line ${at.line}, col ${at.col + token.len() - 1} of module ${p.model.module_name}"
+    while eat(mut p, "!") { name.push("!"); name.push(ident(mut p)?) }
+    add(mut p, Node { op: "ref", name, location })
+}
+
+priv fn prefix(mut p: Parser) -> u64 needs { Sources } fails { Problem } {
+    if peek(p) == "====" { fail syntax(p, "Expected an expression") }
+    let start_token = p.at
     let col = p.tokens[p.at].col
     let token = take(mut p)?
+    if (peek(p) == "," || peek(p) == ")") && prec(token) > 0 && prec(token) < 16 {
+        let a = add(mut p, Node { op: "ref", name: "#left" })
+        let b = add(mut p, Node { op: "ref", name: "#right" })
+        let body = add(mut p, Node { op: token, args: [a, b] })
+        return add(mut p, Node { op: "lambda", unpack: ["#left", "#right"], args: [body] })
+    }
     match token {
         "(" => {
             let id = expr(mut p, 1)?
@@ -286,10 +411,16 @@ priv fn prefix(mut p: Parser) -> u64 fails { Problem } {
                 branches.push(expr(mut p, 1)?)
                 if !eat(mut p, "[]") { break }
             }
+            if p.model.nodes[fallback].op == "unmatched" {
+                let first = p.tokens[start_token]
+                let last = p.tokens[p.at - 1]
+                let end = last.col + last.text.len() - 1
+                p.model.nodes[fallback].location = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
+            }
             let i = tests.len()
             while i > 0 {
                 i -= 1
-                fallback = add(mut p, Node { op: "IF", args: [tests[i], branches[i], fallback] })
+                fallback = add(mut p, Node { op: "IF", case_branch: true, args: [tests[i], branches[i], fallback] })
             }
             fallback
         }
@@ -301,19 +432,107 @@ priv fn prefix(mut p: Parser) -> u64 fails { Problem } {
             let no = expr(mut p, 1)?
             add(mut p, Node { op: "IF", args: [cond, yes, no] })
         }
+        "LAMBDA" => {
+            let first = p.at
+            let unpack = names(mut p)?
+            check_bindings(mut p, first, unpack.len())
+            expect_token(mut p, ":")?
+            let body = expr(mut p, 1)?
+            add(mut p, Node { op: "lambda", unpack, args: [body] })
+        }
         "LET" => {
             let base = p.aliases.len()
+            let imports = p.instances.len()
+            let forwards: Map<str, str> = Map.new()
+            let declarations = p.parameters.clone()
+            let hidden = p.private_names.clone()
             while !eat(mut p, "IN") {
+                if eat(mut p, "RECURSIVE") {
+                    while true {
+                        let first = p.tokens[p.at].clone()
+                        let declared = ident(mut p)?
+                        if forwards.contains(declared) || p.aliases.contains(declared) || p.model.defs.contains(declared) { fail syntax(p, "Duplicate binding $declared") }
+                        let internal = "#${p.model.nodes.len()}!$declared"
+                        if eat(mut p, "(") {
+                            expect_token(mut p, "_")?
+                            while eat(mut p, ",") { expect_token(mut p, "_")? }
+                            expect_token(mut p, ")")?
+                        }
+                        p.parameters.insert(declared.clone(), source_span(first, p.tokens[p.at - 1], p.model.module_name))
+                        p.private_names.insert(declared.clone(), internal.clone())
+                        forwards.insert(move declared, move internal)
+                        if !eat(mut p, ",") { break }
+                    }
+                    continue
+                }
+                let start = p.tokens[p.at].clone()
                 let name = ident(mut p)?
-                if p.aliases.contains(name) || p.model.defs.contains(name) || p.model.vars.contains(name) {
+                if p.aliases.contains(name) {
                     fail syntax(p, "Duplicate binding $name")
                 }
+                let params: Vec<str> = []
+                if p.at + 2 < p.tokens.len() && prec(peek(p)) > 0 && prec(peek(p)) < 16 && p.tokens[p.at + 2].text == "==" {
+                    params.push(name.clone())
+                    name = take(mut p)?
+                    params.push(ident(mut p)?)
+                } else if eat(mut p, "(") {
+                    let first = p.at
+                    params = names(mut p)?
+                    check_bindings(mut p, first, params.len())
+                    expect_token(mut p, ")")?
+                }
+                let end = p.tokens[p.at - 1]
+                let heading = "line ${start.line}, col ${start.col} to line ${end.line}, col ${end.col + end.text.len() - 1} of module ${p.model.module_name}"
+                let header: Option<Node> = .None
+                if params.is_empty() && eat(mut p, "[") {
+                    let function = function_header(mut p)?
+                    function.recursive = name.clone()
+                    header = .Some(function)
+                    expect_token(mut p, "]")?
+                }
                 expect_token(mut p, "==")?
+                if header.is_none() && eat(mut p, "INSTANCE") {
+                    let prefix = "#${p.model.nodes.len()}!$name"
+                    import_instance(mut p, prefix, params)?
+                    p.instances.push(move name)
+                    p.prefixes.push(move prefix)
+                    continue
+                }
+                let first = p.tokens[p.at].clone()
                 let value = expr(mut p, 1)?
+                let finish = p.tokens[p.at - 1].clone()
+                if !forwards.contains(name) { declare_definition(mut p, name, start, finish, true, header.is_some()) }
+                let location = "line ${first.line}, col ${first.col} to line ${finish.line}, col ${finish.col + finish.text.len() - 1} of module ${p.model.module_name}"
+                if header is .Some(function) {
+                    function.args.push(value)
+                    value = add(mut p, move function)
+                }
+                if forwards.lookup(name) is .Some(internal) {
+                    if p.model.defs.contains(internal) { fail syntax(p, "Duplicate binding $name") }
+                    p.model.defs.insert(move internal, Definition { heading, location, body: value, params, checked: true })
+                    continue
+                }
+                let body_id = value
+                if !params.is_empty() {
+                    value = add(mut p, Node { op: "lambda", unpack: params, args: [value] })
+                }
+                p.model.locals.insert(value, Definition { heading, location, body: body_id })
                 p.aliases.push(move name)
                 p.bodies.push(value)
             }
             let body = expr(mut p, 1)?
+            for i in base..p.aliases.len() {
+                let id = p.bodies[i]
+                let next = p.model.nodes[id]
+                let entry = if next.op == "lambda" {
+                    Selector { name: p.aliases[i].clone(), target: next.args[0], params: next.unpack.clone(), local: true }
+                } else { Selector { name: p.aliases[i].clone(), target: id, local: true } }
+                note_selection(mut p.model, body, move entry)
+            }
+            p.private_names = move hidden
+            p.instances.truncate(imports)
+            p.prefixes.truncate(imports)
+            p.parameters = declarations
             p.aliases.truncate(base)
             p.bodies.truncate(base)
             if p.model.nodes[body].op == "<<" { add(mut p, Node { op: "local", args: [body] }) } else { body }
@@ -321,14 +540,32 @@ priv fn prefix(mut p: Parser) -> u64 fails { Problem } {
         "\\E" | "\\A" | "CHOOSE" => quantified(mut p, token)?
         "[" => square(mut p)?
         "{" | "<<" => {
-            if token == "{" && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == "\\in" {
-                let name = ident(mut p)?
-                p.at += 1
+            // The part after \in is one expression. Its delimiter tells
+            // us whether this is a filter or a set of Boolean values.
+            if token == "{" && starts_bound(p) {
+                let pattern = eat(mut p, "<<")
+                let first = p.at
+                let unpack: Vec<str> = []
+                let name = ""
+                if pattern { unpack = names(mut p)?; expect_token(mut p, ">>")? }
+                else { name = ident(mut p)? }
+                expect_token(mut p, "\\in")?
                 let domain = expr(mut p, 1)?
-                expect_token(mut p, ":")?
-                let pred = expr(mut p, 1)?
+                if eat(mut p, ":") {
+                    check_bindings(mut p, first, if pattern { unpack.len() } else { 1u64 })
+                    let pred = expr(mut p, 1)?
+                    expect_token(mut p, "}")?
+                    return add(mut p, Node { op: "filter", name, unpack, args: [domain, pred] })
+                }
+                let left = if pattern {
+                    let members: Vec<u64> = []
+                    for item in move unpack { members.push(add(mut p, Node { op: "ref", name: item })) }
+                    add(mut p, Node { op: "<<", args: members })
+                } else { add(mut p, Node { op: "ref", name }) }
+                let values: Vec<u64> = [add(mut p, Node { op: "\\in", args: [left, domain] })]
+                while eat(mut p, ",") { values.push(expr(mut p, 1)?) }
                 expect_token(mut p, "}")?
-                return add(mut p, Node { op: "filter", name, args: [domain, pred] })
+                return add(mut p, Node { op: "{", args: values })
             }
             let args: Vec<u64> = []
             if token == "<<" { args = sequence(mut p, ">>")? }
@@ -345,7 +582,7 @@ priv fn prefix(mut p: Parser) -> u64 fails { Problem } {
             }
             if token == "<<" && args.len() == 1 && peek(p).starts_with("_") {
                 let sub = take(mut p)?
-                let vars = if sub == "_" { expr(mut p, 16)? } else { add(mut p, Node { op: "ref", name: sub[1..sub.len()].clone() }) }
+                let vars = subscript(mut p, sub, 1)?
                 return add(mut p, Node { op: "angle", args: [args[0], vars] })
             }
             add(mut p, Node { op: token, args })
@@ -357,7 +594,7 @@ priv fn prefix(mut p: Parser) -> u64 fails { Problem } {
             let arg = expr(mut p, high + 1)?
             if high == 15 && p.tokens[p.at - 1].text == "'" { fail conflict(p, p.at - 1, token, "'") }
             let next = peek(p)
-            if prec(next) <= high && high_prec(next) >= low {
+            if !proof_step(p) && prec(next) <= high && high_prec(next) >= low {
                 fail conflict(p, index, if token == "-" { "-." } else { token.clone() }, next)
             }
             add(mut p, Node { op: if token == "-" { "negative" } else { token }, args: [arg] })
@@ -366,42 +603,117 @@ priv fn prefix(mut p: Parser) -> u64 fails { Problem } {
             let c = token.byte(0)
             let i: u64 = 0
             while i < token.len() && digit(token.byte(i)) { i += 1 }
+            if i == token.len() && peek(p) == "." && p.at + 1 < p.tokens.len() {
+                let next = p.tokens[p.at + 1]
+                if !next.text.is_empty() && digit(next.text.byte(0)) && next.col == col + token.len() + 1 {
+                    p.at += 2
+                    token.push(".")
+                    token.push(next.text)
+                    return add(mut p, Node { op: "literal", name: token })
+                }
+            }
             if i == token.len() || c == '"' || token == "TRUE" || token == "FALSE" {
                 return add(mut p, Node { op: "literal", name: token })
             }
-            if !letter(token.byte(i)) && token != "@" { fail syntax(p, "Unexpected token $token") }
+            if !letter(token.byte(i)) && token != "@" { fail Problem { message: "Expected expression but found '$token' at line ${p.tokens[start_token].line}, col $col of module ${p.model.module_name}" } }
             if token.starts_with("WF_") || token.starts_with("SF_") {
-                let vars = if token.len() == 3 { expr(mut p, 16)? }
-                    else { add(mut p, Node { op: "ref", name: token[3..token.len()].clone() }) }
+                let vars = subscript(mut p, token, 3)?
                 expect_token(mut p, "(")?
                 let step = expr(mut p, 1)?
                 expect_token(mut p, ")")?
                 return add(mut p, Node { op: "fair", name: token, args: [vars, step] })
             }
-            while eat(mut p, "!") { token.push("!"); token.push(ident(mut p)?) }
+            let passed: Vec<u64> = []
+            while true {
+                if eat(mut p, "(") {
+                    let actual = sequence(mut p, ")")?
+                    for arg in actual { passed.push(arg) }
+                }
+                if peek(p) == ":" && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == ":" {
+                    p.at += 2
+                    let params: Vec<str> = []
+                    for id in passed {
+                        let parameter = p.model.nodes[id]
+                        if parameter.op != "ref" || !parameter.args.is_empty() { fail syntax(p, "Expected a label parameter") }
+                        params.push(parameter.name.clone())
+                    }
+                    let labelled = expr(mut p, 1)?
+                    p.model.nodes[labelled].labelled = true
+                    note_selection(mut p.model, labelled, Selector { name: token, target: labelled, params })
+                    return labelled
+                }
+                if !eat(mut p, "!") { break }
+                if p.model.defs.get_view(token) is .Some(d) {
+                    let root = d.to_owned()
+                    return select_part(mut p, start_token, move root, move passed)?
+                }
+                let owner = p.private_names.lookup(token) ?? token.clone()
+                if p.standard_instances.lookup(owner) is .Some(module_id) {
+                    let op = take(mut p)?
+                    let symbols = vocabulary("$module_id.exports").split("\n")
+                    let exported = match op { "(+)" => "\\oplus", "(-)" => "\\ominus", _ => op.clone() }
+                    if !symbols.contains(exported) {
+                        fail syntax(p, "Unknown operator $token!$op")
+                    }
+                    if prec(op) != 0 {
+                        expect_token(mut p, "(")?
+                        let args = sequence(mut p, ")")?
+                        if args.len() != 2 { fail syntax(p, "Expected two operands for $op") }
+                        return add(mut p, Node { op, args })
+                    }
+                    token = op
+                    continue
+                }
+                token.push("!")
+                token.push(ident(mut p)?)
+            }
+            let search = p.instances.len()
+            while search > 0 {
+                search -= 1
+                let name = p.instances[search]
+                if token.starts_with("$name!") {
+                    token = "${p.prefixes[search]}${token[name.len()..token.len()]}"
+                    break
+                }
+            }
             for j in 0..p.aliases.len() {
                 if token == p.aliases[j] {
                     let value = p.bodies[j]
+                    if p.model.nodes[value].op == "lambda" {
+                        if passed.is_empty() { return value }
+                        let args: Vec<u64> = [value]
+                        for id in passed { args.push(id) }
+                        return add(mut p, Node { op: "invoke", name: token, args })
+                    }
                     return add(mut p, Node { op: "local", name: token, args: [value] })
                 }
             }
             if p.private_names.lookup(token) is .Some(internal) { token = internal }
-            let args: Vec<u64> = if eat(mut p, "(") { sequence(mut p, ")")? } else { [] }
-            add(mut p, Node { op: "ref", name: token, args })
+            add(mut p, Node { op: "ref", name: token, args: passed })
         }
     }
 }
 
-priv fn expr(mut p: Parser, min_prec: u64) -> u64 fails { Problem } {
+priv fn expr(mut p: Parser, min_prec: u64) -> u64 needs { Sources } fails { Problem } {
     if p.depth >= 128 { fail syntax(p, "Expression nesting limit exceeded") }
     p.depth += 1
     let start = p.at
     let left = prefix(mut p)?
+    let prefix_id = left
+    if !p.model.nodes[left].location.is_empty() && (p.tokens[start].text == "(" || p.model.nodes[left].labelled) {
+        // Preserve the call span inside grouping parentheses.
+    } else if p.model.nodes[left].op == "ref" || p.model.nodes[left].op == "literal" {
+        let first = p.tokens[start]
+        let last = p.tokens[p.at - 1]
+        let end = last.col + last.text.len() - 1
+        p.model.nodes[left].location = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
+    }
     let last_op = start
     while true {
         let op = peek(p)
+        if proof_step(p) { break }
         let rank = prec(op)
-        if rank == 0 || (rank == 3 && p.tokens[p.at].col <= p.margin) { break }
+        if rank == 0 || (rank <= 3 && p.tokens[p.at].col <= p.margin) { break }
         if last_op > start && rank < 16 {
             let earlier = p.tokens[last_op].text
             if rank <= high_prec(earlier) && high_prec(op) >= prec(earlier) && (op != earlier || !associative(op)) {
@@ -423,22 +735,65 @@ priv fn expr(mut p: Parser, min_prec: u64) -> u64 fails { Problem } {
         } else if op == "." {
             let field = ident(mut p)?
             let key = add(mut p, Node { op: "literal", name: "\"$field\"" })
-            left = add(mut p, Node { op: "[", args: [left, key] })
+            let first = p.tokens[start]
+            let last = p.tokens[p.at - 1]
+            let end = last.col + last.text.len() - 1
+            let location = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
+            left = add(mut p, Node { op: "[", field: true, args: [left, key], location })
         } else {
             let right = if op == "[" {
-                let keys = sequence(mut p, "]")?
-                if keys.is_empty() { fail syntax(p, "Missing function argument") }
-                if keys.len() == 1 { keys[0] } else { add(mut p, Node { op: "<<", args: keys }) }
+                application_key(mut p)?
             } else { expr(mut p, high_prec(op) + 1)? }
-            left = add(mut p, Node { op, args: [left, right] })
+            let access = op == "["
+            if op == "/\\" || op == "\\/" {
+                if p.model.nodes[left].location.is_empty() {
+                    let first = p.tokens[start]
+                    let last = p.tokens[last_op - 1]
+                    let end = last.col + last.text.len() - 1
+                    p.model.nodes[left].location = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
+                }
+            }
+            if p.aliases.contains(op) {
+                let index = for i in 0..p.aliases.len() { if p.aliases[i] == op { break i } } else { fail syntax(p, "Unknown operator $op") }
+                let lambda = p.bodies[index]
+                left = add(mut p, Node { op: "invoke", name: op, args: [lambda, left, right] })
+            } else if op == "^^" || op == "\\prec" || op == "\\otimes" || op == "\\doteq" || op == "&" || op == "|" || p.model.defs.contains(op) {
+                left = add(mut p, Node { op: "ref", name: op, args: [left, right] })
+            } else if op == "\\/" && left != prefix_id && p.model.nodes[left].op == op {
+                p.model.nodes[left].infix = true
+                p.model.nodes[left].args.push(right)
+                p.model.nodes[left].location = ""
+            } else { left = add(mut p, Node { op, args: [left, right] }) }
+            if access {
+                let first = p.tokens[start]
+                let last = p.tokens[p.at - 1]
+                let end = last.col + last.text.len() - 1
+                p.model.nodes[left].location = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
+            }
         }
     }
     p.depth -= 1
-    if min_prec == 1 {
+    if ((min_prec == 1 || min_prec == 4) && left != prefix_id) || p.model.nodes[left].location.is_empty() {
         let first = p.tokens[start]
         let last = p.tokens[p.at - 1]
         let end = last.col + last.text.len() - 1
         p.model.nodes[left].location = "line ${first.line}, col ${first.col} to line ${last.line}, col $end of module ${p.model.module_name}"
     }
     left
+}
+
+priv fn starts_bound(p: Parser) -> bool {
+    let i = p.at
+    let pattern = p.tokens[i].text == "<<"
+    if pattern { i += 1 }
+    while i + 1 < p.tokens.len() {
+        let token = p.tokens[i].text
+        if !name_token(token) || token == "TRUE" || token == "FALSE" { return false }
+        i += 1
+        if !pattern { return p.tokens[i].text == "\\in" }
+        if p.tokens[i].text == ">>" { return i + 1 < p.tokens.len() && p.tokens[i + 1].text == "\\in" }
+        if p.tokens[i].text != "," { return false }
+        i += 1
+    }
+    false
 }

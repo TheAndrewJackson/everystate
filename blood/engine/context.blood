@@ -1,0 +1,89 @@
+namespace engine
+
+// Suspended arguments and effects can depend on both sides of a partial
+// assignment. Keep the activation intact in that case. A hash locates a
+// chain of candidates. Compare the actual bindings and both rows on a hit.
+priv struct Activation {
+    body: u64
+    level: u64
+    enabled: u64
+    primed: bool
+    width: u64
+    following: u64
+    count: u64
+    rows: u64 = 0
+    bindings: u64 = 0
+    answer: Operand = .Value(0)
+    link: u64 = 0
+}
+
+priv struct Contexts {
+    first: u64 = 1
+    heads: Map<u64, u64> = Map.new()
+    entries: Vec<Activation> = []
+    rows: Vec<u64> = []
+    bindings: Vec<Binding> = []
+}
+
+priv fn clear_contexts(mut memo: Contexts) {
+    memo.first += memo.entries.len()
+    memo.heads.clear()
+    memo.entries.clear()
+    memo.rows.clear()
+    memo.bindings.clear()
+}
+
+priv fn same_activation(memo: Contexts, stored: Activation, key: Activation, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> bool {
+    if stored.body != key.body || stored.level != key.level || stored.enabled != key.enabled ||
+        stored.primed != key.primed || stored.width != cur.len() || stored.following != nxt.len() ||
+        stored.count != frame.locals.len() { return false }
+    for i in 0..cur.len() { if memo.rows[stored.rows + i] != cur[i] { return false } }
+    for i in 0..nxt.len() { if memo.rows[stored.rows + cur.len() + i] != nxt[i] { return false } }
+    for i in 0..frame.locals.len() {
+        let a = memo.bindings[stored.bindings + i]
+        let b = frame.locals[i]
+        if a != b { return false }
+    }
+    true
+}
+
+priv fn force_in_context(m: Model, mut pool: Pool, body: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame, argument: bool) -> Operand needs { Host } fails { Problem } {
+    let key = Activation {
+        body, level: pool.runtime.level, enabled: pool.runtime.enabled_depth, primed: frame.primed
+        width: cur.len(), following: nxt.len(), count: frame.locals.len()
+    }
+    let hash = std.hash.mix64(body ^ (key.level << 32) ^ (key.enabled << 48))
+    for v in cur { hash = std.hash.mix64(hash ^ v) }
+    for v in nxt { hash = std.hash.mix64(hash ^ v) }
+    for b in frame.locals {
+        let input = match b.source {
+            .Strict { value } => value
+            .Argument { expr, limit } => (expr << 32) ^ limit
+            .Outer { limit } => limit
+            .Column { .. } => fail evaluation("Unbound scan column")
+        }
+        hash = std.hash.mix64(hash ^ input ^ (b.name << 16))
+    }
+    let at = pool.local_values.heads.lookup(hash) ?? 0
+    while at != 0 {
+        let entry = pool.local_values.entries[at - 1]
+        if same_activation(pool.local_values, entry, key, cur, nxt, frame) { return entry.answer.clone() }
+        at = entry.link
+    }
+    let before = pool.runtime.effects
+    let value = eval_operand(m, mut pool, body, cur, nxt, frame)?
+    if pool.runtime.level == 0 && pool.runtime.effects != before && !pool.assuming { return value }
+    if pool.local_values.entries.len() >= 4096 { clear_contexts(mut pool.local_values) }
+    if argument { value = identify_set(move value, .Argument(pool.local_values.first + pool.local_values.entries.len())) }
+    key.answer = value.clone()
+    key.link = pool.local_values.heads.lookup(hash) ?? 0
+    key.rows = pool.local_values.rows.len()
+    key.bindings = pool.local_values.bindings.len()
+    pool.local_values.rows.append_copy(cur)
+    pool.local_values.rows.append_copy(nxt)
+    for binding in frame.locals { pool.local_values.bindings.push(binding) }
+    pool.local_values.entries.push(move key)
+    pool.local_values.heads.insert(hash, pool.local_values.entries.len())
+    pool.retained = next_id(pool)
+    value
+}

@@ -1,0 +1,142 @@
+namespace engine
+
+// TLC's expression stream is independent of the random walk used to pick
+// actions during simulation. Each selection consumes exactly one draw.
+@overflow(wrap)
+priv fn expression_draw(mut runtime: Runtime) -> f64 {
+    runtime.effects += 1
+    let x = runtime.random
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    runtime.random = x
+    let bits = (x * 0x2545f4914f6cdd1d) >> 11
+    bits.to_f64() / 9007199254740992.0
+}
+
+priv fn random_index(mut runtime: Runtime, count: u64) -> u64 fails { Problem } {
+    if count == 0 { fail evaluation("Attempted to apply RandomElement to the empty set.") }
+    let index = (expression_draw(mut runtime) * count.to_f64()).to_u64()
+    if index < count { index } else { count - 1 }
+}
+
+// Skip whole blocks of combinations sharing a prefix, in walk_next order.
+priv fn subset_at(mut pool: Pool, base: u64, size: u64, offset: u64) -> u64 fails { Problem } {
+    let rank = offset
+    let left = size
+    let n = item_count(value_at(pool, base))
+    let chosen: Vec<u64> = []
+    for i in 0..n {
+        if left == 0 { break }
+        let block = combinations(n - i - 1, left - 1)
+        if rank >= block { rank -= block }
+        else {
+            chosen.push(item_at(value_at(pool, base), i))
+            left -= 1
+        }
+    }
+    if left != 0 || rank != 0 { fail evaluation("Subset index out of bounds") }
+    intern(mut pool, Value { kind: .Set, items: chosen })
+}
+
+priv fn random_element(mut pool: Pool, set: u64) -> u64 fails { Problem } {
+    let kind = value_at(pool, set).kind
+    if kind == .Power || kind == .Combinations {
+        let size = subset_count(mut pool, set) ?? 2147483648
+        let source = item_at(value_at(pool, set), 0)
+        let base = enumerable(mut pool, source)?
+        let n = item_count(value_at(pool, base))
+        let k = if kind == .Power { 0u64 } else { number(item_at(value_at(pool, set), 1))?.to_u64() }
+        if size > 2147483647 {
+            let what = if kind == .Power { "Overflow when computing the number of elements in:\n${render(pool, set)}" } else { "k=$k and n=$n" }
+            fail module_error("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.TLC.RandomElement(tlc2.value.impl.Value),\nbut it produced the following error:\n$what")
+        }
+        let rank = random_index(mut pool.runtime, size)?
+        return at_rank(mut pool, set, rank)?
+    }
+    let cursor = walk(mut pool, set)?
+    if cursor.end > 2147483647 { fail evaluation("Size of interval value exceeds the maximum representable size (32bits): ${render(pool, set)}.") }
+    cursor.at = random_index(mut pool.runtime, cursor.end)?
+    let .Some(v) = walk_next(mut pool, mut cursor)? else { fail evaluation("Missing random element") }
+    v
+}
+
+// Match the reference draw order. Dense samples shuffle the domain,
+// sparse samples draw with replacement and retry only the duplicates.
+priv fn sample_subset(mut pool: Pool, source: u64, n: u64, k: u64) -> u64 fails { Problem } {
+    if k >= n { return enumerable(mut pool, source)? }
+    if n <= 4 * k || n <= 64 {
+        let items = elements(mut pool, source)?
+        let i = n
+        while i > 1 {
+            let j = random_index(mut pool.runtime, i)?
+            i -= 1
+            let tmp = items[i]
+            items[i] = items[j]
+            items[j] = tmp
+        }
+        items.truncate(k)
+        return set_value(mut pool, move items)?
+    }
+    let seen: Set<u64> = Set.new()
+    let picks: Vec<u64> = []
+    while picks.len() < k {
+        let item = random_element(mut pool, source)?
+        if seen.insert(item) { picks.push(item) }
+    }
+    set_value(mut pool, move picks)?
+}
+
+priv fn random_sets(mut pool: Pool, name: str, args: Vec<u64>) -> u64 fails { Problem } {
+    sequential(mut pool)?
+    let sample = name == "RandomSubset"
+    let op = if name == "RandomSubsetSet" { "RandomSubsetSetProbability" } else { name.clone() }
+    let count = value_at(pool, args[0]).to_owned()
+    if count.kind != .Int || (!sample && int_value(args[0]) < 0) {
+        fail evaluation("The first argument of $op should be a nonnegative integer, but instead it is:\n${render(pool, args[0])}")
+    }
+    let p = 0.0
+    if name == "RandomSubsetSet" {
+        if value_at(pool, args[1]).kind != .Text {
+            fail evaluation("The second argument of $op should be a string literal representing a probability, but instead it is:\n${render(pool, args[1])}")
+        }
+        p = std.num.parse_f64(raw_text(pool, args[1]).trim()) ?? -1.0
+        if !(p >= 0.0 && p <= 1.0) {
+            fail evaluation("The second argument of $op should be a string literal does not represent a parsable probability, but instead it is:\n${render(pool, args[1])}")
+        }
+    } else if !sample && (value_at(pool, args[1]).kind != .Int || int_value(args[1]) < 0) {
+        fail evaluation("The second argument of $op should be a nonnegative integer, but instead it is:\n${render(pool, args[1])}")
+    }
+    let source = args[args.len() - 1]
+    if !(finite_set(mut pool, source) ?? false) {
+        let which = if sample { "second" } else { "third" }
+        let want = if sample { "a finite set" } else { "finite set" }
+        fail evaluation("The $which argument of $op should be $want, but instead it is:\n${render(pool, source)}")
+    }
+    let n = if value_at(pool, source).kind == .Power || value_at(pool, source).kind == .Combinations {
+        subset_count(mut pool, source)?
+    } else { walk(mut pool, source)?.end }
+    if int_value(args[0]) < 0 {
+        fail module_error("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.Randomization.RandomSubset(tlc2.value.impl.Value,tlc2.value.impl.Value),\nbut it produced the following error:\n${int_value(args[0])}")
+    }
+    let k = int_value(args[0]).to_u64()
+    if sample { return sample_subset(mut pool, source, n, k)? }
+    if n < 32 && k > (1u64 << n) {
+        fail evaluation("The first argument of $op should be a nonnegative integer that is smaller than the subset's size of 2^$n, but instead it is:\n$k")
+    }
+    if name == "RandomSetOfSubsets" {
+        let size = number(args[1])?.to_u64()
+        if size > n {
+            fail evaluation("The second argument of $op should be a nonnegative integer in range 0..Cardinality(S), but instead it is:\n$size")
+        }
+        if n != 0 { p = size.to_f64() / n.to_f64() }
+    }
+    let sets: Vec<u64> = []
+    let items = elements(mut pool, source)?
+    for _ in 0..k {
+        let pick: Vec<u64> = []
+        for item in items { if expression_draw(mut pool.runtime) < p { pick.push(item) } }
+        sets.push(set_value(mut pool, move pick)?)
+    }
+    set_value(mut pool, move sets)?
+}

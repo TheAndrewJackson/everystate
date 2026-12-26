@@ -1,0 +1,96 @@
+namespace engine
+
+// Recheck a lasso as printed. A VIEW may collapse states with different
+// truth values, so the graph alone cannot tell us what to name in the report.
+// The terms are in dependency order. One pass around the cycle decides
+// each temporal operator, then we propagate its truth back to the prefix.
+priv fn matches_loop(m: Model, mut pool: Pool, f: Formula, trace: Vec<Step>, start: u64) -> bool needs { Host } fails { Problem } {
+    let table: Vec<Vec<bool>> = []
+    for term in f.terms {
+        let column = Vec.filled(trace.len(), false)
+        if term.rule == .Eventually || term.rule == .Always {
+            let all = term.rule == .Always
+            let value = all
+            for i in start..trace.len() {
+                if table[term.left][i] != all { value = !all; break }
+            }
+            let k = trace.len()
+            while k > 0 {
+                k -= 1
+                if table[term.left][k] != all { value = !all }
+                column[k] = value
+            }
+        } else {
+            for i in 0..trace.len() {
+                let next = if i + 1 < trace.len() { i + 1 } else { start }
+                let row = trace[i].row
+                let dest = trace[next].row
+                pool.runtime.level = i + 1
+                column[i] = match term.rule {
+                    .Atom => temporal_truth(m, mut pool, term.left, row, dest, term.scope)? != term.neg
+                    .Taken | .Enabled => fair_atom(m, mut pool, term, row, dest)? != term.neg
+                    .Both => table[term.left][i] && table[term.right][i]
+                    .Either => table[term.left][i] || table[term.right][i]
+                    .Repeated => for arg in term.choices {
+                        if temporal_truth(m, mut pool, arg, row, dest, term.scope)? != term.neg { break true }
+                    } else { false }
+                    .Yes => true
+                    _ => false
+                }
+            }
+            if term.rule == .Repeated {
+                let hit = for i in start..trace.len() { if column[i] { break true } } else { false }
+                column = Vec.filled(trace.len(), hit)
+            }
+        }
+        table.push(move column)
+    }
+    table[f.first][0]
+}
+
+priv fn violated_on_trace(m: Model, mut pool: Pool, p: Eventual, trace: Vec<Step>, start: u64) -> bool needs { Host } fails { Problem } {
+    if p.formula is .Some(f) { return matches_loop(m, mut pool, f, trace, start)? }
+    let pending = false
+    let begin = if p.recurring || p.stabilization { start } else { 0u64 }
+    for i in begin..trace.len() {
+        let next = if i + 1 < trace.len() { i + 1 } else { start }
+        let row = trace[i].row
+        pool.runtime.level = i + 1
+        let holds = temporal_truth(m, mut pool, p.pred, row, trace[next].row, p.scope)?
+        if p.stabilization { if !holds { return true } }
+        else if p.trigger is .Some(trigger) {
+            if holds {
+                if i >= start { return false }
+                pending = false
+            } else if (!p.initial_trigger || i == 0) && truth(eval(m, mut pool, trigger, row, row, p.scope)?)? {
+                pending = true
+            }
+        } else if holds { return false }
+    }
+    if p.trigger.is_some() { return pending }
+    !p.stabilization
+}
+
+priv fn violation_text(m: Model, cfg: Config, mut pool: Pool, r: ResultData) -> str {
+    let generic = "Temporal properties were violated."
+    if pool.runtime.legacy_names || r.trace.is_empty() { return generic }
+    let start = if r.loop_to < 0 { r.trace.len() - 1 } else { r.loop_to.to_u64() }
+    let names: Vec<str> = []
+    let level = pool.runtime.level
+    let capture = pool.runtime.capture
+    pool.runtime.capture = false
+    for p in cfg.temporal {
+        if names.contains(p.name) { continue }
+        let bad = provide { Host.Silent } {
+            violated_on_trace(m, mut pool, p, r.trace, start) ?? (p.name == r.name)
+        }
+        if bad { names.push(p.name.clone()) }
+    }
+    pool.runtime.level = level
+    pool.runtime.capture = capture
+    if names.is_empty() { return generic }
+    if names.len() == 1 { return "Temporal property ${names[0]} was violated." }
+    let last = names.pop() ?? ""
+    let sep = if names.len() == 1 { " and " } else { ", and " }
+    "Temporal properties ${std.text.join(names, ", ")}$sep$last were violated."
+}

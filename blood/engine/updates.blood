@@ -1,0 +1,62 @@
+namespace engine
+
+// Separate updates to different paths. The value of @ in one replacement
+// cannot then depend on a replacement compiled earlier in this assignment.
+// Keep overlapping or computed paths on the ordinary expression evaluator.
+priv fn update_paths(m: Model, mut pool: Pool, var_id: u64, id: u64, frame: Frame) -> Vec<Output> needs { Host } {
+    let out: Vec<Output> = []
+    let site = id
+    while m.nodes[site].op == "update" {
+        let n = m.nodes[site]
+        if n.args.len() < 3 || n.args.len() > 4 || out.len() == 16 { return [] }
+        let key = folded(m, mut pool, n.args[1], frame, 0)
+        let inner = if n.args.len() == 4 { folded(m, mut pool, n.args[2], frame, 0) } else { 0u64 }
+        if key == 0 || (n.args.len() == 4 && inner == 0) { return [] }
+        for earlier in out {
+            if key == earlier.key && (inner == 0 || earlier.inner == 0 || inner == earlier.inner) { return [] }
+        }
+        out.push(Output { slot: var_id, key, inner, kind: .Replace })
+        site = n.args[0]
+    }
+    if direct_slot(m, site, frame) != .Some(var_id) { return [] }
+    out
+}
+
+priv fn plan_updates(m: Model, mut pool: Pool, mut p: Program, id: u64, frame: Frame, paths: Vec<Output>) -> bool needs { Host } {
+    let sites: Vec<u64> = []
+    let site = id
+    for _ in paths {
+        sites.push(site)
+        site = m.nodes[site].args[0]
+    }
+    let i = paths.len()
+    while i > 0 {
+        i -= 1
+        let w = paths[i]
+        let n = m.nodes[sites[i]]
+        let old = Input { slot: w.slot, access: .Select, key: w.key, inner: w.inner }
+        if !plan_value(m, mut pool, mut p, n.args[n.args.len() - 1], frame, .Some(old), 0) { return false }
+        p.writes.push(w)
+        p.code.push(.Store)
+    }
+    true
+}
+
+priv fn forwarded_change(mut pool: Pool, w: Output, source: u64, value: u64) -> u64 fails { Problem } {
+    if w.kind == .Assign { return value }
+    let next = value
+    if w.inner != 0 {
+        let index = position(pool, source, w.key)?
+        next = change_value(mut pool, item_at(value_at(pool, source), index), w.inner, value)?
+    }
+    change_value(mut pool, source, w.key, next)?
+}
+
+// A later false guard or empty choice must not mask an invalid EXCEPT
+// target. Validate deferred updates in source order whenever this can occur.
+priv fn validate_change(mut pool: Pool, w: Output, source: u64, value: u64) fails { Problem } {
+    if w.kind == .Replace {
+        let pos = position(pool, source, w.key)?
+        if w.inner != 0 { let _ = position(pool, item_at(value_at(pool, source), pos), w.inner)? }
+    } else if w.kind == .Union { let _ = binary(mut pool, "\\cup", source, value)? }
+}

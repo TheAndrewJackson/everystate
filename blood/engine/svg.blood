@@ -1,0 +1,66 @@
+namespace engine
+
+priv fn svg_field(pool: Pool, id: u64, name: str) -> u64 fails { Problem } {
+    let field = option_field(pool, id, name)
+    if field == 0 { fail evaluation("An SVG element must have the field $name:\n${render(pool, id)}") }
+    field
+}
+
+priv fn svg_text(pool: Pool, id: u64, field: str) -> str fails { Problem } {
+    let value = svg_field(pool, id, field)?
+    if value_at(pool, value).kind != .Text { fail evaluation("The field $field of an SVG element must be a string, but it is:\n${render(pool, value)}") }
+    raw_text(pool, value)
+}
+
+priv fn svg_element(pool: Pool, id: u64, mut out: str, depth: u64) fails { Problem } {
+    if depth > 128 { fail evaluation("SVG element nested too deeply") }
+    if value_at(pool, id).kind != .Function { fail evaluation("An SVG element must be a record. Value given is:\n${render(pool, id)}") }
+    let name = svg_text(pool, id, "name")?
+    out.push("<$name")
+    let attrs = svg_field(pool, id, "attrs")?
+    let v = value_at(pool, attrs)
+    if v.kind != .Function && !(v.kind == .Tuple && v.items.is_empty()) {
+        fail evaluation("Was unable to convert element to a record: ${render(pool, attrs)}")
+    }
+    for i in 0..v.keys.len() {
+        let key = raw_text(pool, v.keys[i])
+        let value = item_at(v, i)
+        if value_at(pool, value).kind != .Text { fail evaluation("The attribute $key of an SVG element must be a string, but it is:\n${render(pool, value)}") }
+        out.push(" ${key.replace("_", "-")}='${raw_text(pool, value)}'")
+    }
+    out.push(">")
+    let children = svg_field(pool, id, "children")?
+    if value_at(pool, children).kind != .Tuple && value_at(pool, children).kind != .Function {
+        fail evaluation("Was unable to convert element to a tuple or (function) record: ${render(pool, children)}")
+    }
+    out.push(svg_text(pool, id, "innerText")?.replace("<<", "&lt;&lt;").replace(">>", "&gt;&gt;"))
+    for child in contents(value_at(pool, children)) { svg_element(pool, child, mut out, depth + 1)? }
+    out.push("</$name>")
+}
+
+priv fn svg_operation(mut pool: Pool, name: str, args: Vec<u64>) -> u64 fails { Problem } {
+    if name == "SVGElemToString" {
+        let text = ""
+        svg_element(pool, args[0], mut text, 0)?
+        return string_id(mut pool, text)
+    }
+    let values: Vec<u64> = []
+    if name == "NodeOfRingNetwork" {
+        let coords: Vec<f64> = []
+        for arg in args { coords.push(number(arg)?.to_f64()) }
+        let theta = (6.283185307179586 / coords[4]) * coords[3]
+        let x = coords[0] + coords[2] * std.f64.cos(theta)
+        let y = coords[1] + coords[2] * std.f64.sin(theta)
+        values.push(integer(x.to_i32_sat().to_i64())?)
+        values.push(integer(y.to_i32_sat().to_i64())?)
+    } else {
+        let segments = number(args[2])?.to_f64()
+        for key in ["x", "y"] {
+            let a = number(option_field(pool, args[0], key))?
+            let b = number(option_field(pool, args[1], key))?
+            let point = a.to_f64() + (b - a).to_i32().to_f64() / segments
+            values.push(integer(point.to_i32_sat().to_i64())?)
+        }
+    }
+    record_fields(mut pool, ["x", "y"], move values)?
+}

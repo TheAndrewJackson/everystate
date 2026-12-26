@@ -1,0 +1,941 @@
+namespace engine
+
+// Keep source positions through label insertion. The assertion message,
+// expression layout and algorithm checksum all depend on the original tokens.
+priv struct Update {
+    name: str
+    subscript: Vec<Token>
+    expression: Vec<Token>
+}
+
+priv struct Instruction {
+    caller: str = ""
+    labelled_branch: bool = false
+    tail_call: bool = false
+    after: str = ""
+    arguments: Vec<Vec<Token>> = []
+    origin: str = ""
+    label: str = ""
+    branches: Vec<u64> = []
+    transfer: bool = false
+    variable: str = ""
+    binding: str = ""
+    writes: Vec<str> = []
+    updates: Vec<Update> = []
+    start: Token
+    kind: str
+    expression: Vec<Token> = []
+}
+
+priv struct Block {
+    to: str = ""
+    label: str
+    statements: Vec<Instruction> = []
+}
+
+priv struct PcalProcess {
+    params: Vec<Token> = []
+    initial: Vec<Vec<Token>> = []
+    name: str = ""
+    member: str = ""
+    binding: str = ""
+    domain: Vec<Token> = []
+    variables: Vec<Instruction> = []
+    indexed: Vec<str> = []
+    blocks: Vec<Block> = []
+    fair: str = ""
+    main: u64 = 0
+}
+
+priv struct Algorithm {
+    procedures: Vec<PcalProcess> = []
+    translated: bool = false
+    calls: Vec<Instruction> = []
+    current: str = ""
+    macro_origin: str = ""
+    in_process: bool = false
+    owner: str = ""
+    restored: Vec<str> = []
+    renames: Vec<str> = []
+    modifiers: Map<str, str> = Map.new()
+    label_names: Vec<str> = []
+    scoped: Set<str> = Set.new()
+    missing: Vec<str> = []
+    added: Vec<str> = []
+    definitions: Vec<Token> = []
+    macros: Map<str, Macro> = Map.new()
+    width: u64 = 78
+    processes: Vec<PcalProcess> = []
+    parts: Vec<Vec<Block>> = []
+    error: str = ""
+    labels: Set<str> = Set.new()
+    explicit: bool = false
+    auto: u64 = 0
+    nested: Vec<Vec<Instruction>> = []
+    targets: Vec<Token> = []
+    name: str
+    variables: Vec<Instruction> = []
+    blocks: Vec<Block> = []
+    labelled: bool = false
+    defaults: bool = false
+    fair: bool = false
+}
+
+priv struct TranslationOptions {
+    translation_method: str = ""
+    width: u64 = 78
+    old: bool = false
+    terminate: bool = false
+    label: bool = false
+    report_labels: bool = false
+    root: str = "Lbl_"
+    fairness: str = ""
+    terminating: bool = true
+}
+
+@derive(std.Json)
+pub struct Translation {
+    pub defaults: bool = false
+    pub ast: str = ""
+    pub output: Option<str> = .None
+    pub messages: Vec<str> = []
+}
+
+priv fn command_problem(detail: str) -> Problem { Problem { message: "Command-line error: $detail" } }
+
+priv fn translation_options(args: Vec<str>) -> TranslationOptions fails { Problem } {
+    let opts = TranslationOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "-writeAST" || flag == "-spec" || flag == "-myspec" || flag == "-spec2" || flag == "-myspec2" {
+            if !opts.translation_method.is_empty() && opts.translation_method != flag {
+                fail command_problem("\nCan have at most one of the options -spec, -myspec, -spec2, -myspec2, writeAST.")
+            }
+            opts.translation_method = flag.clone()
+            if flag != "-writeAST" {
+                if i >= args.len() {
+                    let which = if flag.starts_with("-my") { "-myspec" } else { "-spec" }
+                    fail command_problem("Specification name must follow `$which' option.")
+                }
+                i += 1
+            }
+            continue
+        }
+        match flag {
+            "-reportLabels" => { opts.label = true; opts.report_labels = true }
+            "-label" => { opts.label = true }
+            "-labelRoot" => {
+                if i >= args.len() { fail command_problem("Label root must follow `-labelRoot' option.") }
+                let name = args[i].clone()
+                let valid = !name.is_empty() && letter(name.byte(0)) && name.byte(0) != '_'
+                for j in 0..name.len() { if !letter(name.byte(j)) && !digit(name.byte(j)) { valid = false } }
+                if !valid { fail command_problem("Label root must be a valid PlusCal identifier (must start with a letter and contain only letters, numbers, and underscores).") }
+                opts.root = move name
+                i += 1
+            }
+            "-wf" | "-wfNext" | "-sf" | "-nof" => {
+                if !opts.fairness.is_empty() { fail command_problem("Can only have one of -wf, -sf, -wfNext, and -nof options.") }
+                opts.fairness = flag.clone()
+            }
+            "-noDoneDisjunct" => { opts.terminating = false }
+            "-termination" => { opts.terminate = true }
+            "-lineWidth" => {
+                opts.width = if i >= args.len() { 0u64 } else { std.num.parse_u64(args[i]) ?? 0 }
+                if opts.width < 60 { fail command_problem("Integer value at least 60 must follow `-lineWidth' option.") }
+                i += 1
+            }
+            "-version" => {
+                if i >= args.len() { fail command_problem("Version number must follow `-version' option.") }
+                let v = args[i]
+                let parts = v.split(".")
+                if parts.len() != 2 { fail Problem { message: "Illegal version $v specified." } }
+                let hi: Option<u64> = try std.num.parse_u64(parts[0])
+                let lo: Option<u64> = try std.num.parse_u64(parts[1])
+                let .Some(major) = hi else { fail Problem { message: "Illegal version $v specified." } }
+                let .Some(minor) = lo else { fail Problem { message: "Illegal version $v specified." } }
+                if major > 1 || (major == 1 && minor > 12) { fail Problem { message: "Specified version $v later than current version 1.12" } }
+                opts.old = major < 1 || minor < 5
+                i += 1
+            }
+            "" | "-unixEOL" | "-nocfg" | "-noold" | "-debug" => {}
+            _ => fail command_problem("Unknown command-line option: $flag.")
+        }
+    }
+    if opts.terminate && opts.fairness.is_empty() { opts.fairness = "-wf" }
+    opts
+}
+
+priv fn pcal_expected(t: Token, expected: str) -> Problem {
+    Problem { message: "Expected \"$expected\" but found \"${t.text}\"\n    line ${t.line}, column ${t.col}" }
+}
+
+priv fn ends_declarations(word: str) -> bool {
+    match word {
+        "begin" | "variable" | "variables" | "define" | "procedure" | "macro" | "fair" | "process" | "end" | "" => true
+        _ => false
+    }
+}
+
+priv fn expression_tokens(mut p: Parser, declaration: bool, delimiter: str) -> Vec<Token> fails { Problem } {
+    let start = p.at
+    let depth: u64 = 0
+    let quantified = false
+    while true {
+        let t = peek(p)
+        if t == "`" { fail pcal_location(p.tokens[p.at], "Illegal lexeme ``' found at") }
+        if t == "\\A" || t == "\\E" { quantified = true }
+        if t == ":" { quantified = false }
+        if t == ";" && depth != 0 { fail pcal_location(p.tokens[p.at], "Expression with an unmatched (, [, {, or << followed by `;' found at") }
+        if t == ";" && quantified { fail pcal_location(p.tokens[p.at], "Expression with \\A or \\E but no following `:` followed by `;' found at") }
+        if delimiter == ";" && depth == 0 && p.at > start && (t == "end" || t == "else" || t == "or" || t == "elsif") { break }
+        if depth == 0 && declaration && delimiter == ";" && ends_declarations(t) { break }
+        if t == ";" && delimiter == ":=" { fail pcal_location(p.tokens[p.at], "Bad assignment statement at ") }
+        if delimiter == ";" && depth == 0 && (t == "if" || t == "while" || t == "skip") {
+            let next = p.tokens[p.at]
+            fail Problem { message: "Missing `;' before line ${next.line}, column ${next.col}" }
+        }
+        if depth == 0 && delimiter == "begin" && (t == "variables" || t == "variable") { break }
+        if depth == 0 && declaration && delimiter == "do" && t == ";" { break }
+        if depth == 0 && (t == delimiter || (delimiter == ";" && t == "||") || (declaration && t == ",")) { break }
+        if t.is_empty() || t == ":=" || (t == "end" && depth == 0) { fail pcal_expected(p.tokens[p.at], ";") }
+        if t == "(" || t == "[" || t == "{" || t == "<<" { depth += 1 }
+        if t == ")" || t == "]" || t == "}" || t == ">>" {
+            if depth == 0 { fail pcal_location(p.tokens[p.at], "Extra (unmatching) `$t' found at") }
+            depth -= 1
+        }
+        p.at += 1
+    }
+    if start == p.at { fail pcal_expected(p.tokens[p.at], "expression") }
+    p.tokens.slice(start, p.at)
+}
+
+priv fn nested_stream(mut a: Algorithm, move body: Vec<Instruction>) -> u64 {
+    let index = a.nested.len()
+    a.nested.push(move body)
+    a.parts.push([])
+    index
+}
+
+priv fn at_statement(t: Token, message: str) -> Problem {
+    Problem { message: "$message\n    at line ${t.line}, column ${t.col}" }
+}
+
+priv fn pcal_location(t: Token, message: str) -> Problem {
+    Problem { message: "$message\n    line ${t.line}, column ${t.col}" }
+}
+
+priv fn instruction_list(mut p: Parser, mut a: Algorithm, variables: Set<str>, depth: u64) -> u64 fails { Problem } {
+    let body: Vec<Instruction> = []
+    while peek(p) != "end" && peek(p) != "or" && peek(p) != "else" && peek(p) != "elsif" {
+        let start = p.tokens[p.at].clone()
+        if start.text.is_empty() {
+            start.text = ")"
+            start.col += 1
+            fail pcal_expected(start, ":=")
+        }
+        let word = ident(mut p)?
+        let name = ""
+        if eat(mut p, ":") {
+            if word == "Done" || word == "Error" { fail pcal_location(start, "Cannot use `$word' as a label.") }
+            name = word.clone()
+            if peek(p) == "+" || peek(p) == "-" { a.modifiers.insert(name.clone(), take(mut p)?) }
+            start = p.tokens[p.at].clone()
+            let _ = ident(mut p)?
+            if peek(p) == ":" { fail pcal_location(start, "Duplicate labeling of statement") }
+            let owner = if a.in_process { a.owner.clone() } else { a.current.clone() }
+            let key = "$owner!$name"
+            a.label_names.push(name.clone())
+            let _ = a.labels.insert(name.clone())
+            if !a.scoped.insert(move key) && a.error.is_empty() { a.error = "\nLabel $name redefined at line ${start.line}, column ${start.col}" }
+        }
+        if peek(p) == "(" && start.text != "if" && start.text != "while" && start.text != "print" && start.text != "when" && start.text != "assert" && start.text != "await" {
+            let expanded = expand_macro(mut p, mut a, variables, start, depth)?
+            if expanded.is_empty() { fail at_statement(start, "Empty macro") }
+            expanded[0].label = move name
+            for child in move expanded { body.push(move child) }
+            continue
+        }
+        if start.text == "return" && a.current.is_empty() && (a.in_process || a.procedures.is_empty()) {
+            fail Problem { message: "return statement not in a procedure at line ${start.line}, column ${start.col}" }
+        }
+        let op = read_instruction(mut p, mut a, variables, start, depth)?
+        op.label = move name
+        body.push(move op)
+    }
+    nested_stream(mut a, move body)
+}
+
+// An explicit label, a loop head or a second write begins a new action.
+// Keep the leading statements of each branch in the parent action. Only
+// labelled suffixes get their own pc values.
+priv fn group_blocks(mut a: Algorithm, id: u64, opts: TranslationOptions, head: bool, bound: bool, before: Vec<str>) -> bool fails { Problem } {
+    let ops = std.mem.replace(mut a.nested[id], [])
+    let blocks: Vec<Block> = []
+    let prefix: Vec<Instruction> = []
+    let written = before.clone()
+    let split = head
+    let transfer = false
+    for stmt in move ops {
+        let op = move stmt
+        let t = op.start.clone()
+        let resets = op.kind == "call" && (op.tail_call || op.variable == op.caller)
+        let overlap = (op.writes.any { name => written.contains(name) }) ||
+            (resets && (a.procedures.any { ctx => procedure_names(ctx).any { name => written.contains(name) } }))
+        if bound {
+            if !op.label.is_empty() { fail at_statement(t, "Label in `with' statement") }
+            if op.kind == "while" { fail at_statement(t, "`while' inside a `with' statement") }
+            if overlap { fail at_statement(t, "Second assignment to same variable inside a `with' statement") }
+            if split { fail at_statement(t, "Statement follows `call' or `return' inside a `with' statement.") }
+        }
+        if op.label.is_empty() && (split || op.kind == "while" || overlap) {
+            let location = "line ${t.line}, column ${t.col}${op.origin}"
+            if a.explicit && !opts.label { a.missing.push(location.clone()) }
+            while true {
+                a.auto += 1
+                op.label = "${opts.root}${a.auto}"
+                if a.labels.insert(op.label.clone()) { break }
+            }
+            a.labelled = true
+            if opts.report_labels { a.added.push("  ${op.label} at $location") }
+        }
+        if !op.label.is_empty() {
+            blocks.push(Block { label: op.label.clone() })
+            written.clear()
+        }
+        for branch in op.branches {
+            let incoming: Vec<str> = if op.kind == "with" && !bound { [] } else { written.clone() }
+            let moves = group_blocks(mut a, branch, opts, false, bound || op.kind == "with", incoming)?
+            if moves { op.transfer = true }
+            if !a.parts[branch].is_empty() { op.labelled_branch = true }
+            for child in a.nested[branch] {
+                if child.labelled_branch { op.labelled_branch = true }
+                for name in child.writes { if !op.writes.contains(name) { op.writes.push(name.clone()) } }
+            }
+        }
+        split = op.transfer && op.kind != "while"
+        if op.kind != "while" {
+            for name in op.writes { if !written.contains(name) { written.push(name.clone()) } }
+        }
+        if blocks.is_empty() {
+            if op.transfer { transfer = true }
+            prefix.push(move op)
+        } else {
+            let index = blocks.len() - 1
+            blocks[index].statements.push(move op)
+        }
+    }
+    let leaves = !blocks.is_empty() || transfer
+    a.parts[id] = move blocks
+    a.nested[id] = move prefix
+    leaves
+}
+
+priv fn collect_actions(a: Algorithm, blocks: Vec<Block>, target: str, mut actions: Vec<Block>) {
+    for i in 0..blocks.len() {
+        let block = blocks[i].clone()
+        block.to = if i + 1 == blocks.len() { target.clone() } else { blocks[i + 1].label.clone() }
+        actions.push(block.clone())
+        collect_children(a, block.statements, block.label, block.to, mut actions)
+    }
+}
+
+priv fn collect_children(a: Algorithm, ops: Vec<Instruction>, head: str, target: str, mut actions: Vec<Block>) {
+    for op in ops {
+        if op.kind == "if" {
+            for id in op.branches { collect_actions(a, a.parts[id], target, mut actions) }
+            for id in op.branches {
+                let next = if a.parts[id].is_empty() { "$target" } else { a.parts[id][0].label.clone() }
+                collect_children(a, a.nested[id], head, next, mut actions)
+            }
+            continue
+        }
+        for id in op.branches {
+            if op.kind == "while" {
+                collect_actions(a, a.parts[id], head, mut actions)
+                let next = if a.parts[id].is_empty() { "$head" } else { a.parts[id][0].label.clone() }
+                collect_children(a, a.nested[id], head, next, mut actions)
+            } else {
+                collect_children(a, a.nested[id], head, target, mut actions)
+                collect_actions(a, a.parts[id], target, mut actions)
+            }
+        }
+    }
+}
+
+priv fn read_instruction(mut p: Parser, mut a: Algorithm, variables: Set<str>, start: Token, depth: u64) -> Instruction fails { Problem } {
+    if depth > 48 { fail syntax(p, "Algorithm nested too deeply") }
+    let word = start.text
+    let op = Instruction { start: start.clone(), kind: word.clone() }
+    match word {
+        "if" | "elsif" | "while" | "either" | "with" => {
+            if word == "with" {
+                op.variable = ident(mut p)?
+                op.binding = take(mut p)?
+                if op.binding != "=" && op.binding != "\\in" { fail syntax(p, "Expected = or \\in") }
+            }
+            if word == "elsif" { op.kind = "if" }
+            if word != "either" {
+                let delimiter = if op.kind == "if" { "then" } else { "do" }
+                if peek(p) == delimiter { fail pcal_location(start, "Empty $word test at ") }
+                op.expression = expression_tokens(mut p, word == "with", delimiter)?
+                if word == "with" && peek(p) == ";" && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == "do" { p.at += 1 }
+                if word == "with" && (eat(mut p, ",") || eat(mut p, ";")) {
+                    let inner = read_instruction(mut p, mut a, variables, start, depth + 1)?
+                    op.writes = inner.writes.clone()
+                    op.transfer = inner.transfer
+                    op.branches.push(nested_stream(mut a, [inner]))
+                    return op
+                }
+                expect_token(mut p, delimiter)?
+            }
+            op.branches.push(instruction_list(mut p, mut a, variables, depth + 1)?)
+            if word == "either" {
+                while eat(mut p, "or") { op.branches.push(instruction_list(mut p, mut a, variables, depth + 1)?) }
+                if op.branches.len() < 2 { fail at_statement(start, "`either' statement has no `or'") }
+                for id in op.branches { if a.nested[id].is_empty() { fail at_statement(start, "`either' statement with empty `or' clause") } }
+            }
+            if op.kind == "if" {
+                if eat(mut p, "else") {
+                    op.branches.push(instruction_list(mut p, mut a, variables, depth + 1)?)
+                } else if eat(mut p, "elsif") {
+                    let t = p.tokens[p.at - 1].clone()
+                    let inner = read_instruction(mut p, mut a, variables, t, depth + 1)?
+                    op.branches.push(nested_stream(mut a, [inner]))
+                } else { op.branches.push(nested_stream(mut a, [])) }
+            }
+            if op.kind == "with" {
+                for child in a.nested[op.branches[0]] {
+                    for name in child.writes { if !op.writes.contains(name) { op.writes.push(name.clone()) } }
+                }
+            }
+            if a.nested[op.branches[0]].is_empty() {
+                if word == "with" { fail at_statement(start, "Missing body of with statement") }
+                if word == "while" && p.at + 2 < p.tokens.len() { fail pcal_location(p.tokens[p.at + 2], "Missing body of while statement at") }
+                if p.at + 2 < p.tokens.len() && peek(p) == "end" { fail pcal_location(p.tokens[p.at + 2], "Unknown error at or before") }
+            }
+            if op.kind == "if" && peek(p) == "or" { fail pcal_location(p.tokens[p.at - 1], "Expecting \"else\", \"elsif\", or \"end\"") }
+            if word == "elsif" { return op }
+            expect_token(mut p, "end")?
+            if !eat(mut p, word) { fail pcal_expected(p.tokens[p.at], word) }
+        }
+        "call" => {
+            op.variable = ident(mut p)?
+            op.arguments = pcal_arguments(mut p)?
+            op.transfer = true
+            if peek(p) == "return" || peek(p) == "goto" {
+                let t = p.tokens[p.at]
+                fail Problem { message: "Missing `;' before line ${t.line}, column ${t.col}" }
+            }
+            op.caller = if a.in_process { a.owner.clone() } else { a.current.clone() }
+            if peek(p) == ";" && p.at + 1 < p.tokens.len() {
+                let next = p.tokens[p.at + 1].text
+                if next == "return" || next == "goto" {
+                    p.at += 2
+                    if next == "return" {
+                        op.tail_call = true
+                        if a.current.is_empty() {
+                            a.error = at_statement(start, "`return' statement following `call'").message
+                            a.error.push(" not in a procedure")
+                        }
+                    } else {
+                        op.after = ident(mut p)?
+                        a.targets.push(keyword_at(start, op.after))
+                    }
+                }
+            }
+            a.calls.push(op.clone())
+        }
+        "return" => {
+            op.transfer = true
+            op.caller = a.current.clone()
+            op.writes = a.restored.clone()
+            if a.current.is_empty() { a.error = at_statement(start, "`return' statement not in procedure").message }
+        }
+        "skip" => {}
+        "await" | "when" | "assert" | "print" | "goto" => {
+            if word == "await" { op.kind = "when" }
+            if peek(p) == ";" {
+                if op.kind == "when" { fail pcal_location(start, "Unknown error at or before") }
+                fail pcal_location(start, "Empty expression in $word statement at ")
+            }
+            op.expression = expression_tokens(mut p, false, ";")?
+            if word == "goto" {
+                op.transfer = true
+                if op.expression.len() != 1 { fail syntax(p, "Expected a label") }
+                a.targets.push(keyword_at(start, op.expression[0].text))
+            }
+        }
+        _ => {
+            let current = start.clone()
+            op.kind = "assignment"
+            while true {
+                let name = current.text
+                let generated_stack = name == "stack" && (!a.procedures.is_empty() || !a.current.is_empty())
+                if !variables.contains(name) && !generated_stack { a.error = at_statement(start, "Assignment to undeclared variable $name").message }
+                if !op.writes.contains(name) { op.writes.push(name.clone()) }
+                else if peek(p) == ":=" || (op.updates.any { u => u.name == name && u.subscript.is_empty() }) {
+                    a.error = at_statement(start, "Multiple assignment to $name").message
+                }
+                let subscript: Vec<Token> = if peek(p) == ":=" { [] } else { expression_tokens(mut p, false, ":=")? }
+                expect_token(mut p, ":=")?
+                if peek(p) == ";" { fail pcal_location(p.tokens[p.at - 1], "Empty right-hand side of assignment at ") }
+                let expression = expression_tokens(mut p, false, ";")?
+                op.updates.push(Update { name: name.clone(), subscript, expression })
+                if !eat(mut p, "||") { break }
+                current = p.tokens[p.at].clone()
+                let _ = ident(mut p)?
+            }
+        }
+    }
+    if !eat(mut p, ";") && peek(p) != "end" && peek(p) != "else" && peek(p) != "elsif" && peek(p) != "or" {
+        fail pcal_expected(p.tokens[p.at], ";")
+    }
+    op
+}
+
+
+priv fn pcal_variables(mut p: Parser, mut a: Algorithm, mut variables: Set<str>) -> Vec<Instruction> fails { Problem } {
+    let result: Vec<Instruction> = []
+    while eat(mut p, "variable") || eat(mut p, "variables") {
+        while true {
+            let start = p.tokens[p.at].clone()
+            let name = ident(mut p)?
+            if name == "defaultInitValue" { a.error = "Cannot use `defaultInitValue' as Global variable name" }
+            if !variables.insert(name.clone()) { a.error = "\nGlobal variable $name redefined at line ${start.line}, column ${start.col}" }
+            if peek(p) == "," || peek(p) == ";" || ends_declarations(peek(p)) {
+                a.defaults = true
+                result.push(Instruction { start, kind: "=", expression: [Token { text: "defaultInitValue", line: 0, col: 0 }] })
+                if eat(mut p, ",") { continue }
+                if !eat(mut p, ";") || ends_declarations(peek(p)) { break }
+                continue
+            }
+            let kind = if eat(mut p, "∈") { "\\in" } else { take(mut p)? }
+            if kind != "=" && kind != "\\in" { fail syntax(p, "Expected a variable initializer") }
+            if peek(p) == ";" { fail pcal_location(p.tokens[p.at - 1], "Unknown error at or before") }
+            let expression = expression_tokens(mut p, true, ";")?
+            result.push(Instruction { start, kind, expression })
+            if eat(mut p, ",") { continue }
+            if !eat(mut p, ";") || ends_declarations(peek(p)) { break }
+        }
+    }
+    result
+}
+
+priv fn parse_algorithm(mut p: Parser, opts: TranslationOptions, fair: bool) -> Algorithm fails { Problem } {
+    let a = Algorithm { name: ident(mut p)?, fair, width: opts.width }
+    let variables: Set<str> = Set.new()
+    a.variables = pcal_variables(mut p, mut a, mut variables)?
+    pcal_definitions(mut p, mut a)?
+    parse_procedures(mut p, mut a, variables)?
+    let names: Set<str> = Set.new()
+    let main: u64 = 0
+    while true {
+        let weak = eat(mut p, "fair")
+        let strong = weak && eat(mut p, "+")
+        if eat(mut p, "begin") {
+            if !a.processes.is_empty() { fail syntax(p, "Unexpected sequential body") }
+            if weak { a.fair = true }
+            main = instruction_list(mut p, mut a, variables, 0)?
+            expect_token(mut p, "end")?
+            break
+        }
+        if !eat(mut p, "process") { fail syntax(p, "Expected a process or an algorithm body") }
+        let token = p.tokens[p.at - 1].clone()
+        let name = ident(mut p)?
+        if !names.insert(name.clone()) { a.error = "\nProcess $name redefined at line ${token.line}, column ${token.col}" }
+        let binding = take(mut p)?
+        if binding != "=" && binding != "\\in" { fail syntax(p, "Expected a process id or set") }
+        if peek(p) == "begin" { fail pcal_location(p.tokens[p.at - 1], "Empty process id at ") }
+        let domain = expression_tokens(mut p, false, "begin")?
+        let member = if binding == "=" { expression_text(domain, []) } else { "self" }
+        let scope = variables.clone()
+        let locals = pcal_variables(mut p, mut a, mut scope)?
+        let indexed: Vec<str> = []
+        if binding != "=" { for v in locals { indexed.push(v.start.text.clone()) } }
+        expect_token(mut p, "begin")?
+        a.in_process = true
+        a.owner = name.clone()
+        let body = instruction_list(mut p, mut a, scope, 0)?
+        expect_token(mut p, "end")?
+        expect_token(mut p, "process")?
+        let _ = eat(mut p, ";")
+        let strength = if strong || (!weak && opts.fairness == "-sf") { "SF" }
+            else if weak || opts.fairness == "-wf" { "WF" } else { "" }
+        a.processes.push(PcalProcess { name, domain, member, binding, indexed, main: body, fair: strength, variables: locals })
+        if eat(mut p, "end") { break }
+    }
+    expect_token(mut p, "algorithm")?
+    a.explicit = !a.labels.is_empty()
+    if a.error.is_empty() { resolve_names(mut a, main) }
+    prepare_procedures(mut a, opts)?
+    if !a.processes.is_empty() {
+        let indexed: Vec<str> = []
+        for proc in a.procedures {
+            for name in procedure_names(proc) { indexed.push(name.clone()) }
+        }
+        for proc in mut a.processes {
+            for name in indexed { proc.indexed.push(name.clone()) }
+        }
+    }
+    if a.processes.is_empty() {
+        let _ = group_blocks(mut a, main, opts, true, false, [])?
+        a.blocks = std.mem.replace(mut a.parts[main], [])
+        if a.blocks.is_empty() { fail syntax(p, "Empty algorithm") }
+        if a.variables.is_empty() && a.blocks.len() == 1 && a.blocks[0].statements[0].kind == "while" && expression_text(a.blocks[0].statements[0].expression, []) == "TRUE" {
+            a.error = "The algorithm has no variables."
+        }
+    } else {
+        for i in 0..a.processes.len() {
+            let id = a.processes[i].main
+            let _ = group_blocks(mut a, id, opts, true, false, [])?
+            a.processes[i].blocks = std.mem.replace(mut a.parts[id], [])
+            if a.processes[i].blocks.is_empty() { fail syntax(p, "Empty process") }
+        }
+    }
+    if !a.missing.is_empty() {
+        let key = if a.missing.len() == 1 { "label at the following location" } else { "labels at the following locations" }
+        fail Problem { message: "Missing $key:\n     ${std.text.join(a.missing, "\n     ")}" }
+    }
+    for target in a.targets {
+        if target.text != "Done" && !a.labels.contains(target.text) {
+            a.error = "goto to non-existent label `${target.text}' at line ${target.line}, column ${target.col}"
+        }
+    }
+    a
+}
+
+priv fn expression_text(tokens: Vec<Token>, written: Vec<str>) -> str {
+    process_expr(tokens, written, PcalProcess {}, 0)
+}
+
+priv fn process_expr(tokens: Vec<Token>, written: Vec<str>, ctx: PcalProcess, column: u64) -> str {
+    let out = ""
+    if tokens.is_empty() { return out }
+    let margin = tokens[0].col
+    for t in tokens { if t.col < margin { margin = t.col } }
+    let field = false
+    let end: u64 = 0
+    let shifts: Vec<u64> = []
+    let shift: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if i == 0 { out.push(std.text.repeat(" ", t.col - margin)) }
+        else if tokens[i - 1].line == t.line {
+            if end < t.col { out.push(std.text.repeat(" ", t.col - end)) }
+        } else {
+            // Keep a continuation aligned to the nearest preceding token
+            // to its left after priming and process subscripts widen a line.
+            let anchor = i
+            while anchor > 0 && tokens[anchor - 1].col > t.col { anchor -= 1 }
+            shift = if anchor > 0 { shifts[anchor - 1] } else { 0u64 }
+            let previous = tokens[i - 1].line
+            let gap = if t.line > previous { t.line - previous } else { 1u64 }
+            for _ in 1..gap { out.push("\n"); out.push(std.text.repeat(" ", column)) }
+            out.push("\n")
+            out.push(std.text.repeat(" ", column + t.col - margin + shift))
+        }
+        shifts.push(shift)
+        if i + 1 < tokens.len() && tokens[i + 1].text == "|->" { field = true }
+        let begin = out.len()
+        if !field && t.text == "self" && !ctx.member.is_empty() { out.push(ctx.member) }
+        else { out.push(t.text) }
+        if !field && written.contains(t.text) { out.push("'") }
+        if !field && ctx.indexed.contains(t.text) { out.push("[${ctx.member}]") }
+        field = t.text == "."
+        let width = if !t.original.is_empty() { t.original.len() } else { t.text.len() }
+        if out.len() > begin + width { shift += out.len() - begin - width }
+        end = t.col + width
+    }
+    out
+}
+
+priv fn name_list(names: Vec<str>, col: u64, width: u64, tuple_list: bool) -> str {
+    let text = ""
+    let pos = col
+    for i in 0..names.len() {
+        if i > 0 { text.push(", "); pos += 2 }
+        if i > 0 && pos + names[i].len() > width {
+            text.push("\n")
+            text.push(std.text.repeat(" ", col))
+            pos = col
+        }
+        text.push(names[i])
+        pos += names[i].len()
+    }
+    if tuple_list && pos + 3 > width { text.push("\n       ") }
+    text
+}
+
+priv fn variable_names(names: Vec<str>, width: u64) -> str {
+    if names.is_empty() { return "" }
+    let keyword = if names.len() == 1 { "VARIABLE " } else { "VARIABLES " }
+    "$keyword${name_list(names, keyword.len(), width - 1, false)}"
+}
+
+priv fn declaration_text(a: Algorithm, names: Vec<str>, locals: u64) -> str {
+    let out = ""
+    if a.definitions.is_empty() { out = variable_names(names, a.width) }
+    else {
+        let offset = names.len() - locals + (if a.procedures.is_empty() || a.processes.is_empty() { 0u64 } else { 1u64 })
+        out = variable_names(names.slice(0, offset), a.width)
+        out.push("\n\n(* define statement *)\n${expression_text(a.definitions, [])}\n\n")
+        if locals > 0 { out.push(variable_names(names.slice(offset, names.len()), a.width)) }
+        else { out = out.trim_end().clone(); out.push("\n") }
+    }
+    out.push("\n\nvars == << ${name_list(names, 11, a.width - 1, true)} >>")
+    out
+}
+
+priv fn declaration_order(a: Algorithm, changed: Vec<str>) -> Vec<str> {
+    let ordered: Vec<str> = []
+    if changed.contains("pc") { ordered.push("pc") }
+    for v in a.variables {
+        if changed.contains(v.start.text) { ordered.push(v.start.text.clone()) }
+    }
+    if changed.contains("stack") { ordered.push("stack") }
+    for proc in a.procedures {
+        for t in proc.params { if changed.contains(t.text) { ordered.push(t.text.clone()) } }
+        for v in proc.variables { if changed.contains(v.start.text) { ordered.push(v.start.text.clone()) } }
+    }
+    for proc in a.processes {
+        for v in proc.variables { if changed.contains(v.start.text) { ordered.push(v.start.text.clone()) } }
+    }
+    for name in changed { if !ordered.contains(name) { ordered.push(name.clone()) } }
+    ordered
+}
+
+priv fn preserve(mut lines: Vec<str>, names: Vec<str>, written: Vec<str>, col: u64, width: u64) {
+    let kept: Vec<str> = []
+    for name in names { if !written.contains(name) { kept.push(name.clone()) } }
+    if kept.len() == 1 && kept[0].len() > 5 { lines.push("UNCHANGED ${kept[0]}") }
+    else if kept.len() == 1 { lines.push("${kept[0]}' = ${kept[0]}") }
+    if kept.len() > 1 { lines.push("UNCHANGED << ${name_list(kept, col + 16, width, false)} >>") }
+}
+
+priv fn conjunction(lines: Vec<str>, indent: str, required: bool) -> str {
+    if lines.len() == 1 && !required { return lines[0].clone() }
+    if lines.is_empty() { return "/\\ TRUE" }
+    "/\\ ${std.text.join(lines, "\n$indent/\\ ")}"
+}
+
+priv fn assignment_value(tokens: Vec<Token>, written: Vec<str>, ctx: PcalProcess, col: u64) -> str {
+    let level: u64 = 0
+    for token in tokens {
+        if token.line != tokens[0].line { break }
+        let t = token.text
+        if t == "(" || t == "[" || t == "{" || t == "<<" { level += 1 }
+        else if level > 0 && (t == ")" || t == "]" || t == "}" || t == ">>") { level -= 1 }
+        else if level == 0 && (t == "#" || t == "/\\" || t.contains("=") || t == "<" || t == ">" || (t.starts_with("\\") && t != "\\" && t != "\\o" && t != "\\X")) && !t.starts_with("\"") { return "(${process_expr(tokens, written, ctx, col + 1)})" }
+    }
+    process_expr(tokens, written, ctx, col)
+}
+
+priv fn assignment_line(op: Instruction, written: Vec<str>, indent: str, ctx: PcalProcess) -> str {
+    let parallel = op.writes.len() > 1
+    let inner = if parallel { "$indent   " } else { indent.clone() }
+    let lines: Vec<str> = []
+    let names = op.writes.clone()
+    names.sort_by { x, y => std.text.cmp(x, y) }
+    for name in names {
+        let prefix = "$name' = [$name EXCEPT "
+        let pad = std.text.repeat(" ", inner.len() + 3 + prefix.len())
+        let updates: Vec<str> = []
+        for update in op.updates {
+            if update.name != name { continue }
+            let index = if ctx.indexed.contains(name) || (name == "stack" && !ctx.member.is_empty()) { "[${ctx.member}]" } else { "" }
+            if update.subscript.is_empty() && index.is_empty() {
+                let head = "$name' = "
+                let rhs = assignment_value(update.expression, written, ctx, inner.len() + 3 + head.len())
+                lines.push("$head$rhs")
+            } else {
+                let head = "!$index${process_expr(update.subscript, written, ctx, 0)} = "
+                let rhs = process_expr(update.expression, written, ctx, pad.len() + head.len())
+                updates.push("$head$rhs")
+            }
+        }
+        if !updates.is_empty() { lines.push("$prefix${std.text.join(updates, ",\n$pad")}]") }
+    }
+    conjunction(lines, inner, false)
+}
+
+// A branch primes only the variables assigned along that path. Join the
+// paths by carrying other branches' writes through unchanged.
+priv fn pc_assignment(ctx: PcalProcess, next: str) -> str {
+    if ctx.member.is_empty() { return "pc' = \"$next\"" }
+    "pc' = [pc EXCEPT ![${ctx.member}] = \"$next\"]"
+}
+
+priv fn block_lines(a: Algorithm, ctx: PcalProcess, ops: Vec<Instruction>, mut written: Vec<str>, label_name: str, to: str, indent: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let offset = if op.kind == "with" { 8u64 + op.variable.len() }
+            else if op.kind == "if" || op.kind == "while" { 3u64 }
+            else if op.kind == "assert" || op.kind == "print" { 7u64 } else { 0u64 }
+        let expr = process_expr(op.expression, written, ctx, indent.len() + 3 + offset)
+        let t = op.start
+        let line = match op.kind {
+            "assignment" => assignment_line(op, written, indent, ctx)
+            "goto" => { written.push("pc"); pc_assignment(ctx, expr) }
+            "return" => { restore_frame(ctx, mut written, mut lines); continue }
+            "call" => { push_frame(a, ctx, op, mut written, mut lines, to, indent); continue }
+            "assert" => {
+                let tail = "\"Failure of assertion at line ${t.line}, column ${t.col}${op.origin}.\")"
+                let head = "Assert($expr, "
+                if indent.len() + 3 + head.len() + tail.len() >= a.width { "$head\n$indent          $tail" }
+                else { "$head$tail" }
+            }
+            "print" => "PrintT($expr)"
+            "when" => expr
+            "with" => {
+                let header = if op.binding == "=" { "LET ${op.variable} == $expr IN" } else { "\\E ${op.variable} \\in $expr:" }
+                let child = a.nested[op.branches[0]]
+                let nested = child.len() == 1 && child[0].kind != "call"
+                let inner = "$indent     "
+                let pad = if nested { "$indent  " } else { "$indent     " }
+                let body = block_lines(a, ctx, child, mut written, label_name, to, pad)
+                lines.push("$header\n$inner${conjunction(body, inner, false)}")
+                continue
+            }
+            "while" | "if" | "either" => {
+                if op.kind == "while" && (expr == "TRUE" || expr == "(TRUE)") {
+                    let id = op.branches[0]
+                    let next = if a.parts[id].is_empty() { "$label_name" } else { a.parts[id][0].label.clone() }
+                    let body = block_lines(a, ctx, a.nested[id], mut written, label_name, next, indent)
+                    for term in move body { lines.push(move term) }
+                    if !written.contains("pc") { lines.push(pc_assignment(ctx, next)); written.push("pc") }
+                    break
+                }
+                let looped = op.kind == "while"
+                let either = op.kind == "either"
+                let inner = if either { "$indent      " } else { "$indent           " }
+                let rows: Vec<Vec<str>> = []
+                let paths: Vec<Vec<str>> = []
+                let count = if looped { 2u64 } else { op.branches.len() }
+                let names: Vec<str> = []
+                for j in 0..count {
+                    let assigned = written.clone()
+                    let next = if looped && j == 1 { "$to" }
+                        else if !a.parts[op.branches[j]].is_empty() { a.parts[op.branches[j]][0].label.clone() }
+                        else if looped { "$label_name" } else { "$to" }
+                    let body = if looped && j == 1 {
+                        let rest = ops.slice(i + 1, ops.len())
+                        block_lines(a, ctx, rest, mut assigned, label_name, to, inner)
+                    } else {
+                        block_lines(a, ctx, a.nested[op.branches[j]], mut assigned, label_name, next, inner)
+                    }
+                    if (looped || op.transfer) && !assigned.contains("pc") {
+                        body.push(pc_assignment(ctx, next))
+                        assigned.push("pc")
+                    }
+                    if body.is_empty() { body.push("TRUE") }
+                    for name in assigned { if !names.contains(name) { names.push(name.clone()) } }
+                    rows.push(move body)
+                    paths.push(move assigned)
+                }
+                let branches: Vec<str> = []
+                for j in 0..count {
+                    let ordered = declaration_order(a, names)
+                    let start = rows[j].len()
+                    preserve(mut rows[j], ordered, paths[j], inner.len(), if either { 2147483647u64 } else { a.width })
+                    if either && rows[j].len() > start && rows[j][start].starts_with("UNCHANGED << ") {
+                        let compact = rows[j][start].replace("<< ", "<<").replace(" >>", ">>")
+                        rows[j][start] = move compact
+                    }
+                    branches.push(conjunction(rows[j], inner, true))
+                }
+                for name in names { if !written.contains(name) { written.push(name.clone()) } }
+                if either { lines.push("\\/ ${std.text.join(branches, "\n$indent   \\/ ")}") }
+                else { lines.push("IF $expr\n$indent      THEN ${branches[0]}\n$indent      ELSE ${branches[1]}") }
+                if looped { break }
+                continue
+            }
+            _ => "TRUE"
+        }
+        lines.push(move line)
+        for name in op.writes { written.push(name.clone()) }
+    }
+    lines
+}
+
+// One nonterminating process is enough to rule out global termination.
+// A goto Done can still leave an otherwise unconditional loop.
+priv fn endless(blocks: Vec<Block>) -> bool {
+    if blocks.len() != 1 || blocks[0].statements.len() != 1 { return false }
+    let op = blocks[0].statements[0]
+    op.kind == "while" && op.expression.len() == 1 && op.expression[0].text == "TRUE"
+}
+
+priv fn next_lines(names: Vec<str>, width: u64) -> str {
+    let parts: Vec<str> = []
+    let current = ""
+    for name in names {
+        if !current.is_empty() && current.len() + name.len() + 15 > width {
+            parts.push(std.mem.replace(mut current, ""))
+        }
+        if !current.is_empty() { current.push(" \\/ ") }
+        current.push(name)
+    }
+    parts.push(move current)
+    std.text.join(parts, "\n           \\/ ")
+}
+
+priv fn generate_algorithm(a: Algorithm, opts: TranslationOptions) -> str {
+    if !a.processes.is_empty() { return generate_processes(a, opts) }
+    let first = a.blocks[0].statements[0]
+    let loops = !opts.old && endless(a.blocks) && !(a.targets.any { t => t.text == "Done" })
+    let omit = a.procedures.is_empty() && loops && !first.transfer && a.modifiers.is_empty()
+    let names: Vec<str> = []
+    if !omit { names.push("pc") }
+    for v in a.variables { names.push(v.start.text.clone()) }
+    let procedures = ""
+    procedure_init(a, mut names, mut procedures)
+    let locals = if a.procedures.is_empty() { 0u64 } else { names.len() - a.variables.len() - 2 }
+    let out = "${declaration_text(a, names, locals)}\n\nInit == "
+    if a.defaults { out = "CONSTANT defaultInitValue\n$out" }
+    if !a.variables.is_empty() { out.push("(* Global variables *)\n        ") }
+    for v in a.variables { out.push("/\\ ${v.start.text} ${v.kind} ${assignment_value(v.expression, [], PcalProcess {}, 13 + v.start.text.len() + v.kind.len())}\n        ") }
+    if omit {
+        let written: Vec<str> = []
+        let body = a.nested[first.branches[0]]
+        let pad = if body.len() == 1 && body[0].writes.len() == names.len() { "     " } else { "        " }
+        let lines = block_lines(a, PcalProcess {}, body, mut written, "", "", pad)
+        preserve(mut lines, names, written, 8, a.width)
+        out = out.trim_end().clone()
+        out.push("\n\nNext == ${conjunction(lines, "        ", false)}\n")
+    } else {
+        out.push(procedures)
+        if !a.procedures.is_empty() { out.push("/\\ stack = << >>\n        ") }
+        out.push("/\\ pc = \"${a.blocks[0].label}\"\n\n")
+        let actions: Vec<str> = []
+        for proc in a.procedures {
+            out.push(process_actions(a, proc, names, ""))
+            actions.push(proc.name.clone())
+        }
+        let flat: Vec<Block> = []
+        collect_actions(a, a.blocks, "Done", mut flat)
+        for block in flat {
+            actions.push(block.label.clone())
+            let to = block.to
+            let written: Vec<str> = []
+            let indent = std.text.repeat(" ", block.label.len() + 4)
+            out.push("${block.label} == /\\ pc = \"${block.label}\"\n")
+            let lines = block_lines(a, PcalProcess {}, block.statements, mut written, block.label, to, indent)
+            if !written.contains("pc") { lines.push("pc' = \"$to\""); written.push("pc") }
+            preserve(mut lines, names, written, indent.len(), a.width)
+            out.push("$indent${conjunction(lines, indent, true)}\n\n")
+        }
+        if opts.terminating && !loops {
+            out.push("(* Allow infinite stuttering to prevent deadlock on termination. *)\nTerminating == pc = \"Done\" /\\ UNCHANGED vars\n\n")
+        }
+        out.push("Next == ${next_lines(actions, a.width)}\n")
+        if opts.terminating && !loops { out.push("           \\/ Terminating\n") }
+    }
+    if (!opts.fairness.is_empty() && opts.fairness != "-nof") || a.fair {
+        out.push("\nSpec == /\\ Init /\\ [][Next]_vars\n        /\\ WF_vars(Next)\n\n")
+    } else { out.push("\nSpec == Init /\\ [][Next]_vars\n\n") }
+    if !loops { out.push("Termination == <>(pc = \"Done\")\n\n") }
+    out
+}

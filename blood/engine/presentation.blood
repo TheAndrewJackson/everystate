@@ -1,0 +1,41 @@
+namespace engine
+
+// These values feed a renderer only. A name and the expression it names
+// must print the same way, including sets nested inside another value.
+priv fn display_value(mut pool: Pool, id: u64) -> u64 {
+    if !value_at(pool, id).symbolic { return id }
+    let kind = value_at(pool, id).kind
+    if kind == .Interval { return id }
+    if kind == .Space || kind == .Product || kind == .RecordSpace || kind == .Power {
+        let limit = if kind == .Power { 128u64 } else { 2000u64 }
+        let size = indexed_count(mut pool, id) ?? limit
+        if size < limit && (try enumerable(mut pool, id)) is .Ok(set) { return display_value(mut pool, set) }
+    } else if kind == .Difference || kind == .Intersection || kind == .Union || kind == .Unsorted {
+        if (try enumerable(mut pool, id)) is .Ok(set) { return display_value(mut pool, set) }
+    }
+    let v = expanded_value(value_at(pool, id))
+    for x in mut v.items { let old = x; x = display_value(mut pool, old) }
+    let value = intern(mut pool, move v)
+    if kind == .Product { return label(mut pool, "(${render(pool, value)})", .Atom) }
+    value
+}
+
+priv fn render_state(mut pool: Pool, id: u64) -> str {
+    let shown = display_value(mut pool, id)
+    render(pool, shown)
+}
+
+priv fn product_size(mut pool: Pool, id: u64) -> u64 fails { Problem } {
+    let factors = contents(value_at(pool, id))
+    let count: u64 = 1
+    for part in factors {
+        if value_at(pool, part).kind == .Set && value_at(pool, part).items.is_empty() { return 0 }
+    }
+    for part in factors {
+        count *= indexed_count(mut pool, part)?
+        if count > 2147483647 {
+            fail evaluation("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\nOverflow when computing the number of elements in (${render(pool, id)})")
+        }
+    }
+    count
+}

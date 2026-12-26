@@ -1,0 +1,77 @@
+namespace engine
+
+// DOT node names use TLC's FP64 with the selected -fp polynomial. This
+// external format is independent of the search table's hash function.
+priv fn fp_byte(poly: u64, acc: u64, byte: u8) -> u64 {
+    let x = acc ^ byte.to_u64()
+    for _ in 0..8 { x = (x >> 1) ^ (if x & 1 == 1 { poly } else { 0u64 }) }
+    x
+}
+
+priv fn fp_word(poly: u64, acc: u64, bits: u64) -> u64 {
+    let x = acc
+    for i in 0..4 { x = fp_byte(poly, x, ((bits >> (8 * i)) & 255).to_u8()) }
+    x
+}
+
+priv fn dot_fp(pool: Pool, id: u64, poly: u64, acc: u64) -> u64 fails { Problem } {
+    let v = value_at(pool, id)
+    match v.kind {
+        .Bool => fp_byte(poly, fp_byte(poly, acc, 0), if id == 2 { 't' } else { 'f' })
+        .Int => fp_word(poly, fp_byte(poly, acc, 1), int_value(id).cast_unsigned())
+        .Text => {
+            let text = raw_text(pool, id)
+            let count: u64 = 0
+            for c in text.chars() { count += if c > 65535 { 2u64 } else { 1u64 } }
+            let fp = fp_word(poly, fp_byte(poly, acc, 3), count)
+            for c in text.chars() {
+                if c > 65535 { fp = fp_byte(poly, fp, (((c - 65536) >> 10) & 255).to_u8()) }
+                fp = fp_byte(poly, fp, (c & 255).to_u8())
+            }
+            fp
+        }
+        .Tuple | .Function | .Set => {
+            let tag: u8 = if v.kind == .Set { 5 } else { 9 }
+            let fp = fp_word(poly, fp_byte(poly, acc, tag), item_count(v))
+            for i in 0..item_count(v) {
+                if v.kind == .Tuple { fp = fp_word(poly, fp_byte(poly, fp, 1), i + 1) }
+                if v.kind == .Function { fp = dot_fp(pool, v.keys[i], poly, fp)? }
+                fp = dot_fp(pool, item_at(v, i), poly, fp)?
+            }
+            fp
+        }
+        .Atom => fail evaluation("DotDiGraph cannot compute TLC's fingerprint of the model value ${symbol_text(pool, v)}: it depends on TLC's internal numbering of names.")
+        _ => fail evaluation("DotDiGraph cannot compute TLC's fingerprint of the value:\n${render(pool, id)}")
+    }
+}
+
+priv fn dot_digraph(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    if n.args.len() != 3 { fail evaluation("DotDiGraph expects three arguments") }
+    let value = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+    let graph = state_value(mut pool, value)?
+    let poly = polynomial(pool.runtime.fp).cast_unsigned()
+    let out = "digraph MyGraph {"
+    for k in 1..3 {
+        let field = if k == 1 { "node" } else { "edge" }
+        let op = operator(m, frame, n.args[k], frame.locals.len())?
+        let key = string_id(mut pool, field)
+        let set = item_at(value_at(pool, graph), position(pool, graph, key)?)
+        let group = elements(mut pool, set)?
+        for item in group {
+            if k == 1 {
+                out.push("${dot_fp(pool, item, poly, poly)?.cast_signed()}")
+            } else {
+                let edge = value_at(pool, item)
+                if edge.kind != .Tuple || item_count(edge) < 2 { fail evaluation("An edge of the graph given to DotDiGraph must be a tuple of at least two elements, but it is:\n${render(pool, item)}") }
+                let from = dot_fp(pool, item_at(edge, 0), poly, poly)?.cast_signed()
+                let to = dot_fp(pool, item_at(edge, 1), poly, poly)?.cast_signed()
+                out.push("$from->$to")
+            }
+            let local = invoke(m, frame, op, [item], true)?
+            let result = eval(m, mut pool, op.body, cur, nxt, local)?
+            out.push("[label=${render(pool, result)}];")
+        }
+    }
+    out.push("}")
+    string_id(mut pool, out)
+}

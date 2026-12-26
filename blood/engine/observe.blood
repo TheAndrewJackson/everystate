@@ -9,6 +9,7 @@ priv struct Observation {
 }
 
 priv struct Log {
+    declarations: Map<str, str> = Map.new()
     observations: Vec<Observation> = []
     ignored: u64 = 0
     line: u64 = 1
@@ -29,8 +30,8 @@ priv fn object_keys(obj: std.json.Value) -> Vec<str> {
 
 priv fn value_key(pool: Pool, v: Value, i: u64) -> str {
     if v.kind == .Tuple { return std.text.show(i + 1) }
-    let key = pool.values[v.keys[i]]
-    if key.kind == .Text { return std.json.decode<str>(key.text) ?? "" }
+    let key = value_at(pool, v.keys[i])
+    if key.kind == .Text { return std.json.decode<str>(symbol_text(pool, key)) ?? "" }
     render(pool, v.keys[i])
 }
 
@@ -51,35 +52,35 @@ priv fn pair_member(pool: Pool, items: Vec<u64>, obs: std.json.Value, index: u64
 }
 
 priv fn agrees(pool: Pool, id: u64, j: std.json.Value) -> bool {
-    let v = pool.values[id]
+    let v = value_at(pool, id)
     match v.kind {
-        .Bool => j.as_bool() == .Some(v.number == 1)
-        .Int => j.as_f64() == .Some(v.number.to_f64())
-        .Atom => j.as_str() == .Some(v.text.clone())
-        .Text => j.is_str() && j.encode() == v.text
+        .Bool => j.as_bool() == .Some(id == 2)
+        .Int => j.as_f64() == .Some(int_value(id).to_f64())
+        .Atom => j.as_str() == .Some(symbol_text(pool, v))
+        .Text => j.is_str() && j.encode() == symbol_text(pool, v)
         .Tuple | .Function => {
             if j.is_array() && v.kind == .Tuple {
-                if j.len() != v.items.len() { return false }
+                if j.len() != item_count(v) { return false }
                 for i in 0..j.len() {
                     let .Some(item) = j.at_view(i) else { return false }
-                    if !agrees(pool, v.items[i], item) { return false }
+                    if !agrees(pool, item_at(v, i), item) { return false }
                 }
                 return true
             }
             if !j.is_object() { return false }
             let partial = j.get_view("...").is_some()
             let count: u64 = if partial { 1 } else { 0 }
-            for i in 0..v.items.len() {
+            for i in 0..item_count(v) {
                 let key = value_key(pool, v, i)
                 if j.get_view(key) is .Some(item) {
-                    if !agrees(pool, v.items[i], item) { return false }
+                    if !agrees(pool, item_at(v, i), item) { return false }
                     count += 1
                 } else if !partial { return false }
             }
             count == j.len()
         }
         .Set => {
-            if !j.is_array() || j.len() != v.items.len() { return false }
+            if !j.is_array() || j.len() != item_count(v) { return false }
             let matched: Vec<u64> = Vec.filled(j.len(), 0)
             for i in 0..j.len() {
                 let seen: Vec<bool> = Vec.filled(j.len(), false)
@@ -92,20 +93,20 @@ priv fn agrees(pool: Pool, id: u64, j: std.json.Value) -> bool {
 }
 
 priv fn observed_json(pool: Pool, id: u64) -> str {
-    let v = pool.values[id]
+    let v = value_at(pool, id)
     match v.kind {
-        .Bool => std.json.encode(v.number == 1)
-        .Atom => std.json.encode(v.text)
+        .Bool => std.json.encode(id == 2)
+        .Atom => std.json.encode(symbol_text(pool, v))
         .Tuple | .Set => {
             let values: Vec<str> = []
-            for x in v.items { values.push(observed_json(pool, x)) }
+            for x in contents(v) { values.push(observed_json(pool, x)) }
             "[${std.text.join(values, ",")}]"
         }
         .Function => {
             let fields: Vec<str> = []
-            for i in 0..v.items.len() {
+            for i in 0..item_count(v) {
                 let name = std.json.encode(value_key(pool, v, i))
-                fields.push("$name:${observed_json(pool, v.items[i])}")
+                fields.push("$name:${observed_json(pool, item_at(v, i))}")
             }
             "{${std.text.join(fields, ",")}}"
         }
@@ -128,24 +129,34 @@ priv fn hidden_calls(m: Model, id: u64, owner: str, mut log: Log, mut seen: Set<
     }
 }
 
-priv fn action_names(m: Model, id: u64, owner: str, mut log: Log) {
+priv fn action_names(m: Model, id: u64, owner: str, mut log: Log, depth: u64) {
+    if depth > 96 { return }
     let n = m.nodes[id]
     if n.op == "\\/" {
-        for child in n.args { action_names(m, child, owner, mut log) }
+        for child in n.args { action_names(m, child, owner, mut log, depth + 1) }
         return
     }
-    if n.op == "local" { action_names(m, n.args[0], n.name, mut log); return }
+    if n.op == "local" { action_names(m, n.args[0], n.name, mut log, depth + 1); return }
     if n.op == "\\E" {
         let domain = m.nodes[n.args[0]]
         if depends_on_state(m, n.args[0]) {
             let seen: Set<u64> = Set.new()
             hidden_calls(m, n.args[1], owner, mut log, mut seen)
         } else if domain.op != "{" || !domain.args.is_empty() {
-            action_names(m, n.args[1], owner, mut log)
+            action_names(m, n.args[1], owner, mut log, depth + 1)
             return
         }
     }
-    let name = if n.op == "ref" { n.name.clone() } else { owner.clone() }
+    if n.op == "/\\" && n.args.len() == 1 { return action_names(m, n.args[0], owner, mut log, depth + 1) }
+    let name = if n.op == "ref" { observed_name(n) } else { owner.clone() }
+    if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
+        log.declarations.insert(name.clone(), n.name.clone())
+        let body = m.nodes[d.body]
+        if body.op == "\\/" || body.op == "ref" || (body.op == "/\\" && body.args.len() == 1) {
+            action_names(m, d.body, name, mut log, depth + 1)
+            return
+        }
+    }
     if !log.actions.contains(name) { log.actions.push(move name) }
 }
 
@@ -169,7 +180,8 @@ priv fn observe(m: Model, mut log: Log, entry: std.json.Value) fails { Problem }
         ob.action = name
     }
     if entry.get_view("params") is .Some(params) {
-        let .Some(d) = m.defs.get_view(ob.action) else { fail trace_error("Missing action") }
+        let full = log.declarations.lookup(ob.action) ?? ob.action.clone()
+        let .Some(d) = m.defs.get_view(full) else { fail trace_error("Missing action") }
         if d.params.is_empty() || (!params.is_array() && !params.is_object()) {
             fail trace_error("\"params\" cannot be checked for action ${ob.action}")
         }
@@ -196,7 +208,7 @@ priv fn observe(m: Model, mut log: Log, entry: std.json.Value) fails { Problem }
 }
 
 priv fn read_trace(m: Model, cfg: Config, text: str, mut log: Log) fails { Problem } {
-    action_names(m, definition(m, cfg.next)?, cfg.next, mut log)
+    action_names(m, definition(m, cfg.next)?, cfg.next, mut log, 0)
     log.actions.sort_by { a, b => a.cmp(b) }
     if log.actions.is_empty() { log.actions.push(cfg.next.clone()) }
     let data = if text.starts_with("﻿") { text[3..text.len()].clone() } else { text.clone() }
@@ -233,4 +245,10 @@ priv fn read_trace(m: Model, cfg: Config, text: str, mut log: Log) fails { Probl
         }
     }
     if log.observations.is_empty() { fail trace_error("No observations in trace") }
+}
+
+priv fn observed_name(n: Node) -> str {
+    if !n.imported { return n.name.clone() }
+    let parts = n.name.split("!")
+    parts[parts.len() - 1].clone()
 }

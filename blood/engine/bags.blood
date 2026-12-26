@@ -1,0 +1,200 @@
+namespace engine
+
+priv fn module_error(message: str) -> Problem { Problem { message: message.clone(), exit: 255 } }
+
+priv fn valid_bag(pool: Pool, id: u64) -> bool {
+    let bag = value_at(pool, id)
+    if bag.kind != .Function && bag.kind != .Tuple { return false }
+    for i in 0..item_count(bag) {
+        let x = value_at(pool, item_at(bag, i))
+        if x.kind != .Int || int_value(item_at(bag, i)) < 1 { return false }
+    }
+    true
+}
+
+priv fn bad_bag(pool: Pool, op: str, id: u64, first: bool) -> Problem {
+    let which = if first { "first" } else { "second" }
+    module_error("The $which argument of $op should be a bag, but instead it is:\n${pretty(render(pool, id), 80)}")
+}
+
+priv fn bag_keys(mut pool: Pool, id: u64, op: str) -> Vec<u64> fails { Problem } {
+    domain(mut pool, id) catch {
+        _ => fail module_error("Attempted to apply $op to the non-bag value:\n${pretty(render(pool, id), 80)}")
+    }
+}
+
+// BagUnion and BagOfAll carry an untouched count through literally. Only
+// combining two occurrences requires converting either count to an integer.
+priv fn combine_count(mut pool: Pool, mut counts: Map<u64, u64>, key: u64, value: u64, op: str) fails { Problem } {
+    if counts.lookup(key) is .Some(prev) {
+        if value_at(pool, prev).kind != .Int || value_at(pool, value).kind != .Int {
+            let bad = if value_at(pool, prev).kind != .Int { prev } else { value }
+            let method = if op == "BagUnion" { "BagUnion(tlc2.value.impl.Value)" } else { "BagOfAll(tlc2.value.impl.Value,tlc2.value.impl.Value)" }
+            fail evaluation("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.Bags.$method,\nbut it produced the following error:\nThe number of copies of an element is not an integer:\n${pretty(render(pool, bad), 80)}")
+        }
+        let x = number(prev)?
+        let y = number(value)?
+        let sum = integer(x + y) catch { _ => fail module_error("Overflow when computing $x+$y") }
+        counts.insert(key, sum)
+    } else { counts.insert(key, value) }
+}
+
+priv fn make_bag(mut pool: Pool, counts: Map<u64, u64>) -> u64 fails { Problem } {
+    let keys: Vec<u64> = []
+    let items: Vec<u64> = []
+    for key in counts.keys_view() {
+        let .Some(n) = counts.lookup(key) else { fail evaluation("Missing bag count") }
+        keys.push(key)
+        items.push(n)
+    }
+    function_value(mut pool, move keys, move items)?
+}
+
+priv fn bag_of_all(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let op = operator(m, frame, n.args[0], frame.locals.len())?
+    let bag = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+    let keys = bag_keys(mut pool, bag, n.name)?
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0..keys.len() {
+        let nested = invoke(m, frame, op, [keys[i]], true)?
+        let key = eval(m, mut pool, op.body, cur, nxt, nested)?
+        let value = item_at(value_at(pool, bag), i)
+        combine_count(mut pool, mut counts, key, value, n.name)?
+    }
+    make_bag(mut pool, counts)?
+}
+
+priv fn sub_bags(mut pool: Pool, bag: u64, keys: Vec<u64>) -> u64 fails { Problem } {
+    let out: Vec<u64> = [tuple(mut pool, [])]
+    for i in 0..keys.len() {
+        let n = number(item_at(value_at(pool, bag), i)) ?? 0
+        if n < 0 { return set_value(mut pool, [])? }
+        let size = out.len()
+        if (n.to_u64() + 1) * size > 1000000 { fail evaluation("Too many sub-bags") }
+        for j in 0..n.to_u64() {
+            let x = integer(j.to_i64() + 1)?
+            for k in 0..size {
+                let sub = domain(mut pool, out[k])?
+                let values = contents(value_at(pool, out[k]))
+                sub.push(keys[i])
+                values.push(x)
+                out.push(function_value(mut pool, move sub, move values)?)
+            }
+        }
+    }
+    set_value(mut pool, move out)?
+}
+
+// Function domains are sorted and unique. A merge preserves that order,
+// including when subtraction drops a key whose count reaches zero.
+priv fn merge_bags(mut pool: Pool, a: u64, left: Vec<u64>, b: u64, right: Vec<u64>, add: bool) -> u64 fails { Problem } {
+    let size = if add { left.len() + right.len() } else { left.len() }
+    let keys: Vec<u64> = Vec.with_capacity(size)
+    let values: Vec<u64> = Vec.with_capacity(size)
+    let i = 0u64
+    let j = 0u64
+    while i < left.len() || (add && j < right.len()) {
+        let order: Ordering = if i == left.len() { .Greater } else if j == right.len() { .Less } else {
+            // The right key probes the left bag for (+), and vice versa for (-).
+            if add { comparable(pool, right[j], left[i])? }
+            else { comparable(pool, left[i], right[j])? }
+            compare(pool, left[i], right[j])
+        }
+        match order {
+            .Less => {
+                let count = item_at(value_at(pool, a), i)
+                if (number(count) ?? 0) > 0 { keys.push(left[i]); values.push(count) }
+                i += 1
+            }
+            .Greater => {
+                if add { keys.push(right[j]); values.push(item_at(value_at(pool, b), j)) }
+                j += 1
+            }
+            .Equal => {
+                let x = number(item_at(value_at(pool, a), i)) ?? 0
+                let y = number(item_at(value_at(pool, b), j)) ?? 0
+                let count = if add { x + y } else { x - y }
+                if count > 0 {
+                    if add && count > 2147483647 { fail module_error("Overflow when computing $x+$y") }
+                    keys.push(left[i])
+                    values.push(integer(count)?)
+                }
+                i += 1
+                j += 1
+            }
+        }
+    }
+    ordered_function(mut pool, move keys, move values)
+}
+
+priv fn bag_operator(mut pool: Pool, name: str, args: Vec<u64>) -> u64 fails { Problem } {
+    if name == "EmptyBag" { return tuple(mut pool, []) }
+    let a = args[0]
+    if name == "IsABag" { return boolean(valid_bag(pool, a)) }
+    if name == "SetToBag" {
+        let keys = elements(mut pool, a)?
+        let ones = Vec.filled(keys.len(), integer(1)?)
+        return ordered_function(mut pool, move keys, move ones)
+    }
+    if name == "BagCardinality" {
+        let bag = value_at(pool, a)
+        let total: i64 = 0
+        if bag.kind != .Tuple && bag.kind != .Function {
+            fail module_error("Applying BagCardinality to the following value,\nwhich is not a function with a finite domain:\n${pretty(render(pool, a), 80)}")
+        }
+        for i in 0..item_count(bag) {
+            let value = value_at(pool, item_at(bag, i))
+            if value.kind != .Int || int_value(item_at(bag, i)) < 1 {
+                fail module_error("Applying BagCardinality to the following value,\nwhich is not a bag:\n${pretty(render(pool, a), 80)}")
+            }
+            let count = int_value(item_at(bag, i))
+            if total + count > 2147483647 { fail module_error("Overflow when computing $total+$count") }
+            total += count
+        }
+        return integer(total)?
+    }
+    if name == "BagIn" || name == "CopiesIn" {
+        let b = args[1]
+        let keys = bag_keys(mut pool, b, name)?
+        if search_sorted(pool, keys, a)? is .Some(i) {
+            let id = item_at(value_at(pool, b), i)
+            let n = number(id) catch { _ => fail bad_bag(pool, name, b, false) }
+            return if name == "CopiesIn" { id } else { boolean(n > 0) }
+        }
+        return if name == "CopiesIn" { integer(0)? } else { 1 }
+    }
+    if name == "BagUnion" {
+        let counts: Map<u64, u64> = Map.new()
+        let bags = elements(mut pool, a)?
+        if bags.len() == 1 { return bags[0] }
+        for bag in bags {
+            let keys = domain(mut pool, bag) catch {
+                _ => fail module_error("Attempted to apply BagUnion to the following set, whose\nelement is not a bag:\n${pretty(render(pool, a), 80)}")
+            }
+            for i in 0..keys.len() {
+                let value = item_at(value_at(pool, bag), i)
+                combine_count(mut pool, mut counts, keys[i], value, name)?
+            }
+        }
+        return make_bag(mut pool, counts)?
+    }
+    let keys = bag_keys(mut pool, a, name)?
+    if name == "BagToSet" { return set_value(mut pool, move keys)? }
+    if name == "SubBag" { return sub_bags(mut pool, a, keys)? }
+    let b = args[1]
+    let other = bag_keys(mut pool, b, name)?
+    if name == "(+)" {
+        if !valid_bag(pool, a) { fail bad_bag(pool, name, a, true) }
+        if !valid_bag(pool, b) { fail bad_bag(pool, name, b, false) }
+    }
+    if name == "\\sqsubseteq" {
+        for i in 0..keys.len() {
+            let .Some(j) = search_sorted(pool, other, keys[i])? else { return 1 }
+            let n = number(item_at(value_at(pool, a), i)) ?? 0
+            let k = number(item_at(value_at(pool, b), j)) ?? 0
+            if n > k { return 1 }
+        }
+        return 2
+    }
+    merge_bags(mut pool, a, keys, b, other, name == "(+)")?
+}

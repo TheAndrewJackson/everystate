@@ -27,7 +27,8 @@ test "a false guard cannot hide a misspelled operator" {
     let source = "---- MODULE T ----\nVARIABLE x\nI == x = 0\nN == FALSE /\\ x' = Missing\n===="
     let .Err(e) = (try check(source, "INIT I NEXT N", false)) else { fail Problem { message: "Accepted Missing" } }
     assert e.exit == 150
-    assert e.message == "Unknown operator: Missing"
+    assert e.semantic
+    assert e.message == "Unknown operator: `Missing'."
 }
 
 test "a fair action with another name discharges the same obligation" {
@@ -94,7 +95,7 @@ test "a short violating path is the only explanation until a second hidden step 
     let source = "---- MODULE H ----\nVARIABLE x\nI == x = 0\nN == (x = 0 /\\ x' \\in {1,2}) \\/ (x = 1 /\\ x' = 2) \\/ (x = 2 /\\ x' = 3)\nP == [][~(x = 0 /\\ x' = 2)]_x\n===="
     let cfg = "INIT I NEXT N PROPERTY P"
     let log = "{\"state\":{\"x\":0}}\n{\"state\":{\"x\":3}}"
-    provide { Sources.Empty } {
+    provide { Sources.Empty, Host.Silent } {
         let short = conform(source, cfg, log, TraceOptions { hidden: 1 })?
         let long = conform(source, cfg, log, TraceOptions { hidden: 2 })?
         assert short.exit == 13
@@ -112,8 +113,16 @@ test "an EXCEPT path changes only its leaf and binds @ to the old value" {
     assert r.trace[1].state[0] == "[a |-> <<3, 3>>]"
 }
 
-test "a mixed set in a later invariant reports the offending state" {
+test "membership can stop before an incomparable element" {
     let spec = "---- MODULE M ----\nVARIABLE x\nI == x = 0\nN == x' = 1\nSafe == x = 0 \\/ 1 \\in {1, <<2>>}\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.exit == 0
+    assert r.generated == 3
+    assert r.distinct == 2
+}
+
+test "a mixed set in a later invariant reports the offending state" {
+    let spec = "---- MODULE M ----\nVARIABLE x\nI == x = 0\nN == x' = 1\nSafe == x = 0 \\/ 3 \\in {1, <<2>>}\n===="
     let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
     assert r.exit == 76
     assert r.generated == 2
@@ -157,9 +166,531 @@ test "a tuple pattern selects both arguments of a function defined over a produc
     assert r.trace[0].state[0] == "{12, 21}"
 }
 
-test "a temporal view cannot hide a change in the target predicate" {
+test "VIEW expands the first representative when its successor changes a hidden value" {
     let spec = "---- MODULE M ----\nVARIABLE x\nI == x = 0\nN == x' = 1\nV == 0\nP == <>(x = 1)\n===="
-    let .Err(e) = (try check(spec, "INIT I NEXT N VIEW V PROPERTY P", true)) else { fail Problem { message: "Accepted inconsistent view" } }
-    assert e.exit == 151
-    assert e.message == "VIEW merges different values of a temporal predicate"
+    let r = check(spec, "INIT I NEXT N VIEW V PROPERTY P", true)?
+    assert r.exit == 13
+    assert r.name == "P"
+    assert r.generated == 2
+    assert r.distinct == 1
+    assert r.trace.len() == 1
+    assert r.trace[0].state[0] == "0"
+}
+
+test "a lambda keeps its lexical binding across a caller with the same parameter name" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nApply(F(_), a) == F(a)\nOffset(a) == Apply(LAMBDA n: a + n, 2)\nI == x = Offset(10)\nN == x' = x\nP == x # 12\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant-init"
+    assert r.trace[0].state[0] == "12"
+}
+
+test "a state variable in a short circuited assumption still raises a level error" {
+    let spec = "---- MODULE M ----\nVARIABLE x\nASSUME TRUE \\/ x = 0\nI == x = 0\nN == x' = x\n===="
+    let .Err(e) = (try check(spec, "INIT I NEXT N", true)) else { fail Problem { message: "Accepted a state assumption" } }
+    assert e.semantic
+    assert e.exit == 150
+    assert e.message.ends_with("but this one has level 1.")
+}
+
+test "an unused argument does not change the level of a constant assumption" {
+    let spec = "---- MODULE M ----\nVARIABLE x\nIgnore(a) == TRUE\nASSUME Ignore(x)\nI == x = 0\nN == x' = x\n===="
+    let r = check(spec, "INIT I NEXT N", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+    assert r.distinct == 1
+}
+
+test "a huge interval has a cardinality and a product with an empty factor" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nI == x = Cardinality(1..1000000000)\nN == x' = x\nP == x \\in 1..1000000000 /\\ x = 1000000000 /\\ Cardinality((1..1000000000) \\X {}) = 0\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "the initial predicate sees a register change between two reads of a LET" {
+    let spec = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nI == TLCSet(1, 3) /\\ LET k == TLCGet(1) IN x = <<k, TLCSet(1, 4), k>>\nN == x' = x\nP == x = <<3, TRUE, 4>>\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+}
+
+test "a disjunction and an existential after the last assignment count one successor" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == x' = 1 /\\ (x' = 1 \\/ x' > 0) /\\ \\E i \\in 1..3: i >= x'\n===="
+    let r = check(spec, "INIT I NEXT N", true)?
+    assert r.status == "ok"
+    assert r.generated == 3
+    assert r.distinct == 2
+}
+
+test "bag mapping adds counts when two keys become the same" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals, Bags, TLC\nVARIABLE x\nI == x = BagOfAll(LAMBDA i: i % 2, (1 :> 4 @@ 3 :> 2 @@ 4 :> 3))\nN == x' = x (-) (1 :> 7)\nP == BagCardinality(x) = 9\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant"
+    assert r.trace[0].state[0] == "(0 :> 3 @@ 1 :> 6)"
+    assert r.trace[1].state[0] == "(0 :> 3)"
+}
+
+test "CHOOSE takes the first qualifying combination from thirty million subsets" {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals, FiniteSets, FiniteSetsExt\nVARIABLE x\nS == kSubset(10, 1..30)\nASSUME Cardinality(S) = 30045015\nI == x = CHOOSE s \\in S: 12 \\in s\nN == x' = x\nP == 1 \\notin x\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant-init"
+    assert r.trace[0].state[0] == "{1, 2, 3, 4, 5, 6, 7, 8, 9, 12}"
+}
+
+test "a rejected subset kept in a register survives the next choice" {
+    let spec = "---- MODULE M ----\nEXTENDS TLC, Naturals, FiniteSetsExt\nVARIABLE x\nI == x \\in kSubset(2, 1..4) /\\ IF x = {1, 2} THEN TLCSet(1, x) /\\ FALSE ELSE TRUE\nN == x' = x\nP == TLCGet(1) = {1, 2}\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "ok"
+    assert r.generated == 10
+    assert r.distinct == 5
+}
+
+test "a reset still writes zero after the same action first ran at zero" {
+    verify.property(seed: 9523, trials: 48) { mut t =>
+        let width = t.pick(5) + 2
+        let height = t.pick(5) + 2
+        let spec = "---- MODULE Box ----\nEXTENDS Naturals\nVARIABLES x, y\nI == x = 0 /\\ y = 0\nMove == x < ${width - 1} /\\ x' = x + 1 /\\ UNCHANGED y\nRise == y < ${height - 1} /\\ y' = y + 1 /\\ UNCHANGED x\nReset == x' = 0 /\\ UNCHANGED y\nN == Reset \\/ Move \\/ Rise\n===="
+        let cfg = "INIT I NEXT N"
+        let result = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            try check_with_graph(spec, cfg, true, .Project { name: "x" }, CheckOptions {})
+        }
+        let tree = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            try check_with_graph(spec, cfg, true, .Project { name: "x" }, CheckOptions { compiled: false })
+        }
+        result is .Ok(r) && tree is .Ok(reference) && r.status == "ok" && r.distinct == width * height &&
+            r.depth == width + height - 1 && r.generated == 1 + 3 * width * height - width - height &&
+            r.graph == reference.graph && json(r, false) == json(reference, false)
+    }
+}
+
+test "a later branch which fails evaluation cannot hide a violation" {
+    let spec = "---- MODULE T ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nN == x' = 1 \\/ x' = 0^0\nSafe == x = 0\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.status == "invariant"
+    assert r.trace[1].state == ["1"]
+    assert r.generated == 2
+}
+
+test "a sequence update can split and rejoin a run of equal elements" {
+    let spec = "---- MODULE Runs ----\nEXTENDS Naturals, Sequences\nVARIABLE s\nBase == [i \\in 1..200 |-> IF i <= 100 THEN 0 ELSE 1]\nInit == s = Base\nNext == s' = [s EXCEPT ![100] = 1 - @]\nInv == Len(s) = 200 /\\ SubSeq(s, 99, 101) \\in {<<0, 0, 1>>, <<0, 1, 1>>} /\\ s[1] = 0 /\\ s[200] = 1\n===="
+    let r = check(spec, "INIT Init NEXT Next INVARIANT Inv", true)?
+    assert r.status == "ok"
+    assert r.generated == 3 && r.distinct == 2
+}
+
+test "EXCEPT indexes a tuple key once and keeps the other cells" {
+    let source = "---- MODULE Cells ----\nEXTENDS Naturals\nVARIABLE f\nI == f = [i, j \\in 1..2 |-> i + j]\nN == f[1, 2] = 3 /\\ f' = [f EXCEPT ![1, 2] = @ + 1]\nP == f[<<1, 2>>] = 3 \\/ f[2, 1] # 3\n===="
+    let r = check(source, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant"
+    assert r.generated == 2
+    assert r.trace.len() == 2
+}
+
+test "forwarded parameters retain the caller's value or expression under prime" {
+    let source = "---- MODULE Params ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nTest(a, b) == b' = a /\\ b = 0\nVia(i, v) == Test(i, v)\nN == \\E k \\in 1..3 : x' = 2 /\\ Via(k, x)\n===="
+    let r = check(source, "INIT I NEXT N CHECK_DEADLOCK FALSE", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+    assert r.distinct == 2
+}
+
+test "a refinement with the same abstract variables still reads its concrete guard" {
+    let source = "---- MODULE Concrete ----\nEXTENDS Naturals\n---- MODULE Abstract ----\nVARIABLE bit\nChange == bit' # bit\n====\nVARIABLES x, y\nI == x = 0 /\\ y = FALSE\nN == x < 4 /\\ x' = x + 1 /\\ y' = ~y\nA == INSTANCE Abstract WITH bit <- x % 2\nP == [][A!Change /\\ x < 2]_y\n===="
+    let r = check(source, "INIT I NEXT N PROPERTY P", false)?
+    assert r.status == "action-property"
+    assert r.generated == 4
+    assert r.trace.len() == 4
+    assert r.trace[3].state[0] == "3"
+}
+
+test "a projection cannot force an undefined mapping behind a false guard" {
+    let source = "---- MODULE Concrete ----\nEXTENDS Naturals\n---- MODULE Abstract ----\nVARIABLE v\nP == [][FALSE => v' = v]_v\n====\nVARIABLE x\nI == x = 0\nN == x < 2 /\\ x' = x + 1\nA == INSTANCE Abstract WITH v <- 1 \\div x\nP == A!P\n===="
+    let r = check(source, "INIT I NEXT N PROPERTY P", false)?
+    assert r.status == "ok"
+    assert r.generated == 3
+    assert r.distinct == 3
+}
+
+test "cached cell writes preserve the other cells and absolute resets" {
+    verify.property(seed: 1949, trials: 20) { mut t =>
+        let n = 2 + t.pick(4)
+        let spec = "---- MODULE Bits ----\nEXTENDS Naturals\nVARIABLES f, z\nD == 1..$n\nInit == f = [i \\in D |-> FALSE] /\\ z = 0\nPut(i) == f' = [f EXCEPT ![i] = TRUE] /\\ z' = 0\nFlip(i) == f[i] /\\ f' = [f EXCEPT ![i] = ~@] /\\ z' = 1\nNext == \\E j \\in D : Put(j) \\/ Flip(j)\nBad == ~(z = 1 /\\ f[1] /\\ f[$n])\n===="
+        let config = "INIT Init NEXT Next INVARIANT Bad"
+        let compiled = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            try check_with_graph(spec, config, true, .None, CheckOptions { force_cache: true, audit: true })
+        }
+        let tree = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            try check_with_graph(spec, config, true, .None, CheckOptions { compiled: false })
+        }
+        compiled is .Ok(a) && tree is .Ok(b) && json(a, false) == json(b, false)
+    }
+}
+
+test "reading the domain after one application keeps the unused cell lazy" {
+    let source = "---- MODULE Demand ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 1\nN == x' = 2\nP == LET f == [k \\in 1..2 |-> <<7>>[k]] IN f[1] = 7 /\\ DOMAIN f = 1..2\n===="
+    let r = check(source, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "ok"
+    assert r.distinct == 2
+}
+
+test "a recursive fold visits only its chosen keys and stays right associative" {
+    let source = "---- MODULE Fold ----\nEXTENDS Integers\nVARIABLE x\nRECURSIVE Sub(_, _)\nSub(f, S) == IF S = {} THEN 0 ELSE LET k == CHOOSE k \\in S : TRUE IN f[k] - Sub(f, S \\ {k})\nF[i \\in 1..4] == <<5, 3, 2>>[i]\nI == x = Sub(F, 1..3)\nN == UNCHANGED x\nP == x # 4\n===="
+    let r = check(source, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant-init"
+    assert r.trace[0].state[0] == "4"
+}
+
+test "a universal guard can yield several paths to the same row before assignment" {
+    let spec = "---- MODULE Paths ----\nVARIABLE s\nI == s = {1, 2}\nN == /\\ \\A i \\in s : (i = 1 \\/ i = 2 \\/ TRUE)\n     /\\ s' = {}\n===="
+    let r = check(spec, "INIT I NEXT N", true)?
+    assert r.status == "ok"
+    assert r.generated == 6
+    assert r.distinct == 2
+    assert r.depth == 2
+}
+
+test "a dynamic choice carries earlier assignments across nested alternatives in order" {
+    let spec = "---- MODULE Nested ----\nEXTENDS Naturals\nVARIABLES x, y, s\nI == x = 0 /\\ y = 0 /\\ s = {1, 2}\nN == /\\ x' = 1\n     /\\ \\E i \\in s: \\E j \\in 1..i : y' = 10 * i + j\n     /\\ s' = {}\nP == y # 21\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant"
+    assert r.generated == 3
+    assert r.distinct == 3
+    let output = json(r, false)
+    assert output.contains("\"x\":\"1\"")
+    assert output.contains("\"y\":\"21\"")
+    assert output.contains("\"s\":\"{}\"")
+}
+
+test "nested disjoint EXCEPT updates keep untouched cells and read the right old values" {
+    let spec = "---- MODULE Patches ----\nEXTENDS Naturals\nVARIABLE q\nI == q = << <<1,2>>, <<3,4>> >>\nN == q' = [q EXCEPT ![1][2] = @ + 1, ![2][1] = @ + 2]\nP == q[1][2] = 2\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant"
+    assert r.trace[1].state[0] == "<<<<1, 3>>, <<5, 4>>>>"
+}
+
+test "two writes to the same cell use the result of the earlier write" {
+    let spec = "---- MODULE Overlap ----\nEXTENDS Naturals\nVARIABLE q\nI == q = <<2>>\nN == q' = [q EXCEPT ![1] = @ + 1, ![1] = @ * 3]\nP == q[1] = 2\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT P", true)?
+    assert r.status == "invariant"
+    assert r.trace[1].state[0] == "<<9>>"
+}
+
+test "an invalid EXCEPT path before a false conjunct still raises the source error" {
+    let spec = "---- MODULE Missing ----\nVARIABLES q, ok\nI == q = <<1>> /\\ ok = TRUE\nN == q' = [q EXCEPT ![1][1] = 1] /\\ FALSE /\\ ok' = ok\n===="
+    let r = check(spec, "INIT I NEXT N", false)?
+    assert r.status == "error"
+    assert r.generated == 1
+    assert r.message.starts_with("Attempted to apply EXCEPT to the non-function value\n1\n")
+}
+
+test "a recursive guard counts each satisfying path before a deterministic assignment" {
+    let spec = "---- MODULE Count ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nPaths == LET Twice(z) == z \\/ z\n             F[i \\in 0..2] == IF i = 0 THEN TRUE ELSE Twice(F[i-1])\n         IN F[2]\nN == x = 0 /\\ Paths /\\ x' = 1\n===="
+    for opts in [CheckOptions {}, CheckOptions { compiled: false, cache: false }, CheckOptions { audit: true }] {
+        let r = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            check_with_graph(spec, "INIT I NEXT N", false, .None, opts)?
+        }
+        assert r.status == "ok"
+        assert r.distinct == 2
+        assert r.generated == 5
+    }
+}
+
+test "EXCEPT leaves an absent key alone without evaluating its replacement" {
+    let spec = "---- MODULE Outside ----\nEXTENDS Naturals\nVARIABLE q\nI == q = <<1>>\nN == q' = [q EXCEPT ![2] = 1 \\div 0]\n===="
+    let r = check(spec, "INIT I NEXT N", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+    assert r.distinct == 1
+}
+
+test "correlated columns keep duplicate transitions when the state space becomes sparse" {
+    let spec = "---- MODULE Correlated ----\nEXTENDS Naturals\nVARIABLES x,y,z\nI == x=0 /\\ y=0 /\\ z=0\nStep == x'=x+1 /\\ y'=x+1 /\\ z'=x+1\nN == IF x < 160 THEN Step \\/ Step ELSE UNCHANGED <<x,y,z>>\n===="
+    let r = check(spec, "INIT I NEXT N", true)?
+    assert r.status == "ok"
+    assert r.generated == 322
+    assert r.distinct == 161
+    assert r.depth == 161
+}
+
+test "the last initial choice resumes after rejected rows and stops at the first violation" {
+    let spec = "---- MODULE Product ----\nEXTENDS Naturals\nVARIABLES x,y\nPairs == x \\in {0,1,2} /\\ y \\in {1,2,3}\nSum == x+y=3\nI == Pairs /\\ Sum\nN == UNCHANGED <<x,y>>\nSafe == x=0\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANTS Pairs I Safe", true)?
+    assert r.status == "invariant-init"
+    assert r.generated == 2
+    assert r.trace[0].state == ["1", "2"]
+}
+
+test "suspended expressions distinguish the caller and each partially assigned successor" {
+    let spec = "---- MODULE Captured ----\nEXTENDS Naturals\nVARIABLES x,y\nGet(v,unused) == LET plus == IF TRUE THEN v+1 ELSE unused IN plus\nVia(t) == Get(t,1 \\div 0)\nI == x=0 /\\ y=0\nN == \\E i \\in 1..2 : x' = i /\\ y' = 10 * Via(x') + Via(2-x')\nSafe == x # 2\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.status == "invariant"
+    assert r.generated == 3
+    assert r.trace[1].state == ["2", "31"]
+}
+
+test "swapping symmetric keys can require comparing different kinds of values" {
+    let spec = "---- MODULE Mixed ----\nEXTENDS TLC\nCONSTANTS a,b\nVARIABLE x\nP == {a,b}\nSym == Permutations(P)\nI == x = [k \\in P |-> 0]\nN == x' = [x EXCEPT ![a] = \"s\"]\n===="
+    let r = check(spec, "INIT I NEXT N SYMMETRY Sym CONSTANTS a = a b = b", true)?
+    assert r.exit == 75
+    assert r.generated == 2
+    assert r.distinct == 1
+    assert r.message == "Attempted to compare integer 0 with non-integer:\n\"s\""
+}
+
+test "a recursive argument in a module can have the same name as a state variable" {
+    let spec = "---- MODULE Main ----\nEXTENDS Naturals\n---- MODULE Stepper ----\nEXTENDS Naturals\nUp(x) == LET RECURSIVE Advance(_)\n             Advance(i) == CASE i = 3 -> i [] OTHER -> Advance(i+1)\n         IN Advance(x)\n====\nVARIABLE i\nA == INSTANCE Stepper\nI == i = 0\nN == i' = 1 - i\nSafe == A!Up(i) = 3\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.status == "ok"
+    assert r.generated == 3
+    assert r.distinct == 2
+}
+
+test "membership of one partition does not test unrelated subsets" {
+    let spec = "---- MODULE Partitions ----\nEXTENDS Naturals\nVARIABLE s\nI == s = {{1},{2}}\nN == UNCHANGED s\nPartitions == {d \\in SUBSET SUBSET (1..2) : IF d = {} THEN 1 \\div 0 = 0 ELSE UNION d = 1..2}\nSafe == s \\in Partitions\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.status == "ok"
+    assert r.generated == 2
+    assert r.distinct == 1
+}
+
+test "intermediate states count before the first violation and cannot prevent a deadlock" {
+    let spec = "---- MODULE Chain ----\nEXTENDS Naturals\nVARIABLE x\nI == x = 0\nRaise(n) == x' = x+n\nFinish == x = 1 /\\ x' = 2\nAfter(n) == Raise(n) \\cdot Finish\nN == \\E n \\in 1..2 : After(n)\nOK == x < 2\n===="
+    for opts in [CheckOptions { cdot: true }, CheckOptions { cdot: true, compiled: false }, CheckOptions { cdot: true, audit: true }] {
+        let early = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            check_with_graph(spec, "INIT I NEXT N INVARIANT OK", true, .None, opts)?
+        }
+        assert early.status == "invariant"
+        assert early.generated == 4
+        assert early.distinct == 2
+        assert early.trace[1].state == ["2"]
+        assert early.trace[1].action == "After"
+        let stuck = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            check_with_graph(spec, "INIT I NEXT N", true, .None, opts)?
+        }
+        assert stuck.status == "deadlock"
+        assert stuck.generated == 6
+        assert stuck.distinct == 2
+        assert stuck.trace[1].state == ["2"]
+    }
+}
+
+test "a rule that holds eventually still permits an arbitrary prefix and a fair stutter" {
+    let spec = "---- MODULE Tails ----\nVARIABLE x\nI == x = 0\nRise == x = 0 /\\ x' = 1\nFall == x = 1 /\\ x' = 0\nN == Rise \\/ Fall\nS == I /\\ [][N]_x /\\ WF_x(Rise) /\\ <>[][Rise]_x\nGood == []<>(x=1)\nBad == []<>(x=0)\n===="
+    let good = check(spec, "SPECIFICATION S PROPERTY Good", true)?
+    assert good.status == "ok"
+    assert good.generated == 3
+    let bad = check(spec, "SPECIFICATION S PROPERTY Bad", true)?
+    assert bad.status == "liveness"
+    assert bad.name == "Bad"
+    assert bad.loop_to == -1
+    assert bad.trace.len() == 2
+    assert bad.trace[0].state == ["0"]
+    assert bad.trace[1].action == "Rise"
+    assert bad.trace[1].state == ["1"]
+}
+
+test "a fair loop can enable an action on alternate states" {
+    let spec = "---- MODULE FairLoop ----\nVARIABLE x\nI == x = 0\nTick == x = 0 /\\ x' = 1\nReset == x = 1 /\\ x' = 0\nServe == x = 1 /\\ x' = 2\nN == Tick \\/ Reset \\/ Serve \\/ (x = 2 /\\ x' = 2)\nBase == I /\\ [][N]_x /\\ WF_x(Tick) /\\ WF_x(Reset)\nStrong == Base /\\ SF_x(Serve)\nWeakClaim == WF_x(Serve)\nStrongClaim == SF_x(Serve)\nDone == []<>(x = 2) \\/ []<><<Serve>>_x\n===="
+    for opts in [CheckOptions {}, CheckOptions { compiled: false }, CheckOptions { audit: true }] {
+        provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            let weak = check_with_graph(spec, "SPECIFICATION Base PROPERTY WeakClaim StrongClaim", true, .None, opts)?
+            assert weak.status == "liveness"
+            assert weak.name == "StrongClaim"
+            assert weak.trace[0].state == ["0"]
+            assert weak.trace[1].state == ["1"]
+            assert weak.loop_to == 0
+            let good = check_with_graph(spec, "SPECIFICATION Strong PROPERTY Done StrongClaim", true, .None, opts)?
+            assert good.status == "ok"
+            assert good.distinct == 3
+        }
+    }
+}
+
+test "a fair subcycle can avoid every state enabling a strong obligation" {
+    let spec = "---- MODULE FairSubcycle ----\nVARIABLE x\nI == x = 0\nTick == x = 0 /\\ x' = 1\nReset == x = 1 /\\ x' = 0\nServe == x = 1 /\\ x' = 2\nN == Tick \\/ Reset \\/ Serve \\/ (x = 2 /\\ x' = 2)\nS == I /\\ [][N]_x /\\ SF_x(Serve)\nDone == []<>(x = 2) \\/ []<><<Serve>>_x\n===="
+    let result = check(spec, "SPECIFICATION S PROPERTY Done", true)?
+    assert result.status == "liveness"
+    assert result.name == "Done"
+    assert result.trace.len() == 1
+    assert result.trace[0].state == ["0"]
+    assert result.loop_to == -1
+}
+
+test "sorted words keep repeated letters only with a non-strict ordering" {
+    let spec = "---- MODULE Ordered ----\nEXTENDS Naturals, Sequences\nVARIABLE s\nWords == UNION {[1..k -> {0,1,2}] : k \\in 0..3}\nSorted == s \\in {x \\in Words : \\A i,j \\in 1..Len(x) : i < j => x[i] <= x[j]}\nStrict == s \\in {x \\in Words : \\A i,j \\in 1..Len(x) : i < j => x[i] < x[j]}\nBackwards == s \\in {x \\in Words : \\A i,j \\in 1..Len(x) : i < j => x[j] < x[i]}\nN == UNCHANGED s\nNever == s # <<2,1,0>>\n===="
+    for opts in [CheckOptions {}, CheckOptions { compiled: false }] {
+        provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            let sorted = check_with_graph(spec, "INIT Sorted NEXT N", true, .None, opts)?
+            assert sorted.status == "ok"
+            assert sorted.initial == 20
+            assert sorted.generated == 40
+            let strict = check_with_graph(spec, "INIT Strict NEXT N", true, .None, opts)?
+            assert strict.status == "ok"
+            assert strict.initial == 8
+            let backwards = check_with_graph(spec, "INIT Backwards NEXT N INVARIANT Never", true, .None, opts)?
+            assert backwards.status == "invariant-init"
+            assert backwards.trace[0].state == ["<<2, 1, 0>>"]
+        }
+    }
+}
+
+test "a filtered action domain keeps parameter bindings and duplicate witnesses" {
+    let spec = "---- MODULE Edges ----\nEXTENDS Naturals\nVARIABLE x\nLinks == {<<0,1>>,<<0,2>>,<<1,0>>,<<1,2>>}\nDest(i) == {j \\in 0..2 : <<i,j>> \\in Links}\nI == x = 0\nN == \\E i \\in 0..1 : \\E j \\in Dest(i) : x' = j\nS == I /\\ [][N]_x /\\ WF_x(N)\nEdgesOK == \\A e \\in Links : e[1] # e[2]\nP == []<>(x # 0)\n===="
+    for opts in [CheckOptions {}, CheckOptions { compiled: false }, CheckOptions { audit: true }] {
+        let result = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            check_with_graph(spec, "SPECIFICATION S INVARIANT EdgesOK PROPERTY P", true, .None, opts)?
+        }
+        assert result.status == "ok"
+        assert result.generated == 13
+        assert result.distinct == 3
+        assert result.depth == 2
+    }
+}
+
+test "a short counterexample can pass through a parent beyond state 65535" {
+    let spec = "---- MODULE LateParent ----\nEXTENDS Naturals, FiniteSets\nVARIABLES x, y\nI == x \\in 0..255 /\\ y \\in 0..255\nA == x = 255 /\\ y = 255 /\\ x' = 256 /\\ UNCHANGED y\nB == x = 256 /\\ x' = Cardinality(1..70000) + 123 /\\ UNCHANGED y\nC == x > 1000 /\\ x' = 80001 /\\ UNCHANGED y\nN == A \\/ B \\/ C\nP == x < 80000\n===="
+    let result = check(spec, "INIT I NEXT N INVARIANT P", false)?
+    assert result.status == "invariant"
+    assert result.initial == 65536
+    assert result.generated == 65539
+    assert result.distinct == 65539
+    assert result.trace.len() == 4
+    assert result.trace[0].state == ["255", "255"]
+    assert result.trace[1].action == "A"
+    assert result.trace[1].state == ["256", "255"]
+    assert result.trace[2].action == "B"
+    assert result.trace[2].state == ["70123", "255"]
+    assert result.trace[3].action == "C"
+    assert result.trace[3].state == ["80001", "255"]
+}
+
+test "EXTENDS and INSTANCE resolve later modules in the same file" {
+    let spec = "---- MODULE Parent ----\nEXTENDS Bounds\nVARIABLE n\nStep == INSTANCE Child\nI == n = First\nN == n' = Step!Flip(n)\nOK == n = First \\/ n = Last\n====\n---- MODULE Child ----\nEXTENDS Bounds\nFlip(x) == IF x = First THEN Last ELSE First\n====\n---- MODULE Bounds ----\nFirst == 3\nLast == 9\n===="
+    let result = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert result.status == "ok"
+    assert result.distinct == 2
+    assert result.generated == 3
+}
+
+test "instance parameters supply constants implicitly unless WITH overrides them" {
+    let spec = "---- MODULE Parent ----\nVARIABLE x\nP(k) == INSTANCE Value\nQ(k) == INSTANCE Value WITH k <- 7\nI == x = <<P(4)!Read, Q(4)!Read>>\nBad == x = <<4, 4>>\nN == UNCHANGED x\n====\n---- MODULE Value ----\nCONSTANT k\nRead == k\n===="
+    let result = check(spec, "INIT I NEXT N INVARIANT Bad", true)?
+    assert result.status == "invariant-init"
+    assert result.trace[0].state == ["<<4, 7>>"]
+}
+
+test "backtracking to a fair cycle cannot take an excluded transition" {
+    let spec = "---- MODULE Detour ----\nVARIABLE x\nA == (x = 0 /\\ x' = 1) \\/ (x = 2 /\\ x' = 3) \\/ (x = 4 /\\ x' = 0)\nB == (x = 1 /\\ x' = 4) \\/ (x = 3 /\\ x' = 1) \\/ (x = 4 /\\ x' = 2) \\/ (x = 4 /\\ x' = 3)\nC == (x = 0 /\\ x' = 1) \\/ (x = 3 /\\ x' = 2)\nN == A \\/ B \\/ C\nS == x = 0 /\\ [][N]_x /\\ SF_x(A) /\\ SF_x(B)\nP == []<><<C>>_x\n===="
+    for opts in [CheckOptions {}, CheckOptions { compiled: false }, CheckOptions { audit: true }] {
+        let result = provide { Sources.Empty, Host.Silent, Workers.Serial } {
+            check_with_graph(spec, "SPECIFICATION S PROPERTY P", false, .None, opts)?
+        }
+        assert result.status == "liveness"
+        assert result.name == "P"
+        assert result.loop_to == 1
+        assert result.trace.len() == 5
+        assert result.trace[0].state == ["0"]
+        assert result.trace[1].state == ["1"]
+        assert result.trace[2].state == ["4"]
+        assert result.trace[3].state == ["2"]
+        assert result.trace[4].state == ["3"]
+    }
+}
+
+test "bag operations count every key in long runs and drop exhausted keys" {
+    let spec = "---- MODULE Multiplicities ----\nEXTENDS Naturals, Bags, TLC\nVARIABLE x\nAll == [i \\in 1..160 |-> 2]\nTake == 1 :> 3 @@ 80 :> 1 @@ 161 :> 2\nI == x = All\nN == x' = IF BagIn(1, x) THEN x (-) Take ELSE x\nOK == /\\ x \\sqsubseteq All\n      /\\ CopiesIn(161, x) = 0\n      /\\ BagCardinality(x) = IF BagIn(1, x) THEN 320 ELSE 317\n      /\\ (x (+) Take)[80] = IF BagIn(1, x) THEN 3 ELSE 2\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "ok"
+    assert r.distinct == 2
+    assert r.generated == 3
+}
+
+test "bag lookups distinguish missing keys, incompatible keys and overflow" {
+    let spec = "---- MODULE BagErrors ----\nEXTENDS Naturals, Bags, TLC\nVARIABLE x\nAbsent == x = CopiesIn(3, (1 :> 2))\nWrong == x = (1 :> 2) (-) (\"a\" :> 1)\nOverflow == x = (1 :> 2147483647) (+) (1 :> 1)\nN == x' = x\nPresent == x # 0\n===="
+    let absent = check(spec, "INIT Absent NEXT N INVARIANT Present", true)?
+    assert absent.status == "invariant-init"
+    assert absent.trace[0].state == ["0"]
+    let wrong = check(spec, "INIT Wrong NEXT N", true)?
+    assert wrong.status == "error"
+    assert wrong.message == "Attempted to compare integer 1 with non-integer:\n\"a\""
+    let overflow = check(spec, "INIT Overflow NEXT N", true)?
+    assert overflow.status == "error"
+    assert overflow.message == "Overflow when computing 2147483647+1"
+}
+
+test "a local operator enumerates alternatives until the last variable is assigned" {
+    let spec = "---- MODULE Bindings ----\nVARIABLES x, y\nI == x = 0 /\\ y = 0\nGuard == LET Both(z) == z \\/ z IN Both(x = 0)\nOpen == x = 0 /\\ x' = 1 /\\ Guard /\\ y' = 0\nClosed == x = 0 /\\ x' = 1 /\\ y' = 0 /\\ Guard\n===="
+    let open = check(spec, "INIT I NEXT Open", false)?
+    assert open.status == "ok"
+    assert open.generated == 3
+    assert open.distinct == 2
+    let closed = check(spec, "INIT I NEXT Closed", false)?
+    assert closed.status == "ok"
+    assert closed.generated == 2
+    assert closed.distinct == 2
+}
+
+test "symmetry distinguishes a singleton set from a one-element tuple" {
+    let spec = "---- MODULE Shapes ----\nEXTENDS TLC\nCONSTANTS a, b\nVARIABLE x\nSym == Permutations({a,b})\nI == x \\in {{a}, {b}} \\/ x \\in {<<a>>, <<b>>}\nN == UNCHANGED x\n===="
+    let result = check(spec, "INIT I NEXT N SYMMETRY Sym CONSTANTS a = a b = b", true)?
+    assert result.status == "ok"
+    assert result.generated == 6
+    assert result.distinct == 2
+}
+
+test "a register keeps a rejected function while the cursor advances" {
+    let spec = "---- MODULE Kept ----\nEXTENDS TLC, Naturals\nVARIABLE f\nI == f \\in [{2,4} -> {0,1}] /\\ IF f[2] = 0 /\\ f[4] = 0 THEN TLCSet(1, f) /\\ FALSE ELSE TRUE\nN == UNCHANGED f\nOK == TLCGet(1)[2] = 0 /\\ TLCGet(1)[4] = 0\n===="
+    let result = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert result.status == "ok"
+    assert result.distinct == 3
+    assert result.generated == 6
+}
+
+test "a union orders products by arity and removes duplicate tuples" {
+    let spec = "---- MODULE Products ----\nEXTENDS Naturals, FiniteSets, Sequences\nVARIABLE x\nSmall == UNION {[1..n -> 0..1] : n \\in 0..3}\nOverlap == UNION {[1..2 -> 0..1], [1..2 -> 1..2]}\nI == x = <<CHOOSE v \\in Small : Len(v) > 1 /\\ v[1] = 1, Cardinality({v \\in Overlap : v[2] = 1})>>\nN == UNCHANGED x\nOK == x # x\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "invariant-init"
+    assert r.trace[0].state[0] == "<<<<1, 0>>, 3>>"
+}
+
+test "comparison skips equal runs and stops at the first differing field" {
+    let spec = "---- MODULE Runs ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nA == [i \\in 1..260 |-> IF i <= 130 THEN 0 ELSE 1]\nB == [i \\in 1..260 |-> IF i <= 129 THEN 0 ELSE 1]\nC == [i \\in 1..260 |-> IF i <= 125 THEN 0 ELSE i % 2]\nI == x = <<Cardinality({A, B, C}), A \\in {B, C}, B \\in {A, B, C}, <<A, 0>> \\in {<<B, \"s\">>}>>\nN == UNCHANGED x\nOK == x # x\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert r.status == "invariant-init"
+    assert r.trace[0].state[0] == "<<3, FALSE, TRUE, FALSE>>"
+}
+
+test "checking a function domain distinguishes unequal sizes from incomparable keys" {
+    let spec = "---- MODULE D ----\nEXTENDS Naturals\nVARIABLE f\nI == f = [a |-> 2]\nN == UNCHANGED f\nWrongSize == f \\notin [1..2 -> BOOLEAN]\nWrongKey == f \\notin [1..1 -> BOOLEAN]\n===="
+    let ok = check(spec, "INIT I NEXT N INVARIANT WrongSize", true)?
+    assert ok.status == "ok"
+    let bad = check(spec, "INIT I NEXT N INVARIANT WrongKey", true)?
+    assert bad.status == "error"
+    assert bad.message == "Attempted to check equality of string \"a\" with non-string:\n1"
+}
+
+test "a non-set cannot belong to a powerset even when the base is small" {
+    let spec = "---- MODULE S ----\nVARIABLE x\nI == x = 1\nN == UNCHANGED x\nP == SUBSET {1, 2}\nOK == x \\notin P\n===="
+    let result = check(spec, "INIT I NEXT N INVARIANT OK", true)?
+    assert result.status == "error"
+    assert result.message == "Attempted to check if the non-set value:\n1\nis in {{}, {1}, {2}, {1, 2}}"
+}
+
+test "a comparison cannot consume a non-Boolean last operand of a conjunction" {
+    let spec = "---- MODULE End ----\nVARIABLE x\nI == x = 0\nN == UNCHANGED x\nSkip == (FALSE /\\ x) = FALSE\nCheck == (TRUE /\\ x) = 0\n===="
+    let skipped = check(spec, "INIT I NEXT N INVARIANT Skip", true)?
+    assert skipped.status == "ok"
+    let bad = check(spec, "INIT I NEXT N INVARIANT Check", true)?
+    assert bad.status == "error"
+    assert bad.message.starts_with("Attempted to evaluate an expression as a boolean, but it was the non-boolean value:\n0")
+    assert bad.trace[0].state[0] == "0"
+}
+
+test "an exhausted initial choice resumes the enclosing witness and the next disjunct in order" {
+    let spec = "---- MODULE Starts ----\nEXTENDS Naturals\nVARIABLES x, y\nA == \\E k \\in {0, 1} : x = k /\\ y \\in 1..20 /\\ y = 10*x+1\nB == x = 2 /\\ y \\in {1,2}\nI == A \\/ B\nN == UNCHANGED <<x,y>>\nSafe == x # 2 \\/ y # 2\n===="
+    let r = check(spec, "INIT I NEXT N INVARIANT Safe", true)?
+    assert r.status == "invariant-init"
+    assert r.generated == 4
+    assert r.distinct == 4
+    assert r.trace[0].state == ["2", "2"]
 }

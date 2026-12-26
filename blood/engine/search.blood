@@ -1,13 +1,79 @@
 namespace engine
 
 pub struct Step {
+    parent: u64 = 0
+    group: u64 = 0
+    parameters: Vec<u64> = []
+    alias_error: str = ""
+    alias: u64 = 0
+    shown: str = ""
+    row: Vec<u64> = []
     pub action: str
     pub location: str
     pub state: Vec<str>
 }
 
+@derive(Copy)
+pub struct CheckOptions {
+    pub debug_plan: bool = false
+    pub audit: bool = false
+    pub statistics: bool = false
+    pub cdot: bool = false
+    pub legacy_names: bool = false
+    pub store_bytes: u64 = 0
+    pub compiled: bool = true
+    pub cache: bool = true
+    pub force_cache: bool = false
+    pub coverage: bool = false
+    pub capture: bool = false
+    pub continuing: bool = false
+    pub tool: bool = false
+    pub fp: u64 = 0
+    pub workers: u64 = 1
+    pub threshold: u64 = 512
+    pub chunk: u64 = 256
+    pub first_check: u64 = 65536
+    pub final_only: bool = false
+    pub skip_liveness: bool = false
+}
+
 pub struct ResultData {
+    pub recursion_limit: bool = false
+    pub branches: u64 = 0
+    pub stats: str = ""
+    error_code: u64 = 0
+    invariant_error: bool = false
+    positions: Vec<str> = []
+    pub dump: Option<GraphData> = .None
+    pub plan_runs: u64 = 0
+    pub plan_hits: u64 = 0
+    pub exhausted: bool = false
+    coverage: Vec<Cover> = []
+    pub parallel_levels: u64 = 0
+    pub parallel_states: u64 = 0
+    pub expanded: u64 = 0
+    pub streaming: bool = false
+    pub lost: bool = false
+    pub init_workers: str = ""
+    pub handed_back: u64 = 0
+    violation: str = ""
+    pub fingerprint_failure: bool = false
+    pub assumption_output: str = ""
+    pub initial_output: str = ""
+    pub initialized: bool = false
+    pub initial_generated: u64 = 0
+    degrees: Vec<u64> = []
+    pub secondary_post: str = ""
+    pub secondary: str = ""
+    pub counterexample: Vec<Step> = []
+    pub periodic: Vec<u64> = []
+    pub final_states: u64 = 0
     pub sim: Option<Simulation> = .None
+    pub mean: i64 = 0
+    pub m2: i64 = 0
+    pub omit_stats: bool = false
+    pub printed: str = ""
+    pub post_output: str = ""
     pub traces: u64 = 0
     pub status: str = "ok"
     pub message: str = ""
@@ -19,152 +85,383 @@ pub struct ResultData {
     pub distinct: u64 = 0
     pub depth: u64 = 0
     pub queue: u64 = 0
+    loop_parent: u64 = 0
+    loop_group: u64 = 0
     pub loop_to: i64 = -1
     pub loop_action: str = ""
+    pub loop_location: str = ""
     pub initial: u64 = 0
     pub module_name: str = ""
+    pub imports: Vec<str> = []
+    pub processing: Vec<str> = []
     pub graph: str = ""
 }
 
-priv struct State {
-    candidate: Candidate
-    parent: u64
-    depth: u64
-}
-
 priv struct Search {
+    lost_at: u64 = 0
+    labeling: u64 = 0
+    transitions: Transitions = Transitions {}
+    projected: bool = false
+    chunks: Chunks = Chunks {}
+    projections: Vec<StepProjection> = []
+    choices: Vec<Branch> = []
+    programs: Vec<Program> = []
+    tails: Vec<Continuation> = []
+    composed: bool = false
+    entries: u64 = 0
+    changes: Transformations = Transformations {}
+    direct: DirectSearch = DirectSearch {}
+    encoding: Encoding = Encoding {}
+    init_group: u64 = 0
+    step_error: bool = false
+    stuck_error: bool = false
+    repeated_init: u64 = 0
     pool: Pool = Pool {}
     sym: Group = Group {}
-    states: Vec<State> = []
-    seen: Map<Vec<u8>, u64> = Map.new()
+    states: StateTable = StateTable {}
+    progress: Vec<SearchProgress> = []
+    index: Vec<u64> = []
+    seen: Identities = Identities {}
     graph: Vec<Vec<Edge>> = []
+    compact: bool = false
+    edges: PackedEdges = PackedEdges {}
+    counts: Vec<Vec<Tally>> = []
+    disabled: Vec<u64> = []
+    labels: Vec<Labels> = []
+    options: CheckOptions = CheckOptions {}
+    first: Option<Violation> = .None
+    worker_depth: u64 = 0
+    serial: bool = true
+    returned: Vec<bool> = []
+    prepared: Vec<Vec<Candidate>> = []
     record: bool = false
     result: ResultData = ResultData {}
 }
 
-priv fn step(m: Model, mut pool: Pool, c: Candidate, parent: u64, states: Vec<State>) -> Step {
+priv fn step(m: Model, mut pool: Pool, c: Candidate, parent: u64, states: StateTable) -> Step needs { Host } {
     let values: Vec<str> = []
-    for id in c.row { values.push(render(pool, id)) }
-    if parent == 0 { return Step { action: "", location: "Initial predicate", state: values } }
-    let location = c.action.clone()
+    for i in 0..c.row.len() {
+        let text = render_state(mut pool, c.row[i])
+        values.push(move text)
+    }
+    if parent == 0 { return Step { row: c.row.clone(), action: "", location: "Initial predicate", state: values } }
+    let parameters: Vec<u64> = []
+    let inherited = c.callsite == 0 && (if m.defs.get_view(c.action) is .Some(d) { d.instance } else { false })
+    let action = if inherited || c.action == "#next" { "Action" } else { c.action.clone() }
+    let location = action.clone()
     if !c.args.is_empty() {
         let args: Vec<str> = []
         for id in c.args {
-            let value = eval(m, mut pool, id, states[parent - 1].candidate.row, c.row, c.scope) ?? 0
+            let value = eval(m, mut pool, id, state_row(states, parent - 1), c.row, c.scope) ?? 0
             args.push(render(pool, value))
+            parameters.push(value)
         }
-        location.push("(")
-        location.push(std.text.join(args, ", "))
-        location.push(")")
+        if !pool.runtime.legacy_names { location.push("(${std.text.join(args, ",")})") }
     }
     if c.part is .Some(id) { location.push(" ${m.nodes[id].location}") }
     else if m.defs.get_view(c.action) is .Some(d) {
         location.push(" ")
         location.push(d.location)
     }
-    Step { action: c.action.clone(), location, state: values }
+    Step { parameters, parent, group: c.group, row: c.row.clone(), action, location, state: values }
 }
 
-priv fn witness(m: Model, mut s: Search, parent: u64, last: Candidate) {
+priv fn witness(m: Model, mut s: Search, parent: u64, last: Candidate) needs { Host } {
+    if s.chunks.discard {
+        let k = parent
+        while k > 0 {
+            if s.states.records[k - 1].row.is_empty() {
+                restore(mut s, k - 1) catch { e => { s.chunks.fault = .Some(e); return } }
+            }
+            k = s.states.records[k - 1].parent
+        }
+    }
     let i = parent
-    s.result.trace.push(step(m, mut s.pool, last, parent, s.states))
+    if last.known == 0 { s.result.trace.push(step(m, mut s.pool, last, parent, s.states)) }
+    else {
+        let event = s.transitions.actions[last.known - 1].clone()
+        event.row = last.row.clone()
+        s.result.trace.push(step(m, mut s.pool, event, parent, s.states))
+    }
     while i > 0 {
-        let state = s.states[i - 1]
-        s.result.trace.push(step(m, mut s.pool, state.candidate, state.parent, s.states))
+        let state = state_at(s.states, i - 1)
+        s.result.trace.push(step(m, mut s.pool, saved_candidate(s.transitions, state), state.parent, s.states))
         i = state.parent
     }
     s.result.trace.reverse()
 }
 
-priv fn violated(m: Model, mut pool: Pool, names_to_check: Vec<str>, row: Vec<u64>, nxt: Vec<u64>) -> str fails { Problem } {
+priv fn violated(m: Model, mut pool: Pool, names_to_check: Vec<str>, row: Vec<u64>, nxt: Vec<u64>) -> str needs { Host } fails { Problem } {
     for name in names_to_check {
         let pred = definition(m, name)?
-        if !truth(eval(m, mut pool, pred, row, nxt, Frame {})?)? { return name.clone() }
+        let value = check_predicate(m, mut pool, pred, row, nxt) catch {
+            e => { e.predicate = name.clone(); fail e }
+        }
+        if value > 2 && m.defs.get_view(name) is .Some(d) && !d.heading.is_empty() && !depends_on_state(m, pred) {
+            let words = d.location.split(" ")
+            if words.len() == 12 {
+                words[3] = "1"
+                words[11] = "?"
+            }
+            let _ = predicate_value(pool, value, std.text.join(words, " "))?
+        }
+        if !predicate_value(pool, value, m.nodes[pred].location)? { return name.clone() }
     }
     ""
 }
 
-priv fn failed_candidate(m: Model, mut s: Search, parent: u64, candidate: Candidate, e: Problem) {
+priv fn failed_candidate(m: Model, mut s: Search, parent: u64, candidate: Candidate, e: Problem) needs { Host } {
     s.result.status = "error"
-    s.result.exit = if parent == 0 && e.exit == 14 { 75 } else { e.exit }
-    s.result.message = e.message.clone()
+    s.result.exit = if parent == 0 { 75 } else { e.exit }
+    s.result.message = describe(e)
     witness(m, mut s, parent, candidate)
 }
 
-priv fn admissible_state(m: Model, cfg: Config, mut pool: Pool, row: Vec<u64>, cur: Vec<u64>, empty: Vec<u64>, initial: bool) -> bool fails { Problem } {
-    violated(m, mut pool, cfg.constraints, row, empty)?.is_empty()
-        && (initial || violated(m, mut pool, cfg.action_constraints, cur, row)?.is_empty())
+priv fn admissible_state(m: Model, cfg: Config, mut pool: Pool, row: Vec<u64>, cur: Vec<u64>, empty: Vec<u64>, initial: bool) -> bool needs { Host } fails { Problem } {
+    if !violated(m, mut pool, cfg.constraints, row, empty)?.is_empty() { return false }
+    if initial || cfg.action_constraints.is_empty() { return true }
+    pool.runtime.acting = true
+    pool.runtime.level -= 1
+    let ok = violated(m, mut pool, cfg.action_constraints, cur, row)?.is_empty()
+    pool.runtime.acting = false
+    pool.runtime.level += 1
+    ok
 }
 
-priv fn property_holds(m: Model, mut pool: Pool, prop: Eventual, cur: Vec<u64>, nxt: Vec<u64>) -> bool fails { Problem } {
-    truth(eval(m, mut pool, prop.pred, cur, nxt, prop.scope)?)?
+priv fn property_holds(m: Model, mut pool: Pool, prop: Eventual, cur: Vec<u64>, nxt: Vec<u64>) -> bool needs { Host } fails { Problem } {
+    let value = if prop.scope.locals.is_empty() && !prop.scope.primed {
+        check_predicate(m, mut pool, prop.pred, cur, nxt)?
+    } else { eval(m, mut pool, prop.pred, cur, nxt, prop.scope)? }
+    predicate_value(pool, value, m.nodes[prop.pred].location)?
 }
 
-priv fn expand(m: Model, cfg: Config, mut s: Search, parent: u64) fails { Problem } {
+priv fn generation_error(m: Model, cfg: Config, mut s: Search, parent: u64, before: u64, move e: Problem) needs { Host } fails { Problem } {
     let initial = parent == 0
-    let cur = if initial { Vec.filled<u64>(m.vars.len(), 0) } else { s.states[parent - 1].candidate.row.clone() }
-    let depth: u64 = if initial { 1 } else { s.states[parent - 1].depth + 1 }
-    let pending = start(m, if initial { cfg.init.clone() } else { cfg.next.clone() })?
+    let covering = !s.result.coverage.is_empty()
+    if initial && s.states.count != 0 && !cfg.temporal.is_empty() {
+        // The error may have interrupted enumeration after a
+        // temporal predicate already failed on an earlier row.
+        s.result.initial = s.states.count
+        check_temporal_step(m, cfg, mut s, 0)
+        if s.result.status == "error" { s.result.exit = 75; return }
+    }
+    s.result.status = "error"
+    s.result.recursion_limit = e.deep
+    s.result.fingerprint_failure = !initial && e.in_function
+    s.result.exit = if initial || e.in_function { 75 } else { e.exit }
+    s.result.message = describe(e)
+    if !initial {
+        if !e.incomplete.is_empty() {
+            s.result.generated += 1
+            s.result.status = "incomplete"
+            let root = definition(m, cfg.next)?
+            let source = if m.nodes[root].op == "\\/" { "action ${e.incomplete} of the next-state relation" } else { "the next-state action" }
+            s.result.message = "Successor state is not completely specified by $source. ${e.message}"
+        }
+        let state = state_at(s.states, parent - 1)
+        witness(m, mut s, state.parent, saved_candidate(s.transitions, state))
+        if covering {
+            s.step_error = true
+            s.stuck_error = cfg.deadlock && before == s.result.generated && e.incomplete.is_empty()
+            // A failed step runs twice. Both attempts stop at the same action.
+            for tally in s.counts[parent - 1] {
+                s.result.coverage[tally.group].generated += tally.generated
+            }
+            if !e.incomplete.is_empty() {
+                for line in mut s.result.coverage {
+                    if line.name == e.incomplete { line.generated += 2; break }
+                }
+            }
+        }
+    }
+}
+
+priv fn expand(m: Model, cfg: Config, mut s: Search, parent: u64) needs { Host } fails { Problem } {
+    history(m, mut s, parent)?
+    let initial = parent == 0
+    let cur = if initial { Vec.filled<u64>(m.vars.len(), 0) } else { state_row(s.states, parent - 1) }
+    let depth: u64 = if initial { 1 } else { state_depth(s.states, parent - 1) + 1 }
+    let covering = !s.result.coverage.is_empty()
+    let origins: Map<Vec<u8>, Candidate> = Map.new()
+    let retry = !initial && (s.returned.pop() ?? false)
+    if retry {
+        let _ = s.prepared.pop() ?? []
+        s.result.handed_back += 1
+        if s.result.handed_back >= 4 && s.result.handed_back * 2 >= s.result.expanded { s.serial = true }
+    }
+    let ready = !retry && !s.prepared.is_empty()
+    if !initial { s.result.expanded += 1 }
+    if ready && !initial {
+        if s.worker_depth != depth {
+            s.worker_depth = depth
+            s.result.parallel_levels += 1
+        }
+        s.result.parallel_states += 1
+    }
+    let steps: Vec<Candidate> = if ready { s.prepared.pop() ?? [] } else { [] }
+    let compiled = !initial && !s.programs.is_empty()
+    let pc = PlanCursor { limit: s.entries }
+    let pending: Vec<Branch> = if ready || compiled { [] } else if !initial && !s.choices.is_empty() {
+        s.result.plan_runs += 1
+        s.choices.clone()
+    } else { start(m, if initial { cfg.init.clone() } else { cfg.next.clone() })? }
     let before = s.result.generated
     let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
-    while true {
-        let next = advance(m, mut s.pool, cur, initial, mut pending, true) catch {
+    if s.pool.runtime.contextual { clear_contexts(mut s.pool.local_values) }
+    let collected = !initial && !ready && s.composed
+    let failure: Option<Problem> = .None
+    if collected {
+        s.pool.runtime.level = depth - 1
+        s.pool.runtime.acting = true
+        counters(mut s.pool.runtime, s.result, false)
+        failure = composed_steps(m, cfg.next, mut s, cur, mut pending, mut pc, mut steps)
+        if s.result.exhausted { return }
+        steps.reverse()
+        s.result.generated += std.mem.replace(mut s.pool.runtime.intermediate, 0)
+        before = s.result.generated
+    }
+    let finished = false
+    if compiled && !ready && !collected && s.direct.enabled && s.states.aliases.is_empty() {
+        s.pool.runtime.level = depth - 1
+        s.pool.runtime.acting = true
+        let plans = std.mem.replace(mut s.pool.predicates, Predicates {})
+        finished = direct_rows(m, mut s, mut plans, cur, parent, depth, mut pc)
+        s.pool.predicates = move plans
+        counters(mut s.pool.runtime, s.result, false)
+    }
+    while !finished {
+        if s.pool.runtime.limited {
+            check_budget(mut s.pool.runtime) catch { Problem { .. } => { s.result.exhausted = true; return } }
+        }
+        s.pool.runtime.acting = !initial
+        s.pool.runtime.level = depth - 1
+        counters(mut s.pool.runtime, s.result, false)
+        let next = if ready || collected {
+            if steps.is_empty() && std.mem.replace(mut failure, .None) is .Some(e) {
+                generation_error(m, cfg, mut s, parent, before, move e)?
+                return
+            }
+            (try steps.pop()).ok()
+        } else {
+            next_choice(m, cfg.next, mut s, cur, initial, mut pending, mut pc) catch {
+                e => { generation_error(m, cfg, mut s, parent, before, move e)?; return }
+            }
+        }
+        let .Some(c) = next else { break }
+        if s.pool.scope.active && !c.scope.locals.is_empty() {
+            for b in c.scope.locals {
+                if b.source is .Strict { value } && value_at(s.pool, value).delayed { s.pool.scope.escaped = true; break }
+            }
+        }
+        s.result.generated += 1
+        let group = if covering && !initial { coverage_group(m, s.result.coverage, c) } else { s.init_group }
+        if covering {
+            s.result.coverage[group].generated += 1
+            if initial { s.result.coverage[group].distinct += 1 }
+            else { c.group = tally_step(mut s.counts[parent - 1], group, c.variant) }
+        }
+        // A symbolic set can answer membership without enumeration, but its
+        // expression ID is not a valid key for extensional state equality.
+        for i in 0..c.row.len() {
+            let cell = value_at(s.pool, c.row[i])
+            if !cell.delayed && !cell.symbolic { continue }
+            let id = strict_value(m, mut s.pool, c.row[i], false) catch {
+                e => {
+                    s.result.status = "error"
+                    s.result.recursion_limit = e.deep
+                    s.result.fingerprint_failure = !initial && e.in_function
+                    s.result.exit = if initial || e.in_function { 75 } else { e.exit }
+                    s.result.message = describe(e)
+                    if !initial {
+                        let state = state_at(s.states, parent - 1)
+                        witness(m, mut s, state.parent, saved_candidate(s.transitions, state))
+                    }
+                    return
+                }
+            }
+            let kind = value_at(s.pool, id).kind
+            if kind == .Difference || kind == .Union || kind == .Intersection || kind == .Unsorted {
+                id = enumerable(mut s.pool, id) ?? id
+            }
+            let normalized = state_value(mut s.pool, id) catch {
+                e => {
+                    s.result.message = e.message.clone()
+                    s.result.status = "error"
+                    if initial && unsorted(s.pool, id) { s.result.exit = 255; s.result.omit_stats = true }
+                    else if initial { failed_candidate(m, mut s, parent, c, e) }
+                    else {
+                        s.result.exit = e.exit
+                        let state = state_at(s.states, parent - 1)
+                        witness(m, mut s, state.parent, saved_candidate(s.transitions, state))
+                    }
+                    return
+                }
+            }
+            if id != normalized && !s.index.is_empty() { s.states.aliases.insert(id, normalized) }
+            if c.row[i] != id { c.row[i] = id }
+        }
+        if !initial && s.options.continuing && s.options.capture {
+            let key = canonical_bytes(mut s.pool, c.row)
+            if origins.get_view(key) is .Some(first) { c = first.to_owned() }
+            else { origins.insert(move key, c.clone()) }
+        }
+        s.pool.runtime.acting = false
+        s.pool.runtime.level = depth
+        if !initial { s.pool.runtime.generated = s.result.generated }
+        let admissible = admissible_state(m, cfg, mut s.pool, c.row, cur, empty, initial) catch {
             e => {
-                s.result.status = "error"
-                s.result.exit = e.exit
-                s.result.message = e.message
-                if !initial {
-                    let state = s.states[parent - 1].clone()
-                    witness(m, mut s, state.parent, state.candidate)
+                if initial || !e.deep { failed_candidate(m, mut s, parent, c, e) }
+                else {
+                    let state = state_at(s.states, parent - 1)
+                    failed_candidate(m, mut s, state.parent, saved_candidate(s.transitions, state), e)
                 }
                 return
             }
         }
-        let .Some(c) = next else { break }
-        s.result.generated += 1
-        // A symbolic set can answer membership without enumeration, but its
-        // expression ID is not a valid key for extensional state equality.
-        for i in 0..c.row.len() {
-            let id = c.row[i]
-            let normalized = state_value(mut s.pool, id) catch {
+        let fresh = true
+        let dest = s.states.count
+        if admissible {
+            let key = if !s.index.is_empty() { [] } else { identity(m, cfg, mut s.pool, mut s.sym, c.row) catch {
                 e => {
-                    failed_candidate(m, mut s, parent, c, e)
+                    if initial { failed_candidate(m, mut s, parent, c, e) }
+                    else {
+                        let state = state_at(s.states, parent - 1)
+                        failed_candidate(m, mut s, state.parent, saved_candidate(s.transitions, state), e)
+                        s.result.exit = e.exit
+                    }
                     return
                 }
-            }
-            c.row[i] = normalized
-        }
-        let admissible = admissible_state(m, cfg, mut s.pool, c.row, cur, empty, initial) catch {
-            e => { failed_candidate(m, mut s, parent, c, e); return }
-        }
-        let fresh = true
-        if admissible {
-            let key = identity(m, cfg, mut s.pool, s.sym, c.row)?
-            let old = s.seen.lookup(key)
-            if !cfg.temporal.is_empty() && !cfg.view_name.is_empty() && old is .Some(prior) {
-                check_projection(m, cfg, mut s.pool, c.row, s.states[prior].candidate.row)?
-            }
+            } }
+            let probe = find_state(mut s, key, c.row)
+            if probe.found != 0 { dest = probe.found - 1 }
+            // VIEW chooses the state we expand. The incoming edge still
+            // carries the unprojected successor for action predicates.
             if s.record && !initial {
-                let dest = old ?? s.states.len()
-                s.graph[parent - 1].push(Edge { dest, candidate: c.clone() })
+                add_step(mut s, parent - 1, dest, c)
             }
-            fresh = old.is_none()
+            fresh = probe.found == 0
             if fresh {
-                s.seen.insert(move key, s.states.len())
                 s.result.distinct += 1
+                if covering && !initial { s.result.coverage[group].distinct += 1 }
                 if depth > s.result.depth { s.result.depth = depth }
-                if s.record {
-                    s.graph.push([])
-                    s.states.push(State { candidate: c.clone(), parent, depth })
-                }
+                if s.record && s.edges.ends.is_empty() { s.graph.push([]) }
+                remember_state(mut s, c, parent, depth, key, probe)
             }
         }
+        counters(mut s.pool.runtime, s.result, admissible && fresh)
         let name = ""
-        if fresh {
+        if initial && fresh && s.options.continuing {
+            for inv in cfg.invariants {
+                let pred = definition(m, inv)?
+                let ok = eval(m, mut s.pool, pred, c.row, empty, Frame {}) catch {
+                    e => { failed_candidate(m, mut s, parent, c, e); return }
+                }
+                if !truth(ok)? { report_safety(m, cfg, mut s, parent, c, inv, false)? }
+            }
+        } else if fresh {
             name = violated(m, mut s.pool, cfg.invariants, c.row, empty) catch {
                 e => {
-                    failed_candidate(m, mut s, parent, c, e)
-                    if !initial && e.exit == 75 { s.result.exit = 76 }
+                    failed_predicate(m, cfg, mut s, parent, c, e, e.predicate, false, admissible)
                     if initial && admissible { s.result.queue += 1 }
                     return
                 }
@@ -173,7 +470,11 @@ priv fn expand(m: Model, cfg: Config, mut s: Search, parent: u64) fails { Proble
         if fresh && name.is_empty() {
             for prop in cfg.always {
                 let holds = property_holds(m, mut s.pool, prop, c.row, empty) catch {
-                    e => { failed_candidate(m, mut s, parent, c, e); return }
+                    e => {
+                        failed_predicate(m, cfg, mut s, parent, c, e, prop.name, false, admissible)
+                        if initial && admissible { s.result.queue += 1 }
+                        return
+                    }
                 }
                 if !holds {
                     name = prop.name.clone()
@@ -181,7 +482,9 @@ priv fn expand(m: Model, cfg: Config, mut s: Search, parent: u64) fails { Proble
                 }
             }
         }
-        if !name.is_empty() {
+        if !name.is_empty() && s.options.continuing {
+            report_safety(m, cfg, mut s, parent, c, name, false)?
+        } else if !name.is_empty() {
             s.result.exit = 12
             s.result.status = if initial { "invariant-init" } else { "invariant" }
             s.result.name = name
@@ -190,6 +493,7 @@ priv fn expand(m: Model, cfg: Config, mut s: Search, parent: u64) fails { Proble
             return
         }
         if initial && fresh {
+            if admissible { s.result.queue += 1 }
             let property = initial_failure(m, mut s.pool, cfg, c.row, empty) catch {
                 e => { failed_candidate(m, mut s, parent, c, e); return }
             }
@@ -202,11 +506,22 @@ priv fn expand(m: Model, cfg: Config, mut s: Search, parent: u64) fails { Proble
             }
         }
         if !initial {
-            for prop in cfg.steps {
-                let holds = property_holds(m, mut s.pool, prop, cur, c.row) catch {
-                    e => { failed_candidate(m, mut s, parent, c, e); return }
+            s.pool.runtime.acting = true
+            s.pool.runtime.level = depth - 1
+            for i in 0..cfg.steps.len() {
+                let prop = cfg.steps[i]
+                let result = if admissible && i < s.projections.len() && s.projections[i].enabled {
+                    try projected_step(m, mut s.pool, mut s.projections[i], prop, parent - 1, dest, cur, c.row)
+                } else { try property_holds(m, mut s.pool, prop, cur, c.row) }
+                let holds = match move result {
+                    .Ok(value) => value
+                    .Err(e) => { failed_predicate(m, cfg, mut s, parent, c, e, prop.name, true, admissible); return }
                 }
                 if !holds {
+                    if s.options.continuing {
+                        report_safety(m, cfg, mut s, parent, c, prop.name, true)?
+                        break
+                    }
                     s.result.exit = 13
                     s.result.status = "action-property"
                     s.result.name = prop.name.clone()
@@ -216,28 +531,92 @@ priv fn expand(m: Model, cfg: Config, mut s: Search, parent: u64) fails { Proble
             }
         }
         if admissible && fresh {
-            if !s.record { s.states.push(State { candidate: c, parent, depth }) }
-            s.result.queue += 1
+            if !initial { s.result.queue += 1 }
         }
     }
-    if initial { s.result.initial = s.states.len() }
-    else if cfg.deadlock && before == s.result.generated {
+    if initial {
+        s.result.initial = s.states.count
+        s.result.initial_generated = s.result.generated
+        s.result.initialized = true
+    } else if cfg.deadlock && before == s.result.generated {
         s.result.status = "deadlock"
         s.result.exit = 11
-        let state = s.states[parent - 1].clone()
-        witness(m, mut s, state.parent, state.candidate)
+        let state = state_at(s.states, parent - 1)
+        witness(m, mut s, state.parent, saved_candidate(s.transitions, state))
+    }
+}
+
+priv fn module_report(m: Model, mut result: ResultData, capture: bool) {
+    result.module_name = m.module_name.clone()
+    if !capture { return }
+    result.imports = m.parsed.clone()
+    for name in m.loaded {
+        if name == m.module_name || m.parsed.contains(name) || bundled(name).is_some() {
+            result.processing.push(name.clone())
+        }
     }
 }
 
 pub fn check(source: str, config: str, deadlock: bool) -> ResultData fails { Problem } {
-    provide { Sources.Empty } { check_with_graph(source, config, deadlock, .None)? }
+    provide { Sources.Empty, Host.Silent, Workers.Serial } { check_with_graph(source, config, deadlock, .None, CheckOptions {})? }
 }
 
-pub fn check_with_graph(source: str, config: str, deadlock: bool, dump: Dump) -> ResultData needs { Sources } fails { Problem } {
+pub fn check_with_graph(source: str, config: str, deadlock: bool, dump: Dump, options: CheckOptions) -> ResultData needs { Sources, Host, Workers } fails { Problem } {
     let pool = Pool {}
-    let (m, cfg) = prepare(source, config, mut pool)?
+    pool.runtime.limited = !Host.limit().is_empty()
+    pool.optimized = options.compiled && options.cache
+    pool.audit = options.audit
+    pool.runtime.legacy_names = options.legacy_names
+    pool.runtime.workers = options.workers
+    pool.runtime.fp = options.fp
+    pool.runtime.cdot = options.cdot
+    pool.runtime.deadlock = deadlock
+    let (m, cfg) = prepare(source, config, mut pool) catch {
+        e => {
+            require_agreement(pool)?
+            if e.translating { return ResultData { exit: e.exit, status: "error", message: e.message } }
+            fail e
+        }
+    }
+    require_agreement(pool)?
     cfg.deadlock = cfg.deadlock && deadlock
-    let s = Search { pool, record: !(dump is .None) || !cfg.temporal.is_empty() }
+    if options.skip_liveness {
+        let all = std.mem.replace(mut cfg.temporal, [])
+        for prop in move all {
+            if prop.monitor { cfg.temporal.push(move prop) }
+        }
+    }
+    let s = Search { pool, options, record: !(dump is .None) || !cfg.temporal.is_empty() }
+    let result = try run_search(m, mut cfg, mut s, dump)
+    require_agreement(s.pool)?
+    let save = match move result { .Ok(v) => v, .Err(e) => fail e }
+    if save {
+        s.result.dump = .Some(GraphData { model: m, pool: s.pool, states: s.states, graph: s.graph, transitions: s.transitions, format: dump.clone() })
+    }
+    s.result
+}
+
+// Return whether the caller should transfer the search into a graph.
+// An early diagnostic can leave the graph incomplete.
+priv fn run_search(m: Model, mut cfg: Config, mut s: Search, dump: Dump) -> bool needs { Host, Workers } fails { Problem } {
+    let options = s.options
+    if options.compiled && !options.continuing {
+        let plans = predicate_plans(m, cfg, mut s.pool, options)?
+        s.pool.predicates = move plans
+    }
+    if options.store_bytes == 0 && dump is .None { s.states.width = m.vars.len() }
+    s.projected = !cfg.view_name.is_empty() || m.tokens.contains("\"level\"")
+    s.compact = dump is .None && !s.projected && !cfg.temporal.is_empty() &&
+        (cfg.temporal.all { prop => prop.formula.is_none() && m.nodes[prop.pred].op != "angle" })
+    if options.store_bytes > 0 {
+        let width = (m.vars.len() + 1) * 8
+        let rows = options.store_bytes / width
+        s.chunks = Chunks { width, rows: if rows == 0 { 1u64 } else { rows }, discard: !s.record && !s.pool.runtime.tracing }
+    }
+    coverage_start(m, cfg, mut s)
+    s.pool.runtime.capture = options.capture
+    s.composed = options.cdot && !cfg.next.is_empty() && uses_composition(m, cfg.next)
+    s.serial = options.workers <= 1 || s.composed || !parallel_safe(m, cfg.next)
     let index: u64 = 0
     if dump is .Project { name } {
         let .Some(i) = slot(m, name) else {
@@ -247,35 +626,208 @@ pub fn check_with_graph(source: str, config: str, deadlock: bool, dump: Dump) ->
         index = i
     }
     s.sym = group(m, mut s.pool, cfg.symmetry)?
+    if !s.sym.domain.is_empty() {
+        let first = value_at(s.pool, s.sym.domain[0]).atom
+        s.sym.homogeneous = s.sym.domain.all { item => value_at(s.pool, item).atom == first }
+        s.sym.audit = options.audit
+        s.sym.refine = options.compiled && cfg.view_name.is_empty() && permutation_group(s.sym)
+    }
+    if dump is .None && !cfg.temporal.is_empty() && !s.projected && s.sym.images.is_empty() {
+        s.edges.ends.push(0)
+        s.graph.push([])
+    }
     s.result.vars = m.vars.clone()
-    s.result.module_name = m.module_name.clone()
+    module_report(m, mut s.result, options.capture)
     let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
     for pred in m.assumptions {
-        let value = eval(m, mut s.pool, pred, empty, empty, Frame {}) catch {
-            e => fail Problem { message: e.message, exit: if e.exit == 255 { 255 } else { 10 } }
+        s.pool.assuming = true
+        let outcome = try eval(m, mut s.pool, pred, empty, empty, Frame {})
+        s.pool.assuming = false
+        s.result.assumption_output.push(std.mem.replace(mut s.pool.runtime.output, ""))
+        let value = match move outcome {
+            .Ok(v) => v
+            .Err(e) => {
+                s.result.status = "error"
+                if e.deep {
+                    s.result.exit = 255
+                    s.result.message = describe(e)
+                    return false
+                }
+                s.result.exit = 10
+                s.result.message = "Evaluating assumption ${m.nodes[pred].location} failed.\n${e.message}"
+                return false
+            }
         }
         if !truth(value)? {
             s.result.exit = 10
             s.result.status = "assumption"
-            return s.result
+            s.result.message = "Assumption ${m.nodes[pred].location} is false."
+            return false
         }
     }
+    if cfg.tautology {
+        s.result.status = "error"
+        s.result.exit = 77
+        s.result.message = "Temporal formula is a tautology (its negation is unsatisfiable)."
+        return false
+    }
+    let invalid_action = cfg.invalid_action
+    s.result.branches = cfg.temporal.len()
+    for prop in cfg.temporal {
+        if m.nodes[prop.pred].op == "angle" && !prop.recurring { invalid_action = true }
+    }
+    if invalid_action {
+        s.result.status = "error"
+        s.result.exit = 255
+        s.result.message = "TLC cannot handle the temporal formula: an action appears outside of a []<> or <>[] context."
+        return false
+    }
+    if cfg.init.is_empty() { return false }
+    if options.store_bytes == 0 && s.sym.images.is_empty() {
+        if !s.record && !cfg.view_name.is_empty() && options.compiled && !s.pool.runtime.tracing {
+            if slot(m, cfg.view_name) is .Some(i) { s.states.columns.push(i) }
+            else if m.defs.get_view(cfg.view_name) is .Some(d) && d.params.is_empty() {
+                if !variable_tuple(m, d.body, mut s.states.columns, 0) { s.states.columns.clear() }
+            }
+        }
+        if !s.projected && !s.record && options.compiled && cfg.steps.is_empty() && !m.vars.is_empty() && m.vars.len() <= 8 {
+            for _ in m.vars { s.encoding.columns.push(ColumnCodes {}) }
+            s.index = [0]
+        } else if !s.projected || !s.states.columns.is_empty() { s.index = Vec.filled(64, 0u64) }
+    }
+    if !s.projected && !s.index.is_empty() && options.compiled && options.cache && !options.continuing && !s.pool.runtime.limited {
+        for prop in cfg.steps { s.projections.push(step_projection(m, prop)) }
+    }
+    prepare_initial(m, cfg, mut s, options)?
     expand(m, cfg, mut s, 0)?
+    if !s.result.init_workers.is_empty() && s.result.exit != 0 {
+        s.result.init_workers = "par: initial states: the workers stopped\n"
+    }
+    if options.capture { s.result.initial_output.push(std.mem.replace(mut s.pool.runtime.output, "")) }
+    if s.pool.runtime.exhausted { s.result.exhausted = true; return false }
+    if cfg.next.is_empty() {
+        if s.states.count != 0 && s.result.exit == 0 {
+            s.result.exit = 75
+            s.result.status = "error"
+            s.result.omit_stats = true
+            s.result.message = "No next state actions defined to generate successor states from."
+        }
+        return false
+    }
+    s.pool.tables.enabled = options.cache && options.compiled && !s.pool.runtime.limited && !options.continuing
+    if options.compiled && s.result.exit == 0 {
+        if s.pool.optimized && !options.continuing { settled_invariants(m, cfg, mut s.pool)? }
+        let root = definition(m, cfg.next)?
+        if compile_steps(m, mut s.pool, cfg.next, options, mut s.programs, mut s.tails) {
+            s.entries = s.programs.len()
+            label_programs(m, mut s, 0)
+        } else {
+            s.programs.clear()
+            s.tails.clear()
+            if !m.vars.is_empty() {
+                s.choices = branch_program(m, cfg.next)?
+                if s.pool.tables.enabled { plan_guards(m, mut s.pool.guards, root) }
+            }
+        }
+    }
+    let direct = direct_search(m, cfg, s)
+    s.direct = move direct
+    if s.pool.optimized && !s.projected && !options.audit && !s.programs.is_empty() {
+        for i in 0..cfg.fair.len() {
+            let same = reuse_expansion(m, cfg, s.programs, cfg.fair[i])
+            cfg.fair[i].expanded = same
+        }
+    }
+    check_temporal_step(m, cfg, mut s, 0)
+    if options.store_bytes > 0 { checkpoint(mut s)? }
+    let rewind = cfg.temporal.any { prop => prop.formula.is_some() }
+    let width = s.states.count
+    let end = width
     let cursor: u64 = 0
-    while cursor < s.states.len() && s.result.exit == 0 {
+    let due = if options.first_check == 0 { 1u64 } else { options.first_check }
+    while cursor < s.states.count && s.result.exit == 0 && !s.pool.runtime.stop {
+        if !options.final_only && !cfg.temporal.is_empty() && cursor == due {
+            s.result.periodic.push(cursor)
+            liveness(m, cfg, mut s)
+            if s.result.exit != 0 { break }
+            if due <= 4611686018427387903 { due *= 4 }
+        }
+        if options.store_bytes > 0 { restore(mut s, cursor)? }
+        prefetch(m, cfg, mut s, cursor, options)?
+        if cursor == end {
+            end = s.states.count
+            if end - cursor > width { width = end - cursor }
+        }
         cursor += 1
         s.result.queue -= 1
+        let previous = s.result.distinct
+        if !options.coverage && !options.continuing { begin_scope(mut s.pool) }
         expand(m, cfg, mut s, cursor)?
+        if options.capture && (s.result.exit == 0 || s.result.status == "deadlock") {
+            let fresh = s.result.distinct - previous
+            let need = fresh + 1
+            if s.result.degrees.len() < need {
+                s.result.degrees.reserve(need - s.result.degrees.len())
+                while s.result.degrees.len() < need { s.result.degrees.push(0) }
+            }
+            s.result.degrees[fresh] += 1
+        }
+        if s.pool.runtime.exhausted {
+            s.result.exhausted = true
+            s.result.printed = std.mem.replace(mut s.pool.runtime.output, "")
+            return false
+        }
+        if rewind {
+            s.progress.push(SearchProgress { reached: s.result.distinct, generated: s.result.generated, diameter: s.result.depth })
+        }
+        check_temporal_step(m, cfg, mut s, cursor)
+        if options.audit { require_agreement(s.pool)? }
+        if s.pool.scope.active && s.result.exit == 0 { end_scope(mut s.pool) }
+        if !s.edges.ends.is_empty() && s.result.exit == 0 { seal_edges(mut s) }
+        if options.store_bytes > 0 {
+            if s.chunks.discard && cursor <= s.chunks.rows * s.chunks.digests.len() {
+                s.states.records[cursor - 1].row = []
+            }
+            checkpoint(mut s)?
+        }
     }
-    if s.result.exit == 0 && !cfg.temporal.is_empty() { liveness(m, cfg, mut s)? }
-    let output = match dump {
-        .None => ""
-        .Project { .. } => projected(s, index)
-        .States => dump_states(m, s)
-        .Dot { labels } => dot_graph(m, mut s, labels)
+    if s.result.exit == 0 && !cfg.temporal.is_empty() {
+        s.result.final_states = cursor
+        liveness(m, cfg, mut s)
     }
-    s.result.graph = output
-    s.result
+    if s.pool.runtime.exhausted { s.result.exhausted = true; return false }
+    if options.capture { s.result.printed = std.mem.replace(mut s.pool.runtime.output, "") }
+    if options.workers > 1 && s.pool.runtime.tracing && width >= options.threshold && options.capture {
+        s.result.printed.push("The search continues with 1 worker instead of ${options.workers}: the specification reads Trace.\n")
+    }
+    s.pool.runtime.capture = options.capture
+    s.pool.runtime.limited = false
+    if s.result.status == "liveness" {
+        s.result.violation = violation_text(m, cfg, mut s.pool, s.result)
+    }
+    if s.result.lost {
+        s.result.exit = 1
+        if s.result.trace.is_empty() { s.result.status = "error" }
+        return false
+    }
+    finish_behavior(m, cfg, mut s)?
+    s.result.post_output = std.mem.replace(mut s.pool.runtime.output, "")
+    if !s.result.secondary.is_empty() {
+        let secondary = std.mem.replace(mut s.result.counterexample, [])
+        let original = std.mem.replace(mut s.result.trace, move secondary)
+        finish_behavior(m, cfg, mut s)?
+        s.result.counterexample = std.mem.replace(mut s.result.trace, move original)
+        s.result.secondary_post = std.mem.replace(mut s.pool.runtime.output, "")
+    }
+    for program in s.programs {
+        s.result.plan_runs += program.runs
+        s.result.plan_hits += program.hits
+    }
+    if options.statistics || options.debug_plan { s.result.stats = execution_stats(m, cfg, s) }
+    finish_coverage(mut s)
+    if options.continuing && !options.capture { restore_first(mut s) }
+    if dump is .Project { .. } { s.result.graph = projected(s, index); return false }
+    !(dump is .None)
 }
 
 test "stop before evaluating a later failing alternative" {

@@ -1,0 +1,184 @@
+namespace engine
+
+// A change to f[i] is relative to the current f. Caching the resulting
+// function as an absolute assignment would overwrite unrelated cells.
+// Key zero is reserved for set union. All value IDs are nonzero.
+@derive(Copy)
+priv struct Transformation {
+    source: u64 = 0
+    key: u64 = 0
+    value: u64 = 0
+    result: u64 = 0
+}
+
+priv struct PatchTable {
+    key: u64
+    value: u64
+    recent: Vec<u64> = []
+}
+
+priv struct Transformations {
+    tables: Vec<PatchTable> = []
+    small: Vec<u64> = []
+    entries: Vec<Transformation> = []
+    uses: u64 = 0
+    hits: u64 = 0
+}
+
+// Once the key and replacement are constants, the result depends
+// on one source ID. Share these tables across actions. Keep large IDs
+// and uncommon combinations on the general transformation cache.
+priv fn index_changes(pool: Pool, mut cache: Transformations, mut p: Program) {
+    for i in 0..p.writes.len() {
+        let w = p.writes[i]
+        if w.kind != .Replace || w.inner != 0 { continue }
+        let value = p.changes[i]
+        let at = for j in 0..cache.tables.len() {
+            let t = cache.tables[j]
+            if t.key == w.key && t.value == value { break j }
+        } else { cache.tables.len() }
+        if at >= 64 { continue }
+        if at == cache.tables.len() {
+            cache.tables.push(PatchTable { key: w.key, value })
+            cache.small.reserve(1024)
+            for _ in 0..1024 { cache.small.push(0) }
+        }
+        p.writes[i].table = (at << 10) + 1
+    }
+    // A variable is assigned once. All writes within one EXCEPT
+    // are adjacent and must go through the combined update path.
+    for i in 1..p.writes.len() {
+        if p.writes[i - 1].slot == p.writes[i].slot { return }
+    }
+    p.indexed = !p.writes.is_empty() && (p.writes.all { w => w.table != 0 }) &&
+        (p.changes.all { v => !value_at(pool, v).delayed && !value_at(pool, v).symbolic })
+}
+
+// Probe every result before changing the scratch row. The general
+// application path validates targets on a miss. Stored source rows and
+// literal replacements are already strict.
+@derive(Copy, Eq)
+priv enum PatchResult { Miss, Applied, Unchanged }
+
+priv fn replay_patch(mut cache: Transformations, p: Program, mut row: Vec<u64>) -> PatchResult {
+    let same = true
+    for w in p.writes {
+        let source = row[w.slot]
+        if source >= 1024 { return .Miss }
+        let saved = cache.small[w.table - 1 + source]
+        if saved == 0 { return .Miss }
+        if source != saved { same = false }
+    }
+    if !same {
+        for w in p.writes { row[w.slot] = cache.small[w.table - 1 + row[w.slot]] }
+    }
+    cache.uses += p.writes.len()
+    cache.hits += p.writes.len()
+    if same { .Unchanged } else { .Applied }
+}
+
+// The source plus the identity of the patch determines the result.
+// Keep a bounded recent window for larger functions. Store both IDs
+// in one word so a collision can only lose a hit.
+priv fn recent_change(mut pool: Pool, mut cache: Transformations, source: u64, w: Output, value: u64) -> u64 fails { Problem } {
+    if source > 4294967295 { return transform(mut pool, mut cache, source, w.key, value)? }
+    let table = (w.table - 1) >> 10
+    if cache.tables[table].recent.is_empty() { cache.tables[table].recent = Vec.filled(8192, 0u64) }
+    let at = source & 8191
+    let pair = cache.tables[table].recent[at]
+    cache.uses += 1
+    if (pair >> 32) == source {
+        cache.hits += 1
+        return pair & 4294967295
+    }
+    let result = change_value(mut pool, source, w.key, value)?
+    if result <= 4294967295 {
+        cache.tables[table].recent[at] = (source << 32) | result
+        pool.retained = next_id(pool)
+    }
+    result
+}
+
+priv fn transform(mut pool: Pool, mut cache: Transformations, source: u64, key: u64, value: u64) -> u64 fails { Problem } {
+    if !pool.optimized { return change_value(mut pool, source, key, value)? }
+    cache.uses += 1
+    if cache.entries.is_empty() { cache.entries = Vec.filled(256, Transformation {}) }
+    if cache.entries.len() == 256 && cache.uses >= 4096 { cache.entries = Vec.filled(16384, Transformation {}) }
+    let h = std.hash.mix64(source ^ (key << 21) ^ (value << 42))
+    let at = h & (cache.entries.len() - 1)
+    let entry = cache.entries[at]
+    if entry.source == source && entry.key == key && entry.value == value {
+        cache.hits += 1
+        return entry.result
+    }
+    let result = change_value(mut pool, source, key, value)?
+    cache.entries[at] = Transformation { source, key, value, result }
+    pool.retained = next_id(pool)
+    result
+}
+
+priv fn change_value(mut pool: Pool, source: u64, key: u64, value: u64) -> u64 fails { Problem } {
+    if key == 0 { binary(mut pool, "\\cup", source, value)? } else {
+        let index = position(pool, source, key)?
+        if value == 0 || item_at(value_at(pool, source), index) == value { source }
+        else {
+            let f = expanded_value(value_at(pool, source))
+            f.items[index] = value
+            intern(mut pool, move f)
+        }
+    }
+}
+
+// Apply disjoint changes to a shared root in one copy. In particular,
+// consuming a message and sending its reply must not intern an entire
+// network that is never visible to the specification.
+priv fn apply_updates(mut pool: Pool, mut cache: Transformations, p: Program, source: u64, first: u64, end: u64) -> u64 fails { Problem } {
+    let root = expanded_value(value_at(pool, source))
+    for j in first..end {
+        let w = p.writes[j]
+        let index = position(pool, source, w.key)?
+        let v = p.changes[j]
+        if w.inner != 0 { v = transform(mut pool, mut cache, root.items[index], w.inner, v)? }
+        if v != 0 { root.items[index] = v }
+    }
+    intern(mut pool, move root)
+}
+
+priv fn apply_changes(mut pool: Pool, mut cache: Transformations, p: Program, mut row: Vec<u64>) fails { Problem } {
+    let i = 0u64
+    while i < p.writes.len() {
+        let w = p.writes[i]
+        let source = row[w.slot]
+        if i + 1 < p.writes.len() && p.writes[i + 1].slot == w.slot {
+            let end = i + 2
+            while end < p.writes.len() && p.writes[end].slot == w.slot { end += 1 }
+            row[w.slot] = apply_updates(mut pool, mut cache, p, source, i, end)?
+            i = end
+            continue
+        }
+        let v = p.changes[i]
+        if w.table != 0 {
+            if source < 1024 {
+                cache.uses += 1
+                let at = w.table + source - 1
+                let saved = cache.small[at]
+                if saved != 0 { cache.hits += 1; row[w.slot] = saved }
+                else {
+                    let result = change_value(mut pool, source, w.key, v)?
+                    cache.small[at] = result
+                    pool.retained = next_id(pool)
+                    row[w.slot] = result
+                }
+            } else { row[w.slot] = recent_change(mut pool, mut cache, source, w, v)? }
+            i += 1
+            continue
+        }
+        if w.inner != 0 {
+            let pos = position(pool, source, w.key)?
+            let child = item_at(value_at(pool, source), pos)
+            v = transform(mut pool, mut cache, child, w.inner, v)?
+        }
+        row[w.slot] = if w.kind == .Assign { v } else { transform(mut pool, mut cache, source, w.key, v)? }
+        i += 1
+    }
+}

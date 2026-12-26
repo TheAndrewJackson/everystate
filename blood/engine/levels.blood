@@ -1,0 +1,125 @@
+namespace engine
+
+// SANY levels in increasing order. A formal contributes to the level of a
+// call only when its body uses that formal. Recursive calls retain the
+// declared upper bound of each argument.
+@derive(Copy, Eq, Ord)
+priv enum Level { Constant, State, Action, Temporal }
+
+priv struct LevelBinding {
+    name: str
+    level: Level
+}
+
+priv fn maximum(a: Level, b: Level) -> Level {
+    if a.cmp(b) is .Less { b } else { a }
+}
+
+priv fn level_number(level: Level) -> u8 {
+    match level { .Constant => 0, .State => 1, .Action => 2, .Temporal => 3 }
+}
+
+priv fn analyze_level(m: Model, id: u64, scope: Vec<LevelBinding>, mut active: Vec<u64>, mut memo: Map<Vec<u8>, Level>, stub: bool, depth: u64) -> Level fails { Problem } {
+    if depth > 256 { fail Problem { message: "Expression nesting limit exceeded" } }
+    let n = m.nodes[id]
+    if n.op == "[]" || n.op == "<>" || n.op == "fair" || n.op == "~>" { return .Temporal }
+    if n.op == "'" || n.op == "UNCHANGED" || n.op == "box" || n.op == "angle" || n.op == "\\cdot" { return .Action }
+    if n.op == "ENABLED" { return .State }
+    if n.op == "local" {
+        let key = row_bytes([n.args[0]])
+        for param in scope {
+            key.push(level_number(param.level))
+            key.push_u64_le(param.name.len())
+            for i in 0..param.name.len() { key.push(param.name.byte(i)) }
+        }
+        if memo.lookup(key) is .Some(cached) { return cached }
+        let result = analyze_level(m, n.args[0], scope, mut active, mut memo, stub, depth + 1)?
+        memo.insert(move key, result)
+        return result
+    }
+    let levels: Vec<Level> = []
+    let level: Level = .Constant
+    for i in 0..n.args.len() {
+        let arg = n.args[i]
+        if stub && n.op == "*" { return .Constant }
+        if stub && n.op == "ref" && !m.defs.contains(n.name) {
+            match n.name {
+                "PrintT" | "TLCGet" | "TLCSet" | "TLCGetOrDefault" | "TLCGetAndSet" | "ToTrace" | "TLCDefer" | "TLCFP" => return .Constant
+                "Assert" | "AssertError" | "TLCCache" => if i == 1 { continue }
+                "Print" => if i == 0 { continue }
+                _ => {}
+            }
+        }
+        let bound = i == 1 && (n.op == "\\A" || n.op == "\\E" || n.op == "filter" || n.op == "image" || n.op == "function" || n.op == "CHOOSE")
+        let next = if bound || n.op == "lambda" || n.op == "unbounded" {
+            let local = scope.clone()
+            if n.unpack.is_empty() { local.push(LevelBinding { name: n.name.clone(), level: .Constant }) }
+            else { for name in n.unpack { local.push(LevelBinding { name: name.clone(), level: .Constant }) } }
+            analyze_level(m, arg, local, mut active, mut memo, stub, depth + 1)?
+        } else { analyze_level(m, arg, scope, mut active, mut memo, stub, depth + 1)? }
+        levels.push(next)
+        level = maximum(level, next)
+    }
+    if n.op != "ref" { return level }
+    for param in scope { if param.name == n.name { return maximum(level, param.level) } }
+    if m.vars.contains(n.name) { return .State }
+    let .Some(d) = m.defs.get_view(n.name) else { return level }
+    if active.contains(d.body) { return level }
+    let inner: Vec<LevelBinding> = []
+    for i in 0..d.params.len() {
+        let arg_level = if i < levels.len() { levels[i] } else { Level.Constant }
+        inner.push(LevelBinding { name: d.params[i].clone(), level: arg_level })
+    }
+    active.push(d.body)
+    let result = analyze_level(m, d.body, inner, mut active, mut memo, stub, depth + 1)?
+    let _ = active.pop() ?? 0
+    result
+}
+
+priv fn expression_level(m: Model, id: u64) -> Level fails { Problem } {
+    let active: Vec<u64> = []
+    let memo: Map<Vec<u8>, Level> = Map.new()
+    analyze_level(m, id, [], mut active, mut memo, false, 0)?
+}
+
+// ENABLED can revisit the same disjunction for every edge. The level of
+// an expression analyzed with no formal bindings is fixed for the check.
+priv fn checked_level(m: Model, mut pool: Pool, id: u64) -> Level fails { Problem } {
+    if pool.levels.lookup(id) is .Some(level) { return level }
+    let level = expression_level(m, id)?
+    pool.levels.insert(id, level)
+    level
+}
+
+priv fn stateful(m: Model, mut pool: Pool, id: u64) -> bool {
+    if pool.stateful.lookup(id) is .Some(dynamic) { return dynamic }
+    let dynamic = depends_on_state(m, id)
+    pool.stateful.insert(id, dynamic)
+    dynamic
+}
+
+priv fn check_assumptions(m: Model) fails { Problem } {
+    for i in 0..m.assumptions.len() {
+        let level = expression_level(m, m.assumptions[i])?
+        if level != .Constant {
+            let loc = m.assumption_locations[i]
+            let number = level_number(level)
+            fail Problem {
+                semantic: true
+                message: "Semantic errors:\n\n*** Errors: 1\n\n$loc\n\nLevel error: assumptions must be level 0 (Constant), \nbut this one has level $number."
+            }
+        }
+    }
+}
+
+// Constant parts of a temporal Boolean expression are evaluated when the
+// formula is translated. Bounded quantifiers keep their own evaluation scope.
+priv fn prepare_atom(m: Model, mut pool: Pool, id: u64, frame: Frame) needs { Host } fails { Problem } {
+    let n = m.nodes[id]
+    if n.op == "/\\" || n.op == "\\/" || n.op == "=>" || n.op == "~" || n.op == "IF" {
+        for child in n.args { prepare_atom(m, mut pool, child, frame)? }
+    } else if expression_level(m, id)? == .Constant {
+        let empty = Vec.filled<u64>(m.vars.len(), 0)
+        let _ = eval(m, mut pool, id, empty, empty, frame) catch { e => { e.translating = true; fail e } }
+    }
+}

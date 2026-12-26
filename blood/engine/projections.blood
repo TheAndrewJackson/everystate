@@ -1,0 +1,110 @@
+namespace engine
+
+// Two concrete states can have the same value for every variable of an
+// instantiated module. Intern that smaller row once per state. Keep direct
+// reads outside the instance in the key as well, including the subscript.
+priv struct StepProjection {
+    enabled: bool = false
+    slots: Vec<u64> = []
+    expressions: Vec<u64> = []
+    rows: Map<Vec<u8>, u32> = Map.new()
+    states: Vec<u32> = []
+    values: Vec<u64> = []
+    pairs: Set<u64> = Set.new()
+    hits: u64 = 0
+}
+
+priv fn step_projection(m: Model, prop: Eventual) -> StepProjection {
+    if !prop.scope.locals.is_empty() || prop.scope.primed { return StepProjection {} }
+    let deps = Dependencies { project: true, action: true }
+    if !dependencies(m, prop.pred, mut deps, 0) || !deps.free.is_empty() ||
+        deps.slots.len() == m.vars.len() || deps.expressions.is_empty() { return StepProjection {} }
+    StepProjection { enabled: true, slots: deps.slots, expressions: deps.expressions }
+}
+
+@derive(Copy)
+priv struct Reading {
+    id: u64
+    after: bool
+    value: u64
+}
+
+// Learn substitutions from the interpreter's actual reads. A missing
+// coordinate is a miss, never an instruction to force the expression.
+// An unused mapping can be partial or have a huge quantified domain.
+priv fn observe_value(m: Model, mut pool: Pool, id: u64, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let key = m.nodes[id].observation - 1
+    for r in pool.readings {
+        if r.id == key && r.after == frame.primed { return r.value }
+    }
+    pool.observing = false
+    // The dependency proof excludes primed expressions and free names
+    // from a substitution. Evaluate it on the selected state so both
+    // sides can share the same table of function cells.
+    let row = if frame.primed { nxt } else { cur }
+    let value = eval(m, mut pool, key, row, row, Frame {})?
+    pool.observing = true
+    if !value_at(pool, value).delayed {
+        pool.readings.push(Reading { id: key, after: frame.primed, value })
+        pool.retained = next_id(pool)
+    }
+    value
+}
+
+priv fn observed_id(plan: StepProjection, state: u64) -> u64 {
+    if state < plan.states.len() { plan.states[state].to_u64() } else { 0u64 }
+}
+
+priv fn learn_row(mut plan: StepProjection, state: u64, row: Vec<u64>, readings: Vec<Reading>, after: bool) -> u64 {
+    let key: Vec<u8> = Vec.with_capacity(8 * (plan.slots.len() + plan.expressions.len()))
+    for i in plan.slots { key.push_u64_le(row[i]) }
+    for id in plan.expressions {
+        let value = for r in readings {
+            if r.id == id && r.after == after { break r.value }
+        } else { return 0 }
+        key.push_u64_le(value)
+    }
+    let index = if plan.rows.lookup(key) is .Some(i) { i } else {
+        if plan.rows.len() >= 65536 || plan.values.len() + plan.expressions.len() > 524288 { plan.enabled = false; return 0 }
+        for id in plan.expressions {
+            for r in readings {
+                if r.id == id && r.after == after { plan.values.push(r.value); break }
+            }
+        }
+        let i = (plan.rows.len() + 1).to_u32()
+        plan.rows.insert(move key, i)
+        i
+    }
+    if plan.states.len() <= state {
+        plan.states.reserve(state + 1 - plan.states.len())
+        while plan.states.len() <= state { plan.states.push(0) }
+    }
+    plan.states[state] = index
+    index.to_u64()
+}
+
+priv fn projected_step(m: Model, mut pool: Pool, mut plan: StepProjection, prop: Eventual, src: u64, dest: u64, cur: Vec<u64>, nxt: Vec<u64>) -> bool needs { Host } fails { Problem } {
+    let a = observed_id(plan, src)
+    let b = observed_id(plan, dest)
+    if a != 0 && b != 0 && plan.pairs.contains((a << 32) | b) {
+        if pool.audit { audit_value(m, mut pool, prop.pred, cur, nxt, prop.scope, 2) }
+        plan.hits += 1
+        return true
+    }
+    pool.readings.clear()
+    if !pool.audit {
+        for i in 0..plan.expressions.len() {
+            let id = plan.expressions[i]
+            if a != 0 { pool.readings.push(Reading { id, after: false, value: plan.values[(a - 1) * plan.expressions.len() + i] }) }
+            if b != 0 { pool.readings.push(Reading { id, after: true, value: plan.values[(b - 1) * plan.expressions.len() + i] }) }
+        }
+    }
+    pool.observing = true
+    let result = try property_holds(m, mut pool, prop, cur, nxt)
+    pool.observing = false
+    let ok = match move result { .Err(e) => fail e, .Ok(v) => v }
+    if a == 0 { a = learn_row(mut plan, src, cur, pool.readings, false) }
+    if b == 0 { b = learn_row(mut plan, dest, nxt, pool.readings, true) }
+    if ok && a != 0 && b != 0 && plan.pairs.len() < 65536 { let _ = plan.pairs.insert((a << 32) | b) }
+    ok
+}

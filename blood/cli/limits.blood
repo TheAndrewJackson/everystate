@@ -1,0 +1,73 @@
+namespace cli
+
+priv fn heap_bytes(arg: str) -> u64 {
+    if arg.len() <= 4 { return 0 }
+    let unit = arg.byte(arg.len() - 1)
+    let power: u64 = match unit {
+        'k' | 'K' => 10
+        'm' | 'M' => 20
+        'g' | 'G' => 30
+        't' | 'T' => 40
+        _ => 0
+    }
+    let end = if power == 0 { arg.len() } else { arg.len() - 1 }
+    let hex = arg.starts_with("-Xmx0x") || arg.starts_with("-Xmx0X")
+    let first = if hex { 6u64 } else { 4u64 }
+    if first >= end || arg.byte(first) == '+' || arg.byte(first) == '-' { return 0 }
+    let n = std.num.parse_u64_radix(arg[first..end], if hex { 16u8 } else { 10u8 }) ?? 0
+    if n > (18446744073709551615u64 >> power) { return 0 }
+    n << power
+}
+
+priv fn warning(arg: str) -> str {
+    let reason = match arg {
+        "-difftrace" => "traces print every variable in every state"
+        "-maxSetSize" => "the largest set that is built is not changed"
+        "-dumpTrace" | "-loadTrace" => "no trace file is written or read"
+        "-recover" => "the check starts from the initial states"
+        "-dfid" => "the search is breadth-first"
+        "-Xmx" => "this system does not say how much memory a process holds, so there is no limit"
+        _ => "it has no effect"
+    }
+    "the option $arg is not supported by everystate: $reason."
+}
+
+priv fn warned(output: str, warnings: Vec<str>, json: bool) -> str {
+    if warnings.is_empty() { return output.clone() }
+    if json && output.ends_with("}\n") {
+        return "${output[0..output.len()-2]},\"warnings\":${std.json.encode(warnings)}}\n"
+    }
+    let text = ""
+    for w in warnings { text.push("Warning: $w\n") }
+    text.push(output)
+    text
+}
+
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let result = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { result.push(",") }
+        result.push(digits[i..i+1])
+    }
+    result
+}
+
+priv fn over_limit(limit: str, r: engine.ResultData, json: bool, tool: bool, stamp: str) -> str {
+    let msg = "Java ran out of memory.  Running Java with a larger memory allocation\npool (heap) may fix this.  But it won't help if some state has an enormous\nnumber of successor states, or if TLC must compute the value of a huge set.\njava.lang.OutOfMemoryError: everystate exceeded $limit"
+    if r.distinct >= 1024 { msg.push(" with at least ${grouped(r.distinct)} distinct states") }
+    msg.push(".")
+    if json {
+        let result = engine.ResultData { status: "error", message: msg, sim: r.sim }
+        if r.sim.is_none() {
+            result.generated = r.generated
+            result.distinct = r.distinct
+            result.depth = r.depth
+            result.queue = r.queue
+        }
+        return "${engine.json(result, false)}\n"
+    }
+    let error = engine.message(tool, 1001, 1, msg)
+    let finished = engine.message(tool, 2186, 0, "Finished at ($stamp)")
+    "${r.assumption_output}${r.initial_output}${r.printed}\n$error$finished"
+}

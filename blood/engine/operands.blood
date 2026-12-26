@@ -1,0 +1,394 @@
+namespace engine
+
+// Limit constant folding to bounded constructors and scalar operations.
+// In particular a guarded quantifier never runs during compilation.
+priv fn folded(m: Model, mut pool: Pool, id: u64, frame: Frame, depth: u64) -> u64 needs { Host } {
+    let budget = 256u64
+    try_fold(m, mut pool, mut budget, id, frame, depth)
+}
+
+priv fn try_fold(m: Model, mut pool: Pool, mut budget: u64, id: u64, frame: Frame, depth: u64) -> u64 needs { Host } {
+    if depth >= 32 || budget == 0 { return 0 }
+    budget -= 1
+    let n = m.nodes[id]
+    if n.cache_level.is_some() || !n.recursive.is_empty() { return 0 }
+    if n.op == "literal" { return literal(mut pool, n.name) ?? 0 }
+    if n.op == "atom" { return label(mut pool, n.name, .Atom) }
+    if n.op == "ref" && n.args.is_empty() {
+        if lookup_binding(frame, frame.locals.len(), n.binding) is .Some(i) {
+            let b = frame.locals[i]
+            if b.source is .Strict { value } { return if value_at(pool, value).delayed { 0u64 } else { value } }
+            let .Argument { expr, limit } = b.source else { return 0 }
+            let caller = Frame { locals: frame.locals.slice(0, limit) }
+            return try_fold(m, mut pool, mut budget, expr, caller, depth + 1)
+        }
+        if n.name == "BOOLEAN" && !m.defs.contains(n.name) { return set_value(mut pool, [1, 2]) ?? 0 }
+        if m.defs.get_view(n.name) is .Some(d) && d.params.is_empty() && !d.instance && !overridden_body(d.owner) {
+            return try_fold(m, mut pool, mut budget, d.body, Frame {}, depth + 1)
+        }
+        return 0
+    }
+    // A product fixes the keys of each candidate, but none of its
+    // entries. Only shape queries can use the example value.
+    if n.args.len() == 1 && (n.op == "DOMAIN" || (n.op == "ref" && n.name == "Len" && !m.defs.contains(n.name) &&
+        lookup_binding(frame, frame.locals.len(), n.binding).is_none())) {
+        let base = m.nodes[n.args[0]]
+        if base.op == "ref" && base.args.is_empty() && lookup_binding(frame, frame.locals.len(), base.binding) is .Some(i) {
+            let b = frame.locals[i]
+            if b.source is .Column { example } && example != 0 {
+                if n.op == "DOMAIN" {
+                    if item_count(value_at(pool, example)) > 128 { return 0 }
+                    let keys = domain(mut pool, example) catch { Problem { .. } => return 0 }
+                    return set_value(mut pool, move keys) ?? 0
+                }
+                if value_at(pool, example).kind == .Tuple {
+                    return integer(item_count(value_at(pool, example)).to_i64()) ?? 0
+                }
+            }
+        }
+    }
+    match n.op {
+        "local" => try_fold(m, mut pool, mut budget, n.args[0], frame, depth + 1)
+        "\\X" => {
+            let factors: Vec<u64> = []
+            let size = 1u64
+            for arg in n.args {
+                let set = try_fold(m, mut pool, mut budget, arg, frame, depth + 1)
+                if set != 0 { set = program_domain(mut pool, set) ?? 0 }
+                if set == 0 || value_at(pool, set).kind != .Set || value_at(pool, set).symbolic { return 0 }
+                size *= value_at(pool, set).items.len()
+                if size > 128 { return 0 }
+                factors.push(set)
+            }
+            let product = intern(mut pool, Value { kind: .Product, items: move factors })
+            enumerable(mut pool, product) ?? 0
+        }
+        "[" => {
+            let base = try_fold(m, mut pool, mut budget, n.args[0], frame, depth + 1)
+            if base == 0 || (value_at(pool, base).kind != .Tuple && value_at(pool, base).kind != .Function) { return 0 }
+            let key = try_fold(m, mut pool, mut budget, n.args[1], frame, depth + 1)
+            if key == 0 { return 0 }
+            let .Some(pos) = probe_position(pool, base, key) else { return 0 }
+            item_at(value_at(pool, base), pos)
+        }
+        "record" | "{" | "<<" => {
+            let values: Vec<u64> = []
+            let keys: Vec<u64> = []
+            for i in 0..n.args.len() {
+                let v = try_fold(m, mut pool, mut budget, n.args[i], frame, depth + 1)
+                if v == 0 { return 0 }
+                if n.op == "record" && i % 2 == 0 { keys.push(v) } else { values.push(v) }
+            }
+            if n.op == "<<" { return tuple(mut pool, move values) }
+            if n.op == "record" { return function_value(mut pool, move keys, move values) ?? 0 }
+            return written_set(mut pool, move values) ?? 0
+        }
+        "+" | "-" | "*" | "%" | "\\div" | ".." | "\\" | "\\cup" | "=" | "/=" | ">" | "<" | ">=" | "<=" => {
+            let left = try_fold(m, mut pool, mut budget, n.args[0], frame, depth + 1)
+            if left == 0 { return 0 }
+            let right = try_fold(m, mut pool, mut budget, n.args[1], frame, depth + 1)
+            if right == 0 { return 0 }
+            return binary(mut pool, n.op, left, right) ?? 0
+        }
+        _ => 0
+    }
+}
+
+priv fn direct_slot(m: Model, id: u64, frame: Frame) -> Option<u64> {
+    let n = m.nodes[id]
+    if n.op != "ref" || !n.args.is_empty() { return .None }
+    if lookup_binding(frame, frame.locals.len(), n.binding) is .Some(i) {
+        if frame.locals[i].source is .Column { .. } { return .Some(m.vars.len()) }
+        return .None
+    }
+    slot(m, n.name)
+}
+
+// A pure subexpression can stay in the interpreter inside a compiled
+// action. Its key includes the whole value of each variable it can read.
+priv fn argument_reads(m: Model, mut p: Program, id: u64, frame: Frame, limit: u64, old: bool, mut budget: u64) -> bool {
+    let deps = Dependencies { remaining: budget, written: true }
+    if !dependencies(m, id, mut deps, 0) || shadowed(deps.resolved, frame, limit) { return false }
+    for i in deps.next {
+        // A later expression can inspect the complete primed function,
+        // including cells outside the patch. Key it by the original too.
+        if !p.assigned.contains(i) || !(p.writes.any { w => w.slot == i }) { return false }
+        for w in mut p.writes {
+            if w.slot == i { w.forward = true }
+        }
+        if (p.writes.any { w => w.slot == i && w.kind != .Assign }) { let _ = lookup_input(mut p, Input { slot: i }) }
+        p.forward = true
+    }
+    budget = deps.remaining
+    for name in deps.free {
+        if old && name == (m.bindings.lookup("@") ?? 0) { continue }
+        let .Some(pos) = lookup_binding(frame, limit, name) else { return false }
+        let b = frame.locals[pos]
+        if b.source is .Strict { .. } { continue }
+        let .Argument { expr, limit: caller } = b.source else { return false }
+        if caller >= limit || !argument_reads(m, mut p, expr, frame, caller, false, mut budget) { return false }
+    }
+    for index in deps.slots { let _ = lookup_input(mut p, Input { slot: index }) }
+    true
+}
+
+priv fn tree_operand(m: Model, mut p: Program, id: u64, frame: Frame, old: Option<Input>) -> bool {
+    let budget = 8192u64
+    if !argument_reads(m, mut p, id, frame, frame.locals.len(), old.is_some(), mut budget) { return false }
+    let previous = if old is .Some(input) { lookup_input(mut p, input) + 1 } else { 0u64 }
+    p.code.push(.Evaluate { at: p.expressions.len(), previous, point: 0 })
+    p.expressions.push(Goal { id, frame: frame.clone() })
+    true
+}
+
+// A reference in a strict set position uses the same concrete value
+// on every subsequent evaluation. A projection or a suspended function
+// can instead evaluate its definition under a new scope.
+priv fn fixed_domain(m: Model, pool: Pool, n: Node, frame: Frame) -> u64 {
+    if pool.lazy || n.op != "ref" || !n.args.is_empty() || n.cache_level.is_some() ||
+        lookup_binding(frame, frame.locals.len(), n.binding).is_some() { return 0 }
+    let .Some(d) = m.defs.get_view(n.name) else { return 0 }
+    if !d.params.is_empty() || d.instance || overridden_body(d.owner) || m.nodes[d.body].op == "filter" { return 0 }
+    let .Some(.Value(set)) = pool.constants.get_view(d.body) else { return 0 }
+    let v = value_at(pool, set)
+    if v.kind == .Interval || (v.kind == .Set && !v.delayed && !v.symbolic) { set } else { 0u64 }
+}
+
+// A finite filter can be a quantifier domain. Evaluate it only when
+// every test folds. For membership, a nullary set already evaluated in
+// strict mode is immutable, even if building it sampled a random graph.
+// Never draw a new sample while compiling an action.
+priv fn folded_domain(m: Model, mut pool: Pool, id: u64, frame: Frame) -> u64 needs { Host } {
+    let value = folded(m, mut pool, id, frame, 0)
+    if value == 0 { 0u64 } else { program_domain(mut pool, value) ?? 0 }
+}
+
+priv fn choice_domain(m: Model, mut pool: Pool, id: u64, frame: Frame) -> u64 needs { Host } {
+    let value = folded_domain(m, mut pool, id, frame)
+    if value != 0 || pool.lazy { return value }
+    let node = m.nodes[id]
+    let body = id
+    let scope = frame.clone()
+    if node.op == "ref" && lookup_binding(frame, frame.locals.len(), node.binding).is_none() &&
+        m.defs.get_view(node.name) is .Some(d) && !d.instance && !overridden_body(d.owner) &&
+        (d.signature.all { arity => arity == 0 }) && m.nodes[d.body].op == "filter" {
+        body = d.body
+        scope = call(frame, d, node.args) catch { Problem { .. } => return 0 }
+    }
+    let n = m.nodes[body]
+    if n.op != "filter" || n.cache_level.is_some() { return 0 }
+    let source = folded_domain(m, mut pool, n.args[0], scope)
+    if source == 0 || value_at(pool, source).kind != .Set || value_at(pool, source).symbolic ||
+        value_at(pool, source).delayed || value_at(pool, source).items.len() > 64 { return 0 }
+    let pred = m.nodes[n.args[1]]
+    let set = 0u64
+    if pred.op == "\\in" || pred.op == "\\notin" {
+        let rhs = m.nodes[pred.args[1]]
+        if rhs.name == n.name || n.unpack.contains(rhs.name) { return 0 }
+        set = fixed_domain(m, pool, rhs, scope)
+        if set == 0 { return 0 }
+    }
+    let budget = 1024u64
+    let result: Vec<u64> = []
+    for i in 0..value_at(pool, source).items.len() {
+        let item = value_at(pool, source).items[i]
+        let inner = bind_pattern(m, pool, scope, n, item) catch { Problem { .. } => return 0 }
+        if set != 0 {
+            let v = try_fold(m, mut pool, mut budget, pred.args[0], inner, 0)
+            if v == 0 { return 0 }
+            let found = member(mut pool, v, set) catch { Problem { .. } => return 0 }
+            if found == (pred.op == "\\in") { result.push(item) }
+        } else {
+            let answer = try_fold(m, mut pool, mut budget, n.args[1], inner, 0)
+            if answer != 1 && answer != 2 { return 0 }
+            if answer == 2 { result.push(item) }
+        }
+    }
+    written_set(mut pool, move result) ?? 0
+}
+
+// Traversing a stored row or the head of a stored sequence cannot
+// force any unrelated fields. Constructors and arbitrary expressions
+// still use the language's lazy projection rules.
+priv fn stored_operand(m: Model, frame: Frame, id: u64, depth: u64) -> bool {
+    if depth >= 16 { return false }
+    if direct_slot(m, id, frame).is_some() { return true }
+    let n = m.nodes[id]
+    if n.op == "local" || n.op == "[" { return stored_operand(m, frame, n.args[0], depth + 1) }
+    if n.op == "ref" && n.name == "Head" && n.args.len() == 1 && !m.defs.contains(n.name) &&
+        lookup_binding(frame, frame.locals.len(), n.binding).is_none() {
+        return stored_operand(m, frame, n.args[0], depth + 1)
+    }
+    false
+}
+
+// Only unroll strict assignments. A selector elsewhere can leave part
+// of a constructor unevaluated. Limit nested tables to two dimensions.
+priv fn plan_table(m: Model, mut pool: Pool, mut p: Program, n: Node, frame: Frame, old: Option<Input>, depth: u64) -> Option<bool> needs { Host } {
+    if !n.recursive.is_empty() { return .None }
+    let domain = folded_domain(m, mut pool, n.args[0], frame)
+    if domain == 0 || value_at(pool, domain).kind != .Set || value_at(pool, domain).symbolic || value_at(pool, domain).items.len() > 8 { return .None }
+    let size = value_at(pool, domain).items.len()
+    for j in 0..size {
+        let key = value_at(pool, domain).items[j]
+        let scope = bind_pattern(m, pool, frame, n, key) catch { Problem { .. } => return .Some(false) }
+        let body = m.nodes[n.args[1]]
+        if depth == 0 && body.op == "function" && plan_table(m, mut pool, mut p, body, scope, old, 1) is .Some(done) {
+            if !done { return .Some(false) }
+            continue
+        }
+        if !plan_value(m, mut pool, mut p, n.args[1], scope, old, depth + 1) { return .Some(false) }
+    }
+    p.code.push(.Tabulate { domain })
+    .Some(true)
+}
+
+priv fn plan_value(m: Model, mut pool: Pool, mut p: Program, id: u64, frame: Frame, old: Option<Input>, depth: u64) -> bool needs { Host } {
+    if depth >= 64 || p.code.len() >= 1024 { return false }
+    let n = m.nodes[id]
+    if n.op == "ref" && n.name == "@" && old is .Some(read) { emit_read(mut p, read); return true }
+    if direct_slot(m, id, frame) is .Some(i) { emit_read(mut p, Input { slot: i }); return true }
+    let constant = folded(m, mut pool, id, frame, 0)
+    if constant != 0 { p.code.push(.Constant { value: constant }); return true }
+    if depth == 0 && !p.predicate {
+        if n.op == "function" && plan_table(m, mut pool, mut p, n, frame, old, 0) is .Some(done) { return done }
+        if n.op == "ref" && lookup_binding(frame, frame.locals.len(), n.binding).is_none() &&
+            m.defs.get_view(n.name) is .Some(d) && !d.instance && !overridden_body(d.owner) && d.body < id && d.params.len() == n.args.len() &&
+            (d.signature.all { arity => arity == 0 }) && m.nodes[d.body].op == "function" {
+            let nested = call(frame, d, n.args) catch { Problem { .. } => return false }
+            if plan_table(m, mut pool, mut p, m.nodes[d.body], nested, old, 0) is .Some(done) { return done }
+        }
+    }
+    if n.op == "invoke" && m.nodes[n.args[0]].op == "lambda" {
+        let op = operator(m, frame, n.args[0], frame.locals.len()) catch { Problem { .. } => return false }
+        let scope = invoke(m, frame, op, n.args.slice(1, n.args.len()), false) catch { Problem { .. } => return false }
+        return plan_value(m, mut pool, mut p, op.body, scope, old, depth + 1)
+    }
+    if n.op == "ref" && lookup_binding(frame, frame.locals.len(), n.binding) is .Some(i) {
+        let b = frame.locals[argument_source(m, frame, i)]
+        if b.source is .Argument { expr, limit } && limit < frame.locals.len() {
+            if n.args.is_empty() {
+                let caller = Frame { locals: frame.locals.slice(0, limit), depth: frame.depth, primed: frame.primed }
+                return plan_value(m, mut pool, mut p, expr, caller, old, depth + 1)
+            }
+            // A lambda retains its definition scope. Its arguments still
+            // refer to the application site, just as in the interpreter.
+            if m.nodes[expr].op == "lambda" {
+                let op = operator(m, frame, expr, limit) catch { Problem { .. } => return false }
+                let scope = invoke(m, frame, op, n.args, false) catch { Problem { .. } => return false }
+                return plan_value(m, mut pool, mut p, op.body, scope, old, depth + 1)
+            }
+        }
+        return tree_operand(m, mut p, id, frame, old)
+    }
+    if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) && !d.instance && !overridden_body(d.owner) &&
+        d.body < id && (d.signature.any { arity => arity > 0 }) {
+        let scope = call(frame, d, n.args) catch { Problem { .. } => return false }
+        return plan_value(m, mut pool, mut p, d.body, scope, old, depth + 1)
+    }
+    if n.op == "local" && stored_operand(m, frame, n.args[0], 0) {
+        return plan_value(m, mut pool, mut p, n.args[0], frame, old, depth + 1)
+    }
+    if n.op == "ref" && !m.defs.contains(n.name) && lookup_binding(frame, frame.locals.len(), n.binding).is_none() {
+        if n.args.len() == 1 && (n.name == "Head" || n.name == "Tail" || n.name == "Len") &&
+            (stored_operand(m, frame, n.args[0], 0) || (old.is_some() && m.nodes[n.args[0]].name == "@") ||
+                (m.nodes[n.args[0]].op == "local" && m.nodes[m.nodes[n.args[0]].args[0]].name == "Append")) {
+            if !plan_value(m, mut pool, mut p, n.args[0], frame, old, depth + 1) { return false }
+            p.code.push(.Sequence { name: n.name.clone() })
+            return true
+        }
+        if n.name == "Append" && n.args.len() == 2 {
+            if !plan_value(m, mut pool, mut p, n.args[0], frame, old, depth + 1) { return false }
+            if !plan_value(m, mut pool, mut p, n.args[1], frame, old, depth + 1) { return false }
+            p.code.push(.Append)
+            return true
+        }
+    }
+    if p.predicate && old.is_none() {
+        if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) && !d.instance && !overridden_body(d.owner) &&
+            d.body < id && d.params.len() == n.args.len() && lookup_binding(frame, frame.locals.len(), n.binding).is_none() &&
+            (d.signature.all { arity => arity == 0 }) {
+            let nested = call(frame, d, n.args) catch { Problem { .. } => return false }
+            return plan_value(m, mut pool, mut p, d.body, nested, .None, depth + 1)
+        }
+        if n.op == "/\\" || n.op == "\\/" || n.op == "=>" ||
+            ((n.op == "\\A" || n.op == "\\E") && folded(m, mut pool, n.args[0], frame, 0) != 0) {
+            return boolean_chain(m, mut pool, mut p, n, frame, depth)
+        }
+        if n.op == "=" || n.op == "/=" || n.op == "\\in" || n.op == "\\notin" {
+            let right = folded(m, mut pool, n.args[1], frame, 0)
+            if right != 0 {
+                if !plan_value(m, mut pool, mut p, n.args[0], frame, .None, depth + 1) { return false }
+                if n.op == "=" || n.op == "/=" { p.code.push(.Equals { value: right, want: n.op == "=" }) }
+                else { p.code.push(.Contains { set: right, want: n.op == "\\in" }) }
+                return true
+            }
+        }
+    }
+    // Selecting a field from a constructor can leave the other fields
+    // unevaluated. Only decompose an application to a stored value.
+    if n.op == "[" && direct_slot(m, n.args[0], frame).is_none() {
+        let base = m.nodes[n.args[0]]
+        if base.op == "'" && direct_slot(m, base.args[0], frame) is .Some(i) {
+            let key = folded(m, mut pool, n.args[1], frame, 0)
+            for j in 0..p.writes.len() {
+                let w = p.writes[j]
+                if w.slot == i && w.kind == .Replace && w.key == key && w.inner == 0 && p.assigned.contains(i) {
+                    p.code.push(.Written { index: j })
+                    return true
+                }
+            }
+        }
+        if base.op == "[" && direct_slot(m, base.args[0], frame) is .Some(i) {
+            let key = folded(m, mut pool, base.args[1], frame, 0)
+            let inner = folded(m, mut pool, n.args[1], frame, 0)
+            if key != 0 && inner != 0 { emit_read(mut p, Input { slot: i, access: .Select, key, inner }); return true }
+        }
+        if !stored_operand(m, frame, n.args[0], 0) { return tree_operand(m, mut p, id, frame, old) }
+    }
+    if n.op == "[" && direct_slot(m, n.args[0], frame) is .Some(i) {
+        let key = folded(m, mut pool, n.args[1], frame, 0)
+        if key != 0 { emit_read(mut p, Input { slot: i, access: .Select, key }); return true }
+    }
+    if n.op == "\\in" && direct_slot(m, n.args[1], frame) is .Some(i) {
+        let key = folded(m, mut pool, n.args[0], frame, 0)
+        if key != 0 { emit_read(mut p, Input { slot: i, access: .Member, key }); return true }
+    }
+    // A filter or symbolic domain can be too large to enumerate.
+    // Keep the membership test intact so it can inspect one element.
+    if (n.op == "\\in" || n.op == "\\notin") && !stored_operand(m, frame, n.args[1], 0) {
+        return tree_operand(m, mut p, id, frame, old)
+    }
+    match n.op {
+        "IF" => {
+            let condition = folded(m, mut pool, n.args[0], frame, 0)
+            if condition == 1 || condition == 2 {
+                return plan_value(m, mut pool, mut p, n.args[if condition == 2 { 1u64 } else { 2u64 }], frame, old, depth + 1)
+            }
+            if !plan_value(m, mut pool, mut p, n.args[0], frame, old, depth + 1) { return false }
+            let test_at = p.code.len()
+            p.code.push(.Test { to: 0, when: false, keep: false })
+            if !plan_value(m, mut pool, mut p, n.args[1], frame, old, depth + 1) { return false }
+            let jump = p.code.len()
+            p.code.push(.Jump { to: 0 })
+            p.code[test_at] = .Test { to: jump + 1, when: false, keep: false }
+            if !plan_value(m, mut pool, mut p, n.args[2], frame, old, depth + 1) { return false }
+            let end = p.code.len()
+            p.code[jump] = .Jump { to: end }
+            true
+        }
+        "~" => {
+            if !plan_value(m, mut pool, mut p, n.args[0], frame, old, depth + 1) { return false }
+            p.code.push(.Not)
+            true
+        }
+        "+" | "-" | "*" | "%" | "\\div" | "^" | ".." | "=" | "/=" | "<" | "<=" | ">" | ">=" | "<=>" |
+        "\\cup" | "\\cap" | "\\" | "\\in" | "\\notin" | "[" | "(+)" | "(-)" | "\\sqsubseteq" => {
+            if n.args.len() != 2 || !plan_value(m, mut pool, mut p, n.args[0], frame, old, depth + 1) { return false }
+            if !plan_value(m, mut pool, mut p, n.args[1], frame, old, depth + 1) { return false }
+            p.code.push(.Binary { op: n.op.clone() })
+            true
+        }
+        _ => tree_operand(m, mut p, id, frame, old)
+    }
+}

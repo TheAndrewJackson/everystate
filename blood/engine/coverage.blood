@@ -1,0 +1,210 @@
+namespace engine
+
+priv struct Cover {
+    init: bool = false
+    name: str
+    location: str
+    label: str
+    rank: u64
+    generated: u64 = 0
+    distinct: u64 = 0
+}
+
+priv fn coordinates(at: str) -> str {
+    let fields = at.replace(",", "").split(" ")
+    if fields.len() < 9 { return "" }
+    " (${fields[1]} ${fields[3]} ${fields[6]} ${fields[8]})"
+}
+
+priv fn coverage_position(m: Model, at: str) -> u64 {
+    let fields = at.replace(",", "").split(" ")
+    if fields.len() < 9 { return 1 }
+    let base = if at.ends_with(" of module ${m.module_name}") { 0u64 } else { 1000000000000u64 }
+    base + (std.num.parse_u64(fields[1]) ?? 0) * 100000 + (std.num.parse_u64(fields[3]) ?? 0)
+}
+
+priv fn coverage_line(m: Model, mut lines: Vec<Cover>, name: str, d: Definition, site: u64, initial: bool) {
+    let at = if d.instance { d.heading.clone() } else { m.nodes[site].location.clone() }
+    let part = if initial || d.instance || name.starts_with("#") || (d.body == site && at == d.location) || at.is_empty() { "" } else { coordinates(at) }
+    let heading = if d.heading.is_empty() { at.clone() } else { d.heading.clone() }
+    let title = if name.starts_with("#") { "Action" } else if !d.resolved.is_empty() { d.resolved.clone() } else { name.clone() }
+    let text = "<$title $heading$part>"
+    for line in lines { if line.label == text { return } }
+    let whole_instance = name.contains("!") && d.body == site && part.is_empty()
+    let rank = if initial { 0u64 } else if whole_instance { coverage_position(m, heading) } else { coverage_position(m, at) }
+    lines.push(Cover { init: initial, name: name.clone(), location: at, label: text, rank })
+}
+
+priv fn coverage_actions(m: Model, mut lines: Vec<Cover>, name: str, d: Definition, id: u64, depth: u64) {
+    if depth >= 64 { return }
+    let n = m.nodes[id]
+    let called: Option<Definition> = .None
+    let skip: u64 = 0
+    if n.op == "ref" { called = m.defs.lookup(n.name) }
+    if (n.op == "invoke" || n.op == "local") && !n.name.is_empty() {
+        called = m.locals.lookup(n.args[0])
+        skip = 1
+    }
+    if called is .Some(target) {
+        for i in skip..n.args.len() {
+            if depends_on_state(m, n.args[i]) {
+                coverage_line(m, mut lines, n.name, target, id, false)
+                return
+            }
+        }
+        if target.instance { coverage_line(m, mut lines, n.name, target, target.body, false) }
+        else { coverage_actions(m, mut lines, n.name, target, target.body, depth + 1) }
+    } else if n.op == "\\/" {
+        for arg in n.args { coverage_actions(m, mut lines, name, d, arg, depth + 1) }
+    } else if n.op == "\\E" && !depends_on_state(m, n.args[0]) {
+        let bound = m.nodes[n.args[0]]
+        let domain = if bound.op == "ref" && m.defs.get_view(bound.name) is .Some(value) { value.body } else { n.args[0] }
+        let set = m.nodes[domain]
+        if set.op == "{" && set.args.is_empty() { coverage_line(m, mut lines, name, d, id, false) }
+        else { coverage_actions(m, mut lines, name, d, n.args[1], depth + 1) }
+    } else { coverage_line(m, mut lines, name, d, id, false) }
+}
+
+priv fn coverage_start(m: Model, cfg: Config, mut s: Search) {
+    if !s.options.coverage || cfg.init.is_empty() || cfg.next.is_empty() { return }
+    if cfg.init == "#init" {
+        let found: Set<str> = Set.new()
+        for id in cfg.initial_parts {
+            let n = m.nodes[id]
+            if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
+                coverage_line(m, mut s.result.coverage, n.name, d, d.body, true)
+            } else {
+                s.result.coverage.push(Cover { name: "#init", init: true, label: "<Action ${n.location}>", location: n.location.clone(), rank: 0 })
+            }
+            if found.len() < m.vars.len() {
+                s.init_group = s.result.coverage.len() - 1
+                bound_variables(m, id, mut found, 0)
+            }
+        }
+    } else if m.defs.get_view(cfg.init) is .Some(d) { coverage_line(m, mut s.result.coverage, cfg.init, d, d.body, true) }
+    if m.defs.get_view(cfg.next) is .Some(d) {
+        coverage_actions(m, mut s.result.coverage, cfg.next, d, d.body, 0)
+    }
+}
+
+priv fn coverage_group(m: Model, lines: Vec<Cover>, c: Candidate) -> u64 {
+    if c.callsite > 0 {
+        for i in 1..lines.len() {
+            if lines[i].name == c.action && lines[i].location == m.nodes[c.callsite - 1].location { return i }
+        }
+    }
+    let first: u64 = 0
+    for i in 1..lines.len() {
+        if lines[i].name != c.action { continue }
+        if first == 0 { first = i }
+        if c.part is .Some(site) && lines[i].location == m.nodes[site].location { return i }
+    }
+    first
+}
+
+@derive(Copy)
+priv struct Tally {
+    group: u64
+    variant: u64
+    generated: u64 = 0
+    visits: u64 = 0
+}
+
+// TLC regenerates a prefix of each parent's actions when it prints the
+// path. Count visits by the last action needed, then sum backwards after
+// the search. Ten thousand siblings need one pass over the parent's counts.
+priv fn cover_path(mut s: Search, continued: bool) {
+    if s.result.coverage.is_empty() || s.result.trace.is_empty() { return }
+    let n = s.result.trace.len()
+    let times: u64 = 1
+    let init: u64 = if n > 2 { 1 } else { 0 }
+    if !continued {
+        match s.result.status {
+            "invariant" | "action-property" => { init += 1; times += 1 }
+            "deadlock" => { if n > 1 { times += 1 }; init = times }
+            "liveness" => {
+                init = 1
+                if s.result.loop_group != 0 {
+                    s.counts[s.result.loop_parent - 1][s.result.loop_group - 1].visits += 1
+                }
+            }
+            "error" | "incomplete" => {
+                if s.step_error && n == 2 { init = 1 }
+                if s.stuck_error { times += 1; init += 1 }
+                if s.result.initial == 0 { return }
+            }
+            _ => return
+        }
+    }
+    s.repeated_init += init
+    for item in s.result.trace {
+        if item.parent == 0 || item.group == 0 { continue }
+        let index = item.parent - 1
+        if index < s.states.count && item.group <= s.counts[index].len() {
+            s.counts[index][item.group - 1].visits += times
+        }
+    }
+}
+
+priv fn finish_coverage(mut s: Search) {
+    if s.result.coverage.is_empty() { return }
+    if s.result.status == "invariant-init" || s.result.status == "implied-init" {
+        s.result.coverage.clear()
+        return
+    }
+    if s.result.status == "error" && s.result.initial == 0 { s.repeated_init += 1 }
+    cover_path(mut s, false)
+    s.result.coverage[s.init_group].generated += s.pool.runtime.rejected_initial
+    s.result.coverage[s.init_group].generated *= 1 + s.repeated_init
+    s.result.coverage[s.init_group].distinct *= 1 + s.repeated_init
+    for counts in s.counts {
+        let weight: u64 = 0
+        let i = counts.len()
+        while i > 0 {
+            i -= 1
+            weight += counts[i].visits
+            s.result.coverage[counts[i].group].generated += counts[i].generated * weight
+        }
+    }
+    s.result.coverage.sort_by { a, b => a.rank.cmp(b.rank) }
+    let sorted = std.mem.replace(mut s.result.coverage, [])
+    let last = ""
+    for line in move sorted {
+        if !line.init && !last.is_empty() && last == line.location { continue }
+        last = line.location.clone()
+        s.result.coverage.push(move line)
+    }
+}
+
+priv fn coverage_text(r: ResultData, tool: bool, stamp: str) -> str {
+    let out = message(tool, 2201, 0, "The coverage statistics at $stamp (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).")
+    for line in r.coverage {
+        out.push(message(tool, if line.init { 2773u64 } else { 2772u64 }, 0, "${line.label}: ${line.distinct}:${line.generated}"))
+    }
+    out.push(message(tool, 2202, 0, "End of statistics."))
+    out
+}
+
+
+priv fn bound_variables(m: Model, id: u64, mut found: Set<str>, depth: u64) {
+    if depth > 64 { return }
+    let n = m.nodes[id]
+    if n.op == "ref" && m.defs.get_view(n.name) is .Some(d) {
+        bound_variables(m, d.body, mut found, depth + 1)
+    } else if n.op == "=" || n.op == "\\in" {
+        let lhs = m.nodes[n.args[0]]
+        if lhs.op == "ref" && m.vars.contains(lhs.name) { let _ = found.insert(lhs.name.clone()) }
+    } else if n.op == "/\\" || n.op == "\\/" || n.op == "\\E" {
+        for arg in n.args { bound_variables(m, arg, mut found, depth + 1) }
+    }
+}
+
+priv fn tally_step(mut counts: Vec<Tally>, group: u64, variant: u64) -> u64 {
+    let n = counts.len()
+    if n == 0 || counts[n - 1].group != group || counts[n - 1].variant != variant {
+        counts.push(Tally { group, variant, generated: 1 })
+        return n + 1
+    }
+    counts[n - 1].generated += 1
+    n
+}

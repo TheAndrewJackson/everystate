@@ -1,0 +1,239 @@
+namespace engine
+
+// Each worker has a private value table. Only the coordinator may assign
+// state numbers, evaluate invariants, or publish an edge.
+pub struct Batch {
+    levels: Vec<u64> = []
+    suffix: Vec<u64> = []
+    rows: Vec<Vec<u64>> = []
+    action: str = ""
+    width: u64 = 1
+    chunk: u64 = 1
+}
+
+pub struct Shard {
+    pool: Pool = Pool {}
+    returned: Vec<bool> = []
+    steps: Vec<Vec<Candidate>> = []
+    retry: bool = false
+}
+
+pub service Workers {
+    fn width() -> u64
+    fn generate(m: Model, source: Pool, batch: Batch) -> Vec<Shard>
+}
+
+pub layer Workers.Serial: Workers {
+    fn width() -> u64 { 1 }
+    fn generate(_m: Model, _source: Pool, _batch: Batch) -> Vec<Shard> { [] }
+}
+
+pub fn parallel_steps(m: Model, source: Pool, batch: Batch) -> Vec<Shard> needs { std.tasks.Tasks } {
+    std.tasks.run_workers(batch.width) { i => generate_shard(m, source, batch, i) }
+}
+
+priv fn transfer(source: Pool, mut target: Pool, mut known: Map<u64, u64>, id: u64) -> u64 fails { Problem } {
+    if id <= 2 || is_integer(id) { return id }
+    if known.lookup(id) is .Some(value) { return value }
+    let v = value_at(source, id)
+    let value = match v.kind {
+        .Text | .Atom => label(mut target, symbol_text(source, v), v.kind)
+        _ => {
+            let copy = expanded_value(v)
+            for i in 0..v.keys.len() { copy.keys[i] = transfer(source, mut target, mut known, v.keys[i])? }
+            for i in 0..copy.items.len() { copy.items[i] = transfer(source, mut target, mut known, item_at(v, i))? }
+            intern(mut target, move copy)
+        }
+    }
+    known.insert(id, value)
+    value
+}
+
+priv fn generate_shard(m: Model, source: Pool, batch: Batch, index: u64) -> Shard {
+    let shard = Shard {}
+    let known: Map<u64, u64> = Map.new()
+    let start_at = index * batch.chunk
+    let pool = Pool {}
+    // Preserve TLC's ordering of atoms and strings, including new strings
+    // produced by earlier frontiers.
+    for v in source.symbols {
+        let _ = label(mut pool, v.text, v.kind)
+    }
+    for i in start_at..(start_at + batch.chunk) {
+        if i >= batch.rows.len() { break }
+        let cur: Vec<u64> = []
+        for id in batch.rows[i] {
+            let local = transfer(source, mut pool, mut known, id) catch { Problem { .. } => return Shard { retry: true } }
+            cur.push(local)
+        }
+        let todo = start(m, batch.action) catch { Problem { .. } => return Shard { retry: true } }
+        let initial = !batch.suffix.is_empty()
+        if initial {
+            todo[0].candidate.row = std.mem.replace(mut cur, Vec.filled(m.vars.len(), 0))
+            todo[0].todo.clear()
+            for id in batch.suffix { todo[0].todo.push(Goal { id }) }
+        }
+        let next: Vec<Candidate> = []
+        pool.runtime.worker = true
+        pool.runtime.retry = false
+        if !initial { pool.runtime.level = batch.levels[i] }
+        let effects = pool.runtime.effects
+        while true {
+            let choice = provide { Host.Silent } {
+                try advance(m, mut pool, cur, initial, mut todo, true)
+            }
+            if pool.runtime.retry || pool.runtime.effects != effects {
+                if initial { return Shard { retry: true } }
+                next.clear()
+                pool.runtime.retry = true
+                break
+            }
+            // Re-run failures with source diagnostics and coverage enabled.
+            let .Ok(result) = move choice else { return Shard { retry: true } }
+            if next.len() >= 4096 { return Shard { retry: true } }
+            let .Some(c) = result else { break }
+            next.push(move c)
+        }
+        shard.returned.push(pool.runtime.retry)
+        shard.steps.push(move next)
+    }
+    if !pool.closures.is_empty() { return Shard { retry: true } }
+    shard.pool = move pool
+    shard
+}
+
+
+priv fn parallel_safe(m: Model, action: str) -> bool {
+    if action.is_empty() { return false }
+    let root = definition(m, action) ?? 0
+    let todo: Vec<u64> = [root]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let .Some(id) = (try todo.pop()).ok() else { break }
+        if !seen.insert(id) { continue }
+        let n = m.nodes[id]
+        if n.op == "\\cdot" { return false }
+        if n.op == "ref" {
+            if n.name == "JavaTime" || n.name == "AssertEq" || n.name.contains("CSV") || n.name.starts_with("IO") || n.name == "SVGSerialize" || n.name == "Serialize" || n.name == "Deserialize" { return false }
+            match n.name {
+                "JsonSerialize" | "JsonDeserialize" | "ndJsonSerialize" | "ndJsonDeserialize" |
+                "IOSerialize" | "IODeserialize" | "CBORSerialize" | "CBORDeserialize" | "Trace" | "TLCDefer" | "TLCCache" | "TLCGetOrDefault" | "AssertError" => return false
+                _ => {}
+            }
+            if m.defs.get_view(n.name) is .Some(d) { todo.push(d.body) }
+        }
+        for arg in n.args { todo.push(arg) }
+    }
+    true
+}
+
+priv fn prefetch(m: Model, cfg: Config, mut s: Search, cursor: u64, opts: CheckOptions) needs { Workers } fails { Problem } {
+    if s.serial || !s.prepared.is_empty() { return }
+    let remaining = s.states.count - cursor
+    if remaining < opts.threshold || remaining < 2 { return }
+    let width = if opts.workers > remaining { remaining } else { opts.workers }
+    let chunk = (remaining + width - 1) / width
+    let batch = Batch { width, chunk: if chunk > opts.chunk { opts.chunk } else { chunk }, action: cfg.next.clone() }
+    for i in 0..(width * batch.chunk) {
+        if i >= remaining { break }
+        batch.rows.push(state_row(s.states, cursor + i))
+        batch.levels.push(state_depth(s.states, cursor + i))
+    }
+    let shards = Workers.generate(m, s.pool, batch)
+    if shards.is_empty() { s.serial = true; return }
+    for shard in shards {
+        if shard.retry {
+            s.serial = true
+            return
+        }
+    }
+    import_candidates(mut s, move shards, false)?
+    s.prepared.reverse()
+    s.returned.reverse()
+}
+
+priv fn import_candidates(mut s: Search, move shards: Vec<Shard>, initial: bool) fails { Problem } {
+    for shard in move shards {
+        let known: Map<u64, u64> = Map.new()
+        if !initial { s.returned.append_copy(shard.returned) }
+        for steps in move shard.steps {
+            for i in 0..steps.len() {
+                for j in 0..steps[i].row.len() {
+                    let value = transfer(shard.pool, mut s.pool, mut known, steps[i].row[j])?
+                    steps[i].row[j] = value
+                }
+                for j in 0..steps[i].scope.locals.len() {
+                    if steps[i].scope.locals[j].source is .Strict { value: old } {
+                        let value = transfer(shard.pool, mut s.pool, mut known, old)?
+                        steps[i].scope.locals[j].source = .Strict { value }
+                    }
+                }
+            }
+            if initial {
+                for step in move steps { s.prepared[0].push(move step) }
+            } else {
+                steps.reverse()
+                s.prepared.push(move steps)
+            }
+        }
+    }
+}
+
+// Split Init at its first conjunct. Workers finish partial rows in private
+// pools. Replay the original predicate on error so an earlier violation
+// still takes precedence over a later failing branch.
+priv fn prepare_initial(m: Model, cfg: Config, mut s: Search, opts: CheckOptions) needs { Workers } fails { Problem } {
+    if opts.workers <= 1 || opts.coverage || !parallel_safe(m, cfg.init) { return }
+    let id = definition(m, cfg.init)?
+    let root = m.nodes[id]
+    if root.op != "/\\" || root.args.len() < 2 { return }
+    let suffix: Vec<u64> = []
+    let first = id
+    while m.nodes[first].op == "/\\" && m.nodes[first].args.len() > 0 {
+        let args = m.nodes[first].args
+        let j = args.len()
+        while j > 1 { j -= 1; suffix.push(args[j]) }
+        first = args[0]
+    }
+    let op = m.nodes[first].op
+    if op != "\\in" && op != "\\/" { return }
+    let blank = Vec.filled<u64>(m.vars.len(), 0)
+    let pending: Vec<Branch> = [Branch { candidate: Candidate { row: blank.clone() }, todo: [Goal { id: first }] }]
+    let seeds: Vec<Vec<u64>> = []
+    let pool = Pool {}
+    for v in s.pool.symbols {
+        let _ = label(mut pool, v.text, v.kind)
+    }
+    let known: Map<u64, u64> = Map.new()
+    pool.runtime.worker = true
+    while true {
+        let choice = provide { Host.Silent } {
+            advance(m, mut pool, blank, true, mut pending, false) catch { Problem { .. } => return }
+        }
+        let .Some(c) = choice else { break }
+        if pool.runtime.effects != 0 || !pool.closures.is_empty() || seeds.len() >= 4096 { return }
+        for v in mut c.row { v = transfer(pool, mut s.pool, mut known, v)? }
+        seeds.push(move c.row)
+    }
+    if seeds.len() < 2 || seeds.len() < opts.threshold { return }
+    let width = if seeds.len() < opts.workers { seeds.len() } else { opts.workers }
+    let per = (seeds.len() + width - 1) / width
+    let chunk = if per > opts.chunk { opts.chunk } else { per }
+    s.prepared.push([])
+    let i: u64 = 0
+    while i < seeds.len() {
+        let end = i + width * chunk
+        if end > seeds.len() { end = seeds.len() }
+        let batch = Batch { width, chunk, action: cfg.init.clone(), suffix: suffix.clone(), rows: seeds.slice(i, end) }
+        let shards = Workers.generate(m, s.pool, batch)
+        if shards.is_empty() || (shards.any { shard => shard.retry }) || s.prepared[0].len() > 65536 {
+            s.prepared.clear()
+            s.result.init_workers = "par: initial states: the workers stopped\n"
+            return
+        }
+        import_candidates(mut s, move shards, true)?
+        i = end
+    }
+    s.prepared[0].reverse()
+    s.result.init_workers = "par: initial states: ${s.prepared[0].len()} candidates found by the workers\n"
+}

@@ -1,0 +1,156 @@
+namespace engine
+
+// A closure retains the visible prefix of the caller's bindings. Argument
+// expressions retain their own prefixes, which may include intervening calls.
+priv struct Operator {
+    params: Vec<str>
+    body: u64
+    captured: u64
+}
+
+priv fn lookup_binding(frame: Frame, limit: u64, name: u64) -> Option<u64> {
+    if name == 0 { return .None }
+    let i = limit
+    while i > 0 {
+        i -= 1
+        let b = frame.locals[i]
+        if b.source is .Outer { limit: visible } { i = visible }
+        else if b.name == name { return .Some(i) }
+    }
+    .None
+}
+
+// Forwarding a formal by name preserves its original caller. Follow
+// those references without creating a new frame or forcing the value.
+// Each step moves to an earlier binding. A cache or observation on the
+// reference itself must still run.
+priv fn argument_source(m: Model, frame: Frame, index: u64) -> u64 {
+    let at = index
+    while at > 0 {
+        let b = frame.locals[at]
+        let .Argument { expr, limit } = b.source else { break }
+        if limit == 0 || limit > at { break }
+        let n = m.nodes[expr]
+        if n.op != "ref" || !n.args.is_empty() || n.cache_level.is_some() || n.observation != 0 { break }
+        let .Some(i) = lookup_binding(frame, limit, n.binding) else { break }
+        at = i
+    }
+    at
+}
+
+priv fn operator(m: Model, frame: Frame, id: u64, limit: u64) -> Operator fails { Problem } {
+    let n = m.nodes[id]
+    if n.op == "lambda" { return Operator { params: n.unpack.clone(), body: n.args[0], captured: limit } }
+    if n.op == "ref" && n.args.is_empty() {
+        if lookup_binding(frame, limit, n.binding) is .Some(i) {
+            let b = frame.locals[i]
+            if b.source is .Argument { expr, limit: visible } { return operator(m, frame, expr, visible)? }
+        } else if m.defs.get_view(n.name) is .Some(d) {
+            return Operator { params: d.params.clone(), body: d.body, captured: 0 }
+        }
+    }
+    fail evaluation("Expected a callable operator")
+}
+
+priv fn invoke(m: Model, frame: Frame, op: Operator, args: Vec<u64>, values: bool) -> Frame fails { Problem } {
+    if args.len() != op.params.len() { fail evaluation("Incorrect operator arity") }
+    if frame.depth >= 100 { fail Problem { message: "Stack overflow", exit: 255 } }
+    let nested = frame.clone()
+    nested.depth += 1
+    if op.captured < frame.locals.len() {
+        nested.locals.push(Binding { name: 0, source: .Outer { limit: op.captured } })
+    }
+    for i in 0..args.len() {
+        let source: BindingSource = if values { .Strict { value: args[i] } }
+            else { .Argument { expr: args[i], limit: frame.locals.len() } }
+        nested.locals.push(Binding { name: binding_id(m, op.params[i])?, source })
+    }
+    nested
+}
+
+priv fn select_sequence(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let seq = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+    if value_at(pool, seq).kind != .Tuple { fail evaluation("SelectSeq expects a sequence") }
+    let predicate = operator(m, frame, n.args[1], frame.locals.len())?
+    let selected: Vec<u64> = []
+    for i in 0..item_count(value_at(pool, seq)) {
+        let value = item_at(value_at(pool, seq), i)
+        let nested = invoke(m, frame, predicate, [value], true)?
+        if truth(eval(m, mut pool, predicate.body, cur, nxt, nested)?)? { selected.push(value) }
+    }
+    tuple(mut pool, move selected)
+}
+
+priv fn sort_sequence(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let seq = eval(m, mut pool, n.args[0], cur, nxt, frame)?
+    if value_at(pool, seq).kind != .Tuple { fail evaluation("SortSeq expects a sequence") }
+    let order = operator(m, frame, n.args[1], frame.locals.len())?
+    let values = contents(value_at(pool, seq))
+    for i in 1..values.len() {
+        let v = values[i]
+        let j = i
+        while j > 0 {
+            let nested = invoke(m, frame, order, [v, values[j - 1]], true)?
+            if !truth(eval(m, mut pool, order.body, cur, nxt, nested)?)? { break }
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = v
+    }
+    tuple(mut pool, move values)
+}
+
+priv fn fold_sequence(m: Model, mut pool: Pool, n: Node, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let op = operator(m, frame, n.args[0], frame.locals.len())?
+    let right = n.name.starts_with("FoldRight")
+    let first = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+    let second = eval(m, mut pool, n.args[2], cur, nxt, frame)?
+    let acc = if right { second } else { first }
+    let seq = if right { first } else { second }
+    if value_at(pool, seq).kind != .Tuple && !(n.name == "FoldSeq" && value_at(pool, seq).kind == .Function) {
+        let which = if right { "second" } else { "third" }
+        let want = if n.name == "FoldSeq" { "FoldFunction should be a function" } else { "${n.name} should be a sequence" }
+        fail evaluation("The $which argument of $want, but instead it is:\n${render(pool, seq)}")
+    }
+    let size = item_count(value_at(pool, seq))
+    for i in 0..size {
+        let j = if right { size - 1 - i } else { i }
+        let item = if n.name.ends_with("Domain") { integer(j.to_i64() + 1)? } else { item_at(value_at(pool, seq), j) }
+        let args: Vec<u64> = if n.name.starts_with("FoldLeft") { [acc, item] } else { [item, acc] }
+        let nested = invoke(m, frame, op, args, true)?
+        acc = eval(m, mut pool, op.body, cur, nxt, nested)?
+    }
+    acc
+}
+
+priv fn fold_domain(m: Model, mut pool: Pool, n: Node, name: str, cur: Vec<u64>, nxt: Vec<u64>, frame: Frame) -> u64 needs { Host } fails { Problem } {
+    let op = operator(m, frame, n.args[0], frame.locals.len())?
+    let acc = eval(m, mut pool, n.args[1], cur, nxt, frame)?
+    let bag = name == "FoldBag"
+    let fun = lazy_eval(m, mut pool, n.args[2], cur, nxt, frame)?
+    let kind = value_at(pool, fun).kind
+    if kind != .Tuple && kind != .Function && kind != .Lazy {
+        fail seq_error(pool, name, fun, "third ", if bag { "bag" } else { "function" })
+    }
+    let keys = if name == "FoldFunctionOnSet" {
+        let set = eval(m, mut pool, n.args[3], cur, nxt, frame)?
+        elements(mut pool, set) catch { _ => fail seq_error(pool, name, set, "fourth ", "set") }
+    } else { domain(mut pool, fun)? }
+    for key in keys {
+        let value = apply_value(m, mut pool, fun, key)?
+        let copies: u64 = 1
+        if bag {
+            if value_at(pool, value).kind != .Int || int_value(value) <= 0 {
+                let count = render(pool, value)
+                fail evaluation("Applying FoldBag to the following value,\nwhich is not an element of Nat:\n$count (in: ${render(pool, key)}:>$count)")
+            }
+            copies = int_value(value).to_u64()
+        }
+        for _ in 0..copies {
+            let args: Vec<u64> = if bag { [acc, key] } else { [value, acc] }
+            let nested = invoke(m, frame, op, args, true)?
+            acc = eval(m, mut pool, op.body, cur, nxt, nested)?
+        }
+    }
+    acc
+}

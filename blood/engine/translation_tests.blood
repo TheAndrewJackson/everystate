@@ -1,0 +1,8 @@
+namespace engine
+
+test "only procedures introduce the implicit stack variable" {
+    let source = "---- MODULE A ----\n(* --algorithm A\nvariables x = 0;\nbegin\n  a: stack := 1;\nend algorithm\n*)\n===="
+    let job = translate(source, [])
+    assert job.output.is_none()
+    assert job.messages == ["Parsing completed.", "\nUnrecoverable error:\n -- Assignment to undeclared variable stack\n    at line 5, column 6.\n"]
+}

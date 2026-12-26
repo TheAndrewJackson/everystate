@@ -2,6 +2,12 @@ namespace engine
 
 @derive(Copy)
 pub struct Simulation {
+    pub unlimited_traces: bool = false
+    pub unlimited_depth: bool = false
+    pub continuing: bool = false
+    pub capture: bool = false
+    pub export_traces: bool = false
+    pub generate: bool = false
     pub traces: u64 = 1000
     pub depth: u64 = 100
     pub seed: i64 = 0
@@ -31,20 +37,20 @@ priv fn pick(mut state: u64, size: u64) -> u64 {
 
 // Choose among actions before enumerating successors. A choice of a value
 // inside an action must not give that action extra weight.
-priv fn alternatives(m: Model, mut pool: Pool, id: u64, frame: Frame, empty: Vec<u64>, mut actions: Vec<Goal>) fails { Problem } {
+priv fn alternatives(m: Model, mut pool: Pool, id: u64, frame: Frame, empty: Vec<u64>, mut actions: Vec<Goal>) needs { Host } fails { Problem } {
     let n = m.nodes[id]
     if n.op == "\\/" {
         for child in n.args { alternatives(m, mut pool, child, frame, empty, mut actions)? }
     } else if n.op == "\\E" && !depends_on_state(m, n.args[0]) {
         let set = eval(m, mut pool, n.args[0], empty, empty, frame)?
         let xs = elements(mut pool, set)?
-        for x in xs { alternatives(m, mut pool, n.args[1], bind_pattern(pool, frame, n, x)?, empty, mut actions)? }
+        for x in xs { alternatives(m, mut pool, n.args[1], bind_pattern(m, pool, frame, n, x)?, empty, mut actions)? }
     } else {
         actions.push(Goal { id, named: true, frame: frame.clone() })
     }
 }
 
-priv fn sim_failure(m: Model, mut s: Search, path: Vec<Candidate>, status: str, name: str, exit: u8) {
+priv fn sim_failure(m: Model, mut s: Search, path: Vec<Candidate>, status: str, name: str, exit: u8) needs { Host } {
     s.result.exit = exit
     s.result.status = status.clone()
     s.result.name = name.clone()
@@ -55,22 +61,59 @@ priv fn sim_failure(m: Model, mut s: Search, path: Vec<Candidate>, status: str, 
         let fields: Vec<str> = []
         for v in c.row { fields.push(render(s.pool, v)) }
         let action = if i == 0 { "" } else { c.action.clone() }
-        let label = if i == 0 { "Initial predicate" } else { edge_name(m, mut s.pool, c, previous) }
-        if m.defs.get_view(action) is .Some(d) { label.push(" ${d.location}") }
-        s.result.trace.push(Step { action, location: label, state: fields })
+        let label = if i == 0 { c.action.clone() } else { edge_name(m, mut s.pool, c, previous) }
+        if i > 0 && c.part is .Some(id) { label.push(" ${m.nodes[id].location}") }
+        else if m.defs.get_view(c.action) is .Some(d) { label.push(" ${d.location}") }
+        s.result.trace.push(Step { row: c.row.clone(), action, location: label, state: fields })
         previous = c.row.clone()
     }
     if s.result.trace.len() > s.result.depth { s.result.depth = s.result.trace.len() }
 }
 
-priv fn sim_candidates(m: Model, cfg: Config, mut s: Search, mut path: Vec<Candidate>, mut pending: Vec<Branch>, empty: Vec<u64>) -> Vec<Candidate> fails { Problem } {
+priv struct Deferred {
+    id: u64
+    frame: Frame
+    state: bool
+}
+
+priv struct Successor {
+    candidate: Candidate
+    deferred: Option<Deferred>
+}
+
+priv fn sim_candidates(m: Model, cfg: Config, mut s: Search, mut path: Vec<Candidate>, mut pending: Vec<Branch>, empty: Vec<u64>) -> Vec<Successor> needs { Host } fails { Problem } {
     let initial = path.is_empty()
     let cur = if initial { empty.clone() } else { path[path.len() - 1].row.clone() }
-    let keepers: Vec<Candidate> = []
+    let keepers: Vec<Successor> = []
+    if s.pool.runtime.tracing {
+        s.pool.runtime.history.clear()
+        for prior in path {
+            let record = record_fields(mut s.pool, m.vars, prior.row.clone())?
+            s.pool.runtime.history.push(record)
+        }
+    }
+    if s.pool.runtime.contextual { clear_contexts(mut s.pool.local_values) }
     while true {
-        let .Some(c) = advance(m, mut s.pool, cur, initial, mut pending, true)? else { break }
+        s.pool.runtime.acting = !initial
+        s.pool.runtime.level = path.len()
+        let generate = !initial && (if s.result.sim is .Some(opts) { opts.generate } else { false })
+        s.pool.runtime.deferred = .None
+        s.pool.runtime.generating = generate
+        let choice = advance(m, mut s.pool, cur, initial, mut pending, true) catch { e => { s.pool.runtime.generating = false; fail e } }
+        s.pool.runtime.generating = false
+        let .Some(c) = choice else { break }
         s.result.generated += 1
-        let violation = violated(m, mut s.pool, cfg.invariants, c.row, empty)?
+        s.pool.runtime.generated = s.result.generated
+        s.pool.runtime.acting = false
+        s.pool.runtime.level = path.len() + 1
+        let violation = violated(m, mut s.pool, cfg.invariants, c.row, empty) catch {
+            e => {
+                path.push(move c)
+                sim_failure(m, mut s, path, "error", "", 76)
+                s.result.message = "Evaluating invariant ${e.predicate} failed.\n${e.message}"
+                return keepers
+            }
+        }
         if violation.is_empty() {
             for prop in cfg.always {
                 if !truth(eval(m, mut s.pool, prop.pred, c.row, empty, prop.scope)?)? { violation = prop.name.clone(); break }
@@ -82,8 +125,18 @@ priv fn sim_candidates(m: Model, cfg: Config, mut s: Search, mut path: Vec<Candi
             break
         }
         if !initial {
+            s.pool.runtime.acting = true
+            s.pool.runtime.level = path.len()
             for prop in cfg.steps {
-                if !truth(eval(m, mut s.pool, prop.pred, cur, c.row, prop.scope)?)? {
+                let holds = property_holds(m, mut s.pool, prop, cur, c.row) catch {
+                    e => {
+                        path.push(move c)
+                        sim_failure(m, mut s, path, "error", "", 13)
+                        s.result.message = "Evaluating action property ${prop.name} failed.\n${e.message}"
+                        return keepers
+                    }
+                }
+                if !holds {
                     path.push(move c)
                     sim_failure(m, mut s, path, "action-property", prop.name, 13)
                     return keepers
@@ -97,103 +150,216 @@ priv fn sim_candidates(m: Model, cfg: Config, mut s: Search, mut path: Vec<Candi
                 break
             }
         }
-        if !violated(m, mut s.pool, cfg.constraints, c.row, empty)?.is_empty() { continue }
-        if !initial && !violated(m, mut s.pool, cfg.action_constraints, cur, c.row)?.is_empty() { continue }
-        keepers.push(move c)
+        s.pool.runtime.acting = false
+        s.pool.runtime.level = path.len() + 1
+        if !admissible_state(m, cfg, mut s.pool, c.row, cur, empty, initial)? { continue }
+        let deferred = std.mem.replace(mut s.pool.runtime.deferred, .None)
+        keepers.push(Successor { candidate: c, deferred })
+        if generate { break }
     }
     keepers
 }
 
-priv fn sample_liveness(m: Model, cfg: Config, mut s: Search, path: Vec<Candidate>) fails { Problem } {
-    s.states.clear()
-    s.seen.clear()
+priv fn sample_liveness(m: Model, cfg: Config, mut s: Search, path: Vec<Candidate>) needs { Host } fails { Problem } {
+    s.states = StateTable {}
+    s.seen = Identities {}
     s.graph.clear()
+    s.transitions = Transitions {}
     let parent: u64 = 0
     for c in path {
-        let key = row_bytes(c.row)
-        let dest = s.seen.lookup(key) ?? s.states.len()
-        if dest == s.states.len() {
-            s.seen.insert(move key, dest)
-            s.states.push(State { candidate: c.clone(), parent, depth: 0 })
+        let probe = find_state(mut s, c.row, c.row)
+        let dest = if probe.found == 0 { s.states.count } else { probe.found - 1 }
+        if probe.found == 0 {
+            remember_state(mut s, c, parent, 0, c.row, probe)
             s.graph.push([])
         }
         if parent != 0 && parent - 1 != dest {
-            s.graph[parent - 1].push(Edge { dest, candidate: c.clone() })
+            add_step(mut s, parent - 1, dest, c)
         }
         parent = dest + 1
     }
     let initial = s.result.initial
     s.result.initial = 1
-    liveness(m, cfg, mut s)?
+    for i in 0..(s.states.count + 1) {
+        label_temporal(m, cfg, mut s, i)?
+        if s.result.exit != 0 { break }
+    }
+    if s.result.exit == 0 { liveness(m, cfg, mut s) }
     s.result.initial = initial
 }
 
-pub fn simulate(source: str, config: str, deadlock: bool, opts: Simulation) -> ResultData needs { Sources } fails { Problem } {
+pub fn simulate(source: str, config: str, deadlock: bool, opts: Simulation) -> ResultData needs { Sources, Host, Traces } fails { Problem } {
     let pool = Pool {}
+    pool.runtime.limited = !Host.limit().is_empty()
+    pool.runtime.sim = .Some(opts)
+    pool.runtime.deadlock = deadlock
+    pool.runtime.capture = opts.capture
+    if opts.generate { pool.runtime.primes = strides() }
     let (m, cfg) = prepare(source, config, mut pool)?
     let s = Search { pool }
     s.result.vars = m.vars.clone()
-    s.result.module_name = m.module_name.clone()
+    module_report(m, mut s.result, opts.capture)
     s.result.sim = .Some(opts)
+    let path: Vec<Candidate> = []
+    simulate_paths(m, cfg, mut s, opts, mut path) catch {
+        e => {
+            if s.pool.runtime.exhausted { s.result.exhausted = true; return s.result }
+            sim_failure(m, mut s, path, "error", "", 255)
+            let reason = e.message
+            if reason.starts_with("TLC threw") || reason.starts_with("Overflow when computing") {
+                s.result.omit_stats = !reason.contains("UnsupportedOperationException")
+                s.result.message = reason
+            } else {
+                let module = e.deep || e.exit == 14 || e.exit == 255
+                let class = if module { "tlc2.tool.EvalException" } else { "java.lang.RuntimeException" }
+                s.result.omit_stats = !module
+                s.result.message = "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a $class\n: $reason"
+            }
+        }
+    }
+    s.result.printed = std.mem.replace(mut s.pool.runtime.output, "")
+    s.pool.runtime.limited = false
+    show_alias(m, cfg, mut s.pool, mut s.result)?
+    postconditions(m, cfg, mut s)?
+    if opts.continuing && !opts.capture { restore_first(mut s) }
+    s.result.post_output = s.pool.runtime.output
+    s.result
+}
+
+pub service Traces {
+    fn started(r: ResultData, printed: str) fails { Problem }
+    fn progress(r: ResultData) fails { Problem }
+    fn save(index: u64, body: str) fails { Problem }
+}
+
+pub layer Traces.Disabled: Traces {
+    fn started(_r: ResultData, _printed: str) fails { Problem } {}
+    fn progress(_r: ResultData) fails { Problem } {}
+    fn save(_index: u64, _body: str) fails { Problem } {}
+}
+
+priv fn save_path(m: Model, mut s: Search, path: Vec<Candidate>) needs { Traces, Host } fails { Problem } {
+    let out = ""
+    for i in 0..path.len() {
+        let c = path[i]
+        let label = if i == 0 { c.action.clone() } else { edge_name(m, mut s.pool, c, path[i - 1].row) }
+        if i > 0 && c.part is .Some(id) { label.push(" ${m.nodes[id].location}") }
+        else if m.defs.get_view(c.action) is .Some(d) { label.push(" ${d.location}") }
+        let fields: Vec<str> = []
+        for val in c.row { fields.push(render(s.pool, val)) }
+        let step = Step { action: c.action.clone(), location: label.clone(), state: fields }
+        out.push("\\* <$label>\nSTATE_${i + 1} == \n${step_text(m.vars, step)}\n\n")
+    }
+    Traces.save(s.result.traces, out)?
+}
+
+priv fn simulate_paths(m: Model, cfg: Config, mut s: Search, opts: Simulation, mut path: Vec<Candidate>) needs { Host, Traces } fails { Problem } {
     let rng = seeded(opts)
     // The reference reserves this draw for random operators inside expressions.
-    let _ = draw(mut rng)
+    s.pool.runtime.random = draw(mut rng) | 1
     let empty: Vec<u64> = Vec.filled(m.vars.len(), 0)
     for pred in m.assumptions {
         if !truth(eval(m, mut s.pool, pred, empty, empty, Frame {})?)? {
             s.result.exit = 10
             s.result.status = "assumption"
-            return s.result
+            s.result.message = "Assumption ${m.nodes[pred].location} is false."
+            return
         }
     }
-    let path: Vec<Candidate> = []
-    let init = start(m, cfg.init)?
+    let init: Vec<Branch> = if cfg.init.is_empty() { [] } else { start(m, cfg.init)? }
     let starts = sim_candidates(m, cfg, mut s, mut path, mut init, empty)?
-    if s.result.exit != 0 { return s.result }
-    if starts.is_empty() { fail evaluation("No initial state to simulate from") }
+    if s.result.exit != 0 || s.pool.runtime.stop { return }
+    if starts.is_empty() {
+        s.result.status = "error"
+        s.result.exit = 255
+        s.result.message = if s.result.generated == 0 { "There is no state satisfying the initial state predicate." }
+            else { "There is no state satisfying the initial state predicate and the state-constraint(s)." }
+        return
+    }
     s.result.initial = starts.len()
     s.result.depth = 1
     let actions: Vec<Goal> = []
-    alternatives(m, mut s.pool, definition(m, cfg.next)?, Frame {}, empty, mut actions)?
+    if !cfg.next.is_empty() { alternatives(m, mut s.pool, definition(m, cfg.next)?, Frame {}, empty, mut actions)? }
+    if opts.capture && (opts.unlimited_traces || opts.unlimited_depth) {
+        Traces.started(s.result, s.pool.runtime.output)?
+        s.pool.runtime.output = ""
+        s.pool.runtime.capture = false
+        s.result.streaming = true
+    }
+    let reported = Host.seconds()
+    while opts.unlimited_traces || s.result.traces == 0 || s.result.traces < opts.traces {
+        s.result.traces += 1
+        s.pool.runtime.traces = s.result.traces
+        path.clear()
+        path.push(starts[pick(mut rng, starts.len())].candidate.clone())
+        simulate_one(m, cfg, mut s, opts, mut path, actions, empty, mut rng, mut reported)?
+        if opts.capture { report_progress(s.result, mut reported)? }
+        if s.pool.runtime.stop { return }
+        if s.result.exit == 0 { continue }
+        if !opts.continuing || (s.result.exit != 11 && s.result.status != "invariant" && s.result.status != "action-property") { return }
+        if opts.capture {
+            let text = summary(s.result, false, "")
+            if s.result.streaming { Host.line(text.trim())? } else { s.pool.runtime.output.push(text) }
+        }
+        remember(mut s)
+    }
+}
+
+priv fn report_progress(r: ResultData, mut reported: i64) needs { Host, Traces } fails { Problem } {
+    let now = Host.seconds()
+    if now > reported + 60 { Traces.progress(r)?; reported = now }
+}
+
+priv fn simulate_one(m: Model, cfg: Config, mut s: Search, opts: Simulation, mut path: Vec<Candidate>, actions: Vec<Goal>, empty: Vec<u64>, mut rng: u64, mut reported: i64) needs { Host, Traces } fails { Problem } {
     let n = actions.len()
     let primes: Vec<u64> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89]
-    while s.result.traces < opts.traces {
-        s.result.traces += 1
-        path.clear()
-        path.push(starts[pick(mut rng, starts.len())].clone())
-        while path.len() <= opts.depth {
-            let index = pick(mut rng, n)
-            let first = pick(mut rng, primes.len())
-            let stride: u64 = 1
-            for i in 0..primes.len() {
-                let p = primes[(first + i) % primes.len()]
-                if n % p != 0 { stride = p; break }
-            }
-            let before = s.result.generated
-            let progress = for _ in 0..n {
-                let c = Candidate { row: empty.clone(), action: cfg.next.clone() }
-                let pending: Vec<Branch> = [Branch { candidate: c, todo: [actions[index].clone()] }]
-                let xs = sim_candidates(m, cfg, mut s, mut path, mut pending, empty)?
-                if s.result.exit != 0 { return s.result }
-                if !xs.is_empty() {
-                    path.push(xs[pick(mut rng, xs.len())].clone())
-                    if path.len() > s.result.depth { s.result.depth = path.len() }
-                    break true
-                }
-                index = (index + stride) % n
-            } else { false }
-            if !progress {
-                if before == s.result.generated && cfg.deadlock && deadlock {
-                    sim_failure(m, mut s, path, "deadlock", "", 11)
-                    return s.result
-                }
-                break
-            }
+    while opts.unlimited_depth || path.len() <= opts.depth {
+        if opts.capture && path.len() % 256 == 0 { report_progress(s.result, mut reported)? }
+        let index = pick(mut rng, n)
+        let first = pick(mut rng, primes.len())
+        let stride: u64 = 1
+        for i in 0..primes.len() {
+            let p = primes[(first + i) % primes.len()]
+            if n % p != 0 { stride = p; break }
         }
-        if !cfg.temporal.is_empty() {
-            sample_liveness(m, cfg, mut s, path)?
-            if s.result.exit != 0 { return s.result }
+        if opts.generate { stride = random_stride(mut s.pool.runtime) }
+        let before = s.result.generated
+        let progress = for _ in 0..n {
+            let c = Candidate { row: empty.clone(), action: cfg.next.clone() }
+            let pending: Vec<Branch> = [Branch { candidate: c, todo: [actions[index].clone()] }]
+            let xs = sim_candidates(m, cfg, mut s, mut path, mut pending, empty)?
+            if s.result.exit != 0 || s.pool.runtime.stop { return }
+            if !xs.is_empty() {
+                let selected = xs[pick(mut rng, xs.len())]
+                if selected.deferred is .Some(task) {
+                    let dest = selected.candidate.row
+                    let previous = path[path.len() - 1].row
+                    s.pool.runtime.acting = !task.state
+                    s.pool.runtime.level = if task.state { path.len() + 1 } else { path.len() }
+                    if task.state { let _ = eval(m, mut s.pool, task.id, dest, empty, task.frame)? }
+                    else { let _ = eval(m, mut s.pool, task.id, previous, dest, task.frame)? }
+                }
+                path.push(selected.candidate.clone())
+                if path.len() > s.result.depth { s.result.depth = path.len() }
+                break true
+            }
+            index = (index + stride) % n
+        } else { false }
+        if !progress {
+            if before == s.result.generated && cfg.deadlock && s.pool.runtime.deadlock {
+                sim_failure(m, mut s, path, "deadlock", "", 11)
+                return
+            }
+            break
         }
     }
-    s.result
+    let length = if !opts.unlimited_depth && path.len() > opts.depth { opts.depth.to_i64() } else { path.len().to_i64() }
+    let delta = length - s.result.mean
+    s.result.mean += delta / s.result.traces.to_i64()
+    s.result.m2 += delta * (length - s.result.mean)
+    if opts.export_traces { save_path(m, mut s, path)? }
+    if !cfg.temporal.is_empty() {
+        sample_liveness(m, cfg, mut s, path)?
+        if s.result.exit != 0 || s.pool.runtime.stop { return }
+    }
 }
